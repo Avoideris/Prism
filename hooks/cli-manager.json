@@ -1,0 +1,130 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'D:\\CLI-Manager\\cli-manager.exe' __hook --source grok --event AgentToolStop\"",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "Agent|Task"
+      },
+      {
+        "hooks": [
+          {
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'D:\\CLI-Manager\\cli-manager.exe' __hook --source grok --event ToolStop\"",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'D:\\CLI-Manager\\cli-manager.exe' __hook --source grok --event PermissionRequest\"",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "Bash|Edit|Write|MultiEdit"
+      },
+      {
+        "hooks": [
+          {
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'D:\\CLI-Manager\\cli-manager.exe' __hook --source grok --event AgentToolStart\"",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "Agent|Task"
+      },
+      {
+        "hooks": [
+          {
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'D:\\CLI-Manager\\cli-manager.exe' __hook --source grok --event ToolStart\"",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'D:\\CLI-Manager\\cli-manager.exe' __hook --source grok --event SessionStart\"",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'D:\\CLI-Manager\\cli-manager.exe' __hook --source grok --event Stop\"",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'D:\\CLI-Manager\\cli-manager.exe' __hook --source grok --event StopFailure\"",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'D:\\CLI-Manager\\cli-manager.exe' __hook --source grok --event SubagentStart\"",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'D:\\CLI-Manager\\cli-manager.exe' __hook --source grok --event SubagentStop\"",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& 'D:\\CLI-Manager\\cli-manager.exe' __hook --source grok --event UserPromptSubmit\"",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ]
+  }
+}

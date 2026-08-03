@@ -1,0 +1,34 @@
+--- .superpowers/sdd/2026-08-02-case-editor/snapshots/cases-page.tsx.before	2026-08-02 05:36:11.724897100 +0800
++++ frontend/src/app/(main)/design/cases/page.tsx	2026-08-02 06:33:47.501647800 +0800
+@@ -1,6 +1,7 @@
+ "use client";
+ 
+ import { useState } from "react";
++import Link from "next/link";
+ import { Plus, Search, Loader2, Trash2, FlaskConical } from "lucide-react";
+ import { mutate } from "swr";
+ import { PageHeader, Button, Card, Modal, Input, Select, MethodBadge, EmptyState } from "@/components/ui";
+@@ -55,6 +56,7 @@
+   return (
+     <div className="space-y-8">
+       <PageHeader
++        eyebrow="02 / 设计"
+         title="用例管理"
+         description="管理测试用例（数据来自后端 API）"
+         actions={
+@@ -113,10 +115,13 @@
+                     className="border-b border-border/60 transition-colors last:border-0 hover:bg-muted/40"
+                   >
+                     <td className="px-4 py-3">
+-                      <span className="flex items-center gap-2.5 font-medium text-foreground">
++                      <Link
++                        href={`/design/cases/${c.id}`}
++                        className="flex items-center gap-2.5 font-medium text-foreground transition-colors hover:text-accent"
++                      >
+                         <FlaskConical className="h-4 w-4 text-muted-foreground" />
+                         {c.name}
+-                      </span>
++                      </Link>
+                     </td>
+                     <td className="px-4 py-3">
+                       <span className="rounded bg-muted px-2 py-0.5 text-small text-muted-foreground">

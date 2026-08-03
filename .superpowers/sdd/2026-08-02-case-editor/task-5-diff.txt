@@ -1,0 +1,46 @@
+--- .superpowers/sdd/2026-08-02-case-editor/snapshots/hooks.ts.before	2026-08-02 05:36:11.671742700 +0800
++++ frontend/src/lib/hooks.ts	2026-08-02 06:12:02.061042400 +0800
+@@ -32,6 +32,7 @@
+   path: string;
+ }
+ 
++/** 用例（后端 CaseOut 全字段）。列表页只读前几个字段，详情页读全部。 */
+ export interface TestCaseItem {
+   id: number;
+   project_id: number;
+@@ -39,6 +40,16 @@
+   case_type: string;
+   method: string | null;
+   url: string | null;
++  api_id: number | null;
++  request: string | null;
++  assertions: string | null;
++  extractors: string | null;
++  ui_steps: string | null;
++  pre_language: string;
++  pre_script: string | null;
++  pre_ref_case_id: number | null;
++  pre_dependencies: string | null;
++  created_at?: string;
+ }
+ 
+ export interface DashboardStats {
+@@ -123,6 +134,18 @@
+   await api.post("/design/cases", data);
+ }
+ 
++/** 单条用例详情（详情页用）。 */
++export function useCase(id: number | null) {
++  return useApi<TestCaseItem>(id ? `/design/cases/${id}` : null);
++}
++
++/** 更新用例。同时失效详情与列表两处缓存。 */
++export async function updateCase(id: number, data: Record<string, unknown>) {
++  await api.put(`/design/cases/${id}`, data);
++  await mutate(`/design/cases/${id}`);
++  await mutate((k) => typeof k === "string" && k.startsWith("/design/cases?"));
++}
++
+ // 接口模块树 + 导入
+ export interface ApiModuleItem {
+   id: number;

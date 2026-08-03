@@ -1,0 +1,190 @@
+"use client";
+
+import { useState } from "react";
+import { Plus, Server, Trash2, Loader2 } from "lucide-react";
+import { PageHeader, Button, Card, Modal, Input, Select, EmptyState } from "@/components/ui";
+import {
+  useProjects,
+  useEnvironments,
+  createEnvironment,
+  deleteEnvironment,
+  type Environment,
+} from "@/lib/hooks";
+
+/** 环境管理：选择项目 + 环境名称 + base_url —— 对接后端真实 API。 */
+export default function EnvironmentsPage() {
+  const { data: projects } = useProjects();
+  const [projectId, setProjectId] = useState<number | null>(null);
+  const activePid = projectId ?? projects?.[0]?.id ?? null;
+  const { data: envs, isLoading } = useEnvironments(activePid);
+
+  const [open, setOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [form, setForm] = useState({ name: "", base_url: "", headers: "" });
+
+  async function handleSave() {
+    if (!activePid || !form.name.trim() || !form.base_url.trim()) return;
+    setSaving(true);
+    try {
+      await createEnvironment(activePid, {
+        name: form.name,
+        base_url: form.base_url,
+        headers: form.headers.trim() || undefined,
+      });
+      setOpen(false);
+      setForm({ name: "", base_url: "", headers: "" });
+    } catch (e) {
+      alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDelete(env: Environment) {
+    if (!activePid) return;
+    if (!confirm(`删除环境「${env.name}」？`)) return;
+    try {
+      await deleteEnvironment(activePid, env.id);
+    } catch {
+      alert("删除失败");
+    }
+  }
+
+  return (
+    <div className="space-y-8">
+      <PageHeader
+        eyebrow="02 / 项目"
+        title="环境管理"
+        description="为项目配置多套运行环境与 base_url"
+        actions={
+          <>
+            <Select
+              value={String(activePid ?? "")}
+              onChange={(e) => setProjectId(Number(e.target.value))}
+            >
+              {(projects ?? []).map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </Select>
+            <Button onClick={() => setOpen(true)} disabled={!activePid}>
+              <Plus className="h-4 w-4" />
+              新增环境
+            </Button>
+          </>
+        }
+      />
+
+      {isLoading ? (
+        <div className="flex items-center justify-center py-20 text-muted-foreground">
+          <Loader2 className="mr-2 h-5 w-5 animate-spin" />
+          加载中…
+        </div>
+      ) : !envs || envs.length === 0 ? (
+        <EmptyState title="该项目下暂无环境" />
+      ) : (
+        <Card className="overflow-hidden p-0">
+          <div className="overflow-x-auto">
+            <table className="w-full text-body">
+              <thead>
+                <tr className="border-b border-border text-left text-caption font-medium uppercase tracking-wide text-muted-foreground">
+                  <th className="px-4 py-3">环境名称</th>
+                  <th className="px-4 py-3">Base URL</th>
+                  <th className="px-4 py-3">默认 Headers</th>
+                  <th className="px-4 py-3 text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {envs.map((e) => (
+                  <tr
+                    key={e.id}
+                    className="border-b border-border/60 transition-colors last:border-0 hover:bg-muted/40"
+                  >
+                    <td className="px-4 py-3">
+                      <span className="flex items-center gap-2.5 font-medium text-foreground">
+                        <Server className="h-4 w-4 text-muted-foreground" />
+                        {e.name}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 font-mono text-small text-muted-foreground">{e.base_url}</td>
+                    <td className="px-4 py-3 text-muted-foreground">
+                      {e.headers ? (
+                        <span className="font-mono text-small">
+                          {e.headers.length > 60 ? e.headers.slice(0, 60) + "…" : e.headers}
+                        </span>
+                      ) : (
+                        "—"
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <button
+                        onClick={() => handleDelete(e)}
+                        className="text-muted-foreground transition-colors hover:text-destructive"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
+
+      <Modal
+        open={open}
+        onClose={() => setOpen(false)}
+        title="新增环境"
+        footer={
+          <>
+            <Button variant="default" onClick={() => setOpen(false)}>
+              取消
+            </Button>
+            <Button
+              onClick={handleSave}
+              disabled={saving || !form.name.trim() || !form.base_url.trim()}
+            >
+              {saving ? "保存中…" : "保存"}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <div>
+            <label className="mb-1.5 block text-small text-muted-foreground">所属项目</label>
+            <Input className="w-full" value={projects?.find((p) => p.id === activePid)?.name ?? ""} disabled />
+          </div>
+          <div>
+            <label className="mb-1.5 block text-small text-muted-foreground">环境名称</label>
+            <Input
+              className="w-full"
+              value={form.name}
+              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              placeholder="如：测试环境"
+            />
+          </div>
+          <div>
+            <label className="mb-1.5 block text-small text-muted-foreground">Base URL</label>
+            <Input
+              className="w-full font-mono"
+              value={form.base_url}
+              onChange={(e) => setForm({ ...form, base_url: e.target.value })}
+              placeholder="http://test-api.example.com"
+            />
+          </div>
+          <div>
+            <label className="mb-1.5 block text-small text-muted-foreground">默认 Headers（可选，JSON）</label>
+            <Input
+              className="w-full font-mono"
+              value={form.headers}
+              onChange={(e) => setForm({ ...form, headers: e.target.value })}
+              placeholder='{"Authorization":"Bearer xxx"}'
+            />
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}

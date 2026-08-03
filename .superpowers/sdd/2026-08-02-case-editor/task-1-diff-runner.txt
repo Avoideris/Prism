@@ -1,0 +1,89 @@
+--- .superpowers/sdd/2026-08-02-case-editor/snapshots/api_runner.py.before	2026-08-02 05:36:11.457084100 +0800
++++ backend/app/runner/api_runner.py	2026-08-02 05:59:06.336186900 +0800
+@@ -11,6 +11,7 @@
+ from __future__ import annotations
+ 
+ import json
++import re
+ import time
+ from dataclasses import dataclass, field
+ from typing import Any
+@@ -129,7 +130,7 @@
+                 "body": self._safe_json(resp),
+             }
+             step.duration_ms = int((time.time() - start) * 1000)
+-            step.assertions = self._assert(case, step.response)
++            step.assertions = self._assert(case, step.response, step.duration_ms)
+             if any(a["status"] == "failed" for a in step.assertions):
+                 step.status = "failed"
+         except Exception as e:  # noqa: BLE001
+@@ -144,27 +145,64 @@
+         except Exception:  # noqa: BLE001
+             return resp.text
+ 
+-    def _assert(self, case: dict, response: dict) -> list[dict]:
++    def _assert(self, case: dict, response: dict, duration_ms: int = 0) -> list[dict]:
++        """执行断言。
++
++        :param duration_ms: 本次请求耗时，供 rt_lt 类型使用。
++        任何取值/比较异常一律判 failed，不向上抛——避免单条断言炸掉整个用例。
++        """
+         results = []
+         for a in case.get("assertions", []) or []:
+             a_type = a.get("type")
++            expected = a.get("expected")
+             passed = False
+             actual: Any = None
++
+             if a_type == "status_code":
+                 actual = response["status_code"]
+-                passed = actual == a.get("expected")
++                passed = actual == expected
+             elif a_type == "contains":
+                 actual = json.dumps(response["body"], ensure_ascii=False)
+-                passed = str(a.get("expected")) in actual
++                passed = str(expected) in actual
+             elif a_type == "jsonpath":
+                 actual = self._jsonpath(response["body"], a.get("expr", ""))
+-                passed = actual == a.get("expected")
++                passed = actual == expected
++            elif a_type in ("gt", "lt"):
++                actual = self._jsonpath(response["body"], a.get("expr", ""))
++                passed = self._compare_num(actual, expected, a_type)
++            elif a_type == "regex":
++                actual = self._as_text(response["body"])
++                try:
++                    passed = re.search(str(expected), actual) is not None
++                except re.error:
++                    passed = False  # 非法正则判失败，不抛
++            elif a_type == "rt_lt":
++                actual = duration_ms
++                passed = self._compare_num(actual, expected, "lt")
++
+             results.append(
+-                {"type": a_type, "expected": a.get("expected"),
++                {"type": a_type, "expected": expected,
+                  "actual": actual, "status": "passed" if passed else "failed"}
+             )
+         return results
+ 
++    @staticmethod
++    def _as_text(body: Any) -> str:
++        """响应体转文本：对象走 json.dumps，其余直接 str。"""
++        if isinstance(body, (dict, list)):
++            return json.dumps(body, ensure_ascii=False)
++        return str(body)
++
++    @staticmethod
++    def _compare_num(actual: Any, expected: Any, op: str) -> bool:
++        """数值比较。任一侧不可转 float 即判失败（含 None / 字符串 / 非 JSON body）。"""
++        try:
++            a = float(actual)
++            b = float(expected)
++        except (TypeError, ValueError):
++            return False
++        return a > b if op == "gt" else a < b
++
+     def _extract(self, case: dict, response: dict) -> dict:
+         out = {}
+         for ex in case.get("extractors", []) or []:

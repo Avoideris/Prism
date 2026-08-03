@@ -1,0 +1,2 @@
+# Alembic 迁移版本目录
+# 运行 `alembic revision --autogenerate -m "init"` 生成首个迁移

@@ -1,0 +1,995 @@
+"use client";
+
+import { mutate } from "swr";
+import api from "./api";
+import { useApi } from "./swr";
+
+// ==================== 类型 ====================
+export interface Project {
+  id: number;
+  name: string;
+  description: string | null;
+  owner_id: number | null;
+  created_at?: string;
+  env_count: number;
+  case_count: number;
+}
+
+export interface Environment {
+  id: number;
+  project_id: number;
+  name: string;
+  base_url: string;
+  headers: string | null;
+}
+
+export interface ApiItem {
+  id: number;
+  project_id: number;
+  module_id: number | null;
+  name: string;
+  method: string;
+  path: string;
+}
+
+export interface TestCaseItem {
+  id: number;
+  project_id: number;
+  name: string;
+  case_type: string;
+  method: string | null;
+  url: string | null;
+}
+
+export interface DashboardStats {
+  project_total: number;
+  case_total: number;
+  exec_total: number;
+  pass_rate: number;
+}
+
+// ==================== 项目 ====================
+export function useProjects() {
+  return useApi<Project[]>("/projects");
+}
+
+export async function createProject(data: { name: string; description?: string }) {
+  await api.post("/projects", data);
+  await mutate("/projects");
+}
+
+export async function updateProject(id: number, data: { name?: string; description?: string }) {
+  await api.put(`/projects/${id}`, data);
+  await mutate("/projects");
+}
+
+export async function deleteProject(id: number) {
+  await api.delete(`/projects/${id}`);
+  await mutate("/projects");
+}
+
+// ==================== 环境 ====================
+export function useEnvironments(projectId: number | null) {
+  return useApi<Environment[]>(projectId ? `/projects/${projectId}/environments` : null);
+}
+
+export async function createEnvironment(
+  projectId: number,
+  data: { name: string; base_url: string; headers?: string }
+) {
+  await api.post(`/projects/${projectId}/environments`, data);
+  await mutate(`/projects/${projectId}/environments`);
+}
+
+export async function deleteEnvironment(projectId: number, envId: number) {
+  await api.delete(`/projects/environments/${envId}`);
+  await mutate(`/projects/${projectId}/environments`);
+}
+
+// ==================== 接口 ====================
+export function useApis(projectId: number | null, keyword?: string) {
+  const params = new URLSearchParams();
+  if (projectId) params.set("project_id", String(projectId));
+  if (keyword) params.set("keyword", keyword);
+  const qs = params.toString();
+  return useApi<ApiItem[]>(`/design/apis${qs ? `?${qs}` : ""}`);
+}
+
+export async function createApi(data: {
+  project_id: number;
+  name: string;
+  method: string;
+  path: string;
+}) {
+  await api.post("/design/apis", data);
+}
+
+// ==================== 用例 ====================
+export function useCases(projectId: number | null, keyword?: string) {
+  const params = new URLSearchParams();
+  if (projectId) params.set("project_id", String(projectId));
+  if (keyword) params.set("keyword", keyword);
+  const qs = params.toString();
+  return useApi<TestCaseItem[]>(`/design/cases${qs ? `?${qs}` : ""}`);
+}
+
+export async function createCase(data: {
+  project_id: number;
+  name: string;
+  case_type?: string;
+  method?: string;
+  url?: string;
+}) {
+  await api.post("/design/cases", data);
+}
+
+// 接口模块树 + 导入
+export interface ApiModuleItem {
+  id: number;
+  project_id: number;
+  parent_id: number | null;
+  name: string;
+  source: string;
+}
+
+export function useApiModules(projectId: number | null) {
+  return useApi<ApiModuleItem[]>(
+    projectId ? `/design/modules?project_id=${projectId}` : null
+  );
+}
+
+export async function importApis(projectId: number, content: string, source = "auto") {
+  const res = (await api.post("/design/apis/import", {
+    project_id: projectId,
+    source,
+    content,
+  })) as { code: number; message: string; data: { imported: number; apis?: unknown[] } };
+  await mutate((k) => typeof k === "string" && k.startsWith("/design/apis"));
+  await mutate((k) => typeof k === "string" && k.startsWith("/design/modules"));
+  return res;
+}
+
+export async function createApiModule(projectId: number, name: string, parentId?: number) {
+  await api.post("/design/modules", { project_id: projectId, parent_id: parentId, name });
+  await mutate((k) => typeof k === "string" && k.startsWith("/design/modules"));
+}
+
+export async function deleteApiModule(id: number) {
+  await api.delete(`/design/modules/${id}`);
+  await mutate((k) => typeof k === "string" && k.startsWith("/design/modules"));
+}
+
+// 前置脚本模板 TestScript
+export interface TestScriptItem {
+  id: number;
+  project_id: number;
+  name: string;
+  language: string;
+  content: string;
+  dependencies: string | null;
+  created_at: string | null;
+}
+
+export function useTestScripts(projectId: number | null) {
+  return useApi<TestScriptItem[]>(
+    projectId ? `/design/scripts?project_id=${projectId}` : null
+  );
+}
+
+export async function createTestScript(data: {
+  project_id: number;
+  name: string;
+  language?: string;
+  content?: string;
+  dependencies?: string;
+}) {
+  await api.post("/design/scripts", data);
+  await mutate((k) => typeof k === "string" && k.startsWith("/design/scripts"));
+}
+
+export async function updateTestScript(id: number, data: Record<string, unknown>) {
+  await api.put(`/design/scripts/${id}`, data);
+  await mutate((k) => typeof k === "string" && k.startsWith("/design/scripts"));
+}
+
+export async function deleteTestScript(id: number) {
+  await api.delete(`/design/scripts/${id}`);
+  await mutate((k) => typeof k === "string" && k.startsWith("/design/scripts"));
+}
+
+// ==================== 仪表盘 ====================
+export function useDashboardStats() {
+  return useApi<DashboardStats>("/dashboard/stats");
+}
+
+export function useRecentExecutions() {
+  return useApi<
+    Array<{
+      id: number;
+      name: string;
+      target_type: string;
+      status: string;
+      total: number;
+      passed: number;
+      failed: number;
+      duration_ms: number;
+      triggered_by: string;
+    }>
+  >("/dashboard/recent-executions");
+}
+
+// ==================== 变量 ====================
+export interface Variable {
+  id: number;
+  project_id: number;
+  name: string;
+  value: string | null;
+  scope: string;
+  description: string | null;
+}
+
+export function useVariables(projectId: number | null) {
+  return useApi<Variable[]>(projectId ? `/config/variables?project_id=${projectId}` : null);
+}
+
+export async function createVariable(data: {
+  project_id: number;
+  name: string;
+  value?: string;
+  scope?: string;
+  description?: string;
+}) {
+  await api.post("/config/variables", data);
+  await mutate(`/config/variables?project_id=${data.project_id}`);
+}
+
+export async function deleteVariable(projectId: number, id: number) {
+  await api.delete(`/config/variables/${id}`);
+  await mutate(`/config/variables?project_id=${projectId}`);
+}
+
+// ==================== 数据库连接 ====================
+export interface DBConnection {
+  id: number;
+  project_id: number;
+  name: string;
+  dialect: string;
+  host: string;
+  port: number;
+  username: string | null;
+  database: string | null;
+}
+
+export function useDBConnections(projectId: number | null) {
+  return useApi<DBConnection[]>(
+    projectId ? `/config/db-connections?project_id=${projectId}` : null
+  );
+}
+
+export async function createDBConnection(data: {
+  project_id: number;
+  name: string;
+  dialect: string;
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+  database?: string;
+}) {
+  await api.post("/config/db-connections", data);
+  await mutate(`/config/db-connections?project_id=${data.project_id}`);
+}
+
+export async function deleteDBConnection(projectId: number, id: number) {
+  await api.delete(`/config/db-connections/${id}`);
+  await mutate(`/config/db-connections?project_id=${projectId}`);
+}
+
+export async function testDBConnection(id: number) {
+  return (await api.post(`/config/db-connections/${id}/test`, {})) as {
+    code: number;
+    message: string;
+    data: { reachable: boolean };
+  };
+}
+
+// ==================== 用户 ====================
+export interface SysUser {
+  id: number;
+  username: string;
+  email: string;
+  nickname: string | null;
+  is_active: boolean;
+  is_superuser: boolean;
+}
+
+export function useUsers(keyword?: string) {
+  return useApi<SysUser[]>(`/system/users${keyword ? `?keyword=${encodeURIComponent(keyword)}` : ""}`);
+}
+
+export async function createUser(data: {
+  username: string;
+  email: string;
+  password: string;
+  nickname?: string;
+}) {
+  await api.post("/system/users", data);
+  await mutate((k) => typeof k === "string" && k.startsWith("/system/users"));
+}
+
+export async function updateUser(id: number, data: Record<string, unknown>) {
+  await api.put(`/system/users/${id}`, data);
+  await mutate((k) => typeof k === "string" && k.startsWith("/system/users"));
+}
+
+export async function deleteUser(id: number) {
+  await api.delete(`/system/users/${id}`);
+  await mutate((k) => typeof k === "string" && k.startsWith("/system/users"));
+}
+
+// ==================== 角色 ====================
+export interface SysRole {
+  id: number;
+  name: string;
+  code: string;
+  description: string | null;
+  permissions: string | null;
+}
+
+export function useRoles() {
+  return useApi<SysRole[]>("/system/roles");
+}
+
+export async function createRole(data: {
+  name: string;
+  code: string;
+  description?: string;
+  permissions?: string;
+}) {
+  await api.post("/system/roles", data);
+  await mutate("/system/roles");
+}
+
+export async function updateRole(id: number, data: Record<string, unknown>) {
+  await api.put(`/system/roles/${id}`, data);
+  await mutate("/system/roles");
+}
+
+export async function deleteRole(id: number) {
+  await api.delete(`/system/roles/${id}`);
+  await mutate("/system/roles");
+}
+
+// ==================== 执行 ====================
+export interface ExecRecord {
+  id: number;
+  name: string;
+  target_type: string;
+  status: string;
+  total: number;
+  passed: number;
+  failed: number;
+  duration_ms: number;
+  triggered_by: string;
+  created_at: string | null;
+}
+
+export function useExecRecords() {
+  return useApi<ExecRecord[]>("/execution/records");
+}
+
+export async function runTests(data: {
+  name?: string;
+  case_ids?: number[];
+  suite_id?: number;
+  env_id?: number;
+}) {
+  const res = (await api.post("/execution/run", data)) as {
+    code: number;
+    data: {
+      record_id: number;
+      status: string;
+      total: number;
+      passed: number;
+      failed: number;
+      duration_ms: number;
+      results: unknown[];
+    };
+  };
+  await mutate("/execution/records");
+  return res.data;
+}
+
+export async function deleteExecRecord(id: number) {
+  await api.delete(`/execution/records/${id}`);
+  await mutate("/execution/records");
+}
+
+// ==================== AI ====================
+export interface LLMConfigItem {
+  id: number;
+  name: string;
+  provider: string;
+  model: string;
+  base_url: string | null;
+  enabled: boolean;
+  is_default: boolean;
+  has_key: boolean;
+}
+
+export function useLLMConfigs() {
+  return useApi<LLMConfigItem[]>("/ai/llm-configs");
+}
+
+export async function createLLMConfig(data: {
+  name: string;
+  provider: string;
+  model: string;
+  api_key?: string;
+  base_url?: string;
+  enabled?: boolean;
+  is_default?: boolean;
+}) {
+  await api.post("/ai/llm-configs", data);
+  await mutate("/ai/llm-configs");
+}
+
+export async function deleteLLMConfig(id: number) {
+  await api.delete(`/ai/llm-configs/${id}`);
+  await mutate("/ai/llm-configs");
+}
+
+export interface ChatSessionItem {
+  id: number;
+  title: string;
+  llm_config_id?: number | null;
+  message_count: number;
+  created_at?: string | null;
+}
+
+export function useChatSessions() {
+  return useApi<ChatSessionItem[]>("/ai/sessions");
+}
+
+export interface ChatMsg {
+  id: number;
+  role: string;
+  content: string;
+  attachments: unknown[];
+  created_at: string | null;
+}
+
+export async function sendChat(data: {
+  session_id?: number;
+  content: string;
+  llm_config_id?: number;
+}) {
+  const res = (await api.post("/ai/chat", data)) as {
+    code: number;
+    data: {
+      session_id: number;
+      session_title: string;
+      reply: string;
+      message_id: number;
+      model: string | null;
+      provider: string | null;
+    };
+  };
+  await mutate("/ai/sessions");
+  return res.data;
+}
+
+export async function deleteChatSession(id: number) {
+  await api.delete(`/ai/sessions/${id}`);
+  await mutate("/ai/sessions");
+}
+
+// ==================== 元素管理 ====================
+export interface ElementPageItem {
+  id: number;
+  project_id: number;
+  name: string;
+  element_count: number;
+}
+
+export interface ElementItem {
+  id: number;
+  page_id: number;
+  name: string;
+  locator_type: string;
+  locator_value: string;
+  description: string | null;
+}
+
+export function useElementPages(projectId: number | null) {
+  return useApi<ElementPageItem[]>(
+    projectId ? `/elements/pages?project_id=${projectId}` : null
+  );
+}
+
+export function useElements(pageId: number | null) {
+  return useApi<ElementItem[]>(pageId ? `/elements?page_id=${pageId}` : null);
+}
+
+export async function createElementPage(data: { project_id: number; name: string }) {
+  await api.post("/elements/pages", data);
+  await mutate(`/elements/pages?project_id=${data.project_id}`);
+}
+
+export async function deleteElementPage(projectId: number, pageId: number) {
+  await api.delete(`/elements/pages/${pageId}`);
+  await mutate(`/elements/pages?project_id=${projectId}`);
+}
+
+export async function createElement(data: {
+  page_id: number;
+  name: string;
+  locator_type: string;
+  locator_value: string;
+  description?: string;
+}) {
+  await api.post("/elements", data);
+  await mutate(`/elements?page_id=${data.page_id}`);
+}
+
+export async function updateElement(
+  pageId: number,
+  id: number,
+  data: Record<string, unknown>
+) {
+  await api.put(`/elements/${id}`, data);
+  await mutate(`/elements?page_id=${pageId}`);
+}
+
+export async function deleteElement(pageId: number, id: number) {
+  await api.delete(`/elements/${id}`);
+  await mutate(`/elements?page_id=${pageId}`);
+}
+
+// ==================== CI 触发 ====================
+export interface CiTriggerItem {
+  id: number;
+  project_id: number;
+  name: string;
+  token: string;
+  target_type: string;
+  target_id: number;
+  enabled: boolean;
+  webhook_url: string;
+}
+
+export function useCiTriggers(projectId: number | null) {
+  return useApi<CiTriggerItem[]>(
+    projectId ? `/ci/triggers?project_id=${projectId}` : null
+  );
+}
+
+export async function createCiTrigger(data: {
+  project_id: number;
+  name: string;
+  target_type: string;
+  target_id: number;
+  enabled?: boolean;
+}) {
+  await api.post("/ci/triggers", data);
+  await mutate(`/ci/triggers?project_id=${data.project_id}`);
+}
+
+export async function updateCiTrigger(
+  projectId: number,
+  id: number,
+  data: Record<string, unknown>
+) {
+  await api.put(`/ci/triggers/${id}`, data);
+  await mutate(`/ci/triggers?project_id=${projectId}`);
+}
+
+export async function deleteCiTrigger(projectId: number, id: number) {
+  await api.delete(`/ci/triggers/${id}`);
+  await mutate(`/ci/triggers?project_id=${projectId}`);
+}
+
+/** 重新生成触发 token。 */
+export async function regenerateCiToken(projectId: number, id: number) {
+  await api.post(`/ci/triggers/${id}/regenerate`, {});
+  await mutate(`/ci/triggers?project_id=${projectId}`);
+}
+
+// ==================== 报告管理 ====================
+export interface ReportItem {
+  id: number;
+  record_id: number;
+  report_type: string;
+  report_path: string | null;
+  name: string | null;
+  status: string | null;
+  total: number;
+  passed: number;
+  failed: number;
+  pass_rate: number;
+  duration_ms: number;
+  created_at: string | null;
+}
+
+export function useReports() {
+  return useApi<ReportItem[]>("/reports");
+}
+
+export async function generateReport(recordId: number, reportType = "json") {
+  const res = (await api.post("/reports/generate", {
+    record_id: recordId,
+    report_type: reportType,
+  })) as { code: number; data: { id: number; summary: Record<string, unknown> } };
+  await mutate("/reports");
+  return res.data;
+}
+
+export async function getReportDetail(id: number) {
+  return (await api.get(`/reports/${id}`)) as {
+    code: number;
+    data: {
+      id: number;
+      record_id: number;
+      report_type: string;
+      summary: Record<string, unknown>;
+      created_at: string | null;
+    };
+  };
+}
+
+export async function deleteReport(id: number) {
+  await api.delete(`/reports/${id}`);
+  await mutate("/reports");
+}
+
+// ==================== 用例套件 ====================
+export interface SuiteItem {
+  id: number;
+  project_id: number;
+  name: string;
+  description: string | null;
+  on_failure: string;
+  case_count: number;
+}
+
+export interface SuiteCase {
+  item_id: number;
+  case_id: number;
+  name: string;
+  method: string | null;
+  url: string | null;
+  order_no: number;
+  enabled: number;
+}
+
+export function useSuites(projectId: number | null) {
+  return useApi<SuiteItem[]>(projectId ? `/suites?project_id=${projectId}` : "/suites");
+}
+
+export function useSuiteCases(suiteId: number | null) {
+  return useApi<SuiteCase[]>(suiteId ? `/suites/${suiteId}/cases` : null);
+}
+
+export async function createSuite(data: {
+  project_id: number;
+  name: string;
+  description?: string;
+  on_failure?: string;
+}) {
+  await api.post("/suites", data);
+  await mutate((k) => typeof k === "string" && k.startsWith("/suites"));
+}
+
+export async function deleteSuite(id: number) {
+  await api.delete(`/suites/${id}`);
+  await mutate((k) => typeof k === "string" && k.startsWith("/suites"));
+}
+
+export async function setSuiteCases(suiteId: number, caseIds: number[]) {
+  await api.put(`/suites/${suiteId}/cases`, { case_ids: caseIds });
+  await mutate(`/suites/${suiteId}/cases`);
+  await mutate((k) => typeof k === "string" && k.startsWith("/suites"));
+}
+
+// ==================== 通知配置 ====================
+export interface NotifyItem {
+  id: number;
+  project_id: number | null;
+  name: string;
+  channel: string;
+  config: Record<string, unknown> & { has_secret?: boolean };
+  enabled: boolean;
+}
+
+export function useNotifyConfigs() {
+  return useApi<NotifyItem[]>("/notify");
+}
+
+export async function createNotify(data: {
+  project_id?: number;
+  name: string;
+  channel: string;
+  config: Record<string, unknown>;
+  enabled?: boolean;
+}) {
+  await api.post("/notify", data);
+  await mutate("/notify");
+}
+
+export async function deleteNotify(id: number) {
+  await api.delete(`/notify/${id}`);
+  await mutate("/notify");
+}
+
+export async function testNotify(id: number, content?: string) {
+  return (await api.post(`/notify/${id}/test`, {
+    content: content ?? "【ATP 自动化测试平台】这是一条测试通知。",
+  })) as { code: number; message: string; data: { success: boolean } };
+}
+
+// ==================== 性能测试 ====================
+export interface PerfPlanItem {
+  id: number;
+  project_id: number;
+  name: string;
+  description: string | null;
+  group_count: number;
+}
+
+export interface PerfGroupItem {
+  id: number;
+  plan_id: number;
+  name: string;
+  users: number;
+  spawn_rate: number;
+  duration_sec: number;
+  api_ids: number[];
+}
+
+export interface PerfMetrics {
+  total: number;
+  tps: number;
+  avg_rt_ms: number;
+  p95_ms: number;
+  min_ms?: number;
+  max_ms?: number;
+  errors?: number;
+  error_rate: number;
+  elapsed_sec?: number;
+}
+
+export interface PerfResultItem {
+  id: number;
+  plan_id: number;
+  tps: number;
+  avg_rt_ms: number;
+  error_rate: number;
+  metrics: PerfMetrics;
+  created_at: string | null;
+}
+
+export function usePerfPlans(projectId: number | null) {
+  return useApi<PerfPlanItem[]>(
+    projectId ? `/perf/plans?project_id=${projectId}` : "/perf/plans"
+  );
+}
+
+export function usePerfGroups(planId: number | null) {
+  return useApi<PerfGroupItem[]>(planId ? `/perf/plans/${planId}/groups` : null);
+}
+
+export function usePerfResults(planId: number | null) {
+  return useApi<PerfResultItem[]>(planId ? `/perf/plans/${planId}/results` : null);
+}
+
+export async function createPerfPlan(data: {
+  project_id: number;
+  name: string;
+  description?: string;
+}) {
+  await api.post("/perf/plans", data);
+  await mutate((k) => typeof k === "string" && k.startsWith("/perf/plans"));
+}
+
+export async function deletePerfPlan(id: number) {
+  await api.delete(`/perf/plans/${id}`);
+  await mutate((k) => typeof k === "string" && k.startsWith("/perf/plans"));
+}
+
+export async function createPerfGroup(
+  planId: number,
+  data: {
+    name: string;
+    users: number;
+    spawn_rate: number;
+    duration_sec: number;
+    api_ids: number[];
+  }
+) {
+  await api.post(`/perf/plans/${planId}/groups`, data);
+  await mutate(`/perf/plans/${planId}/groups`);
+  await mutate((k) => typeof k === "string" && k.startsWith("/perf/plans"));
+}
+
+export async function deletePerfGroup(planId: number, groupId: number) {
+  await api.delete(`/perf/groups/${groupId}`);
+  await mutate(`/perf/plans/${planId}/groups`);
+}
+
+export async function runPerf(groupId: number, envId?: number) {
+  const res = (await api.post("/perf/run", {
+    group_id: groupId,
+    env_id: envId,
+  })) as {
+    code: number;
+    data: {
+      result_id: number;
+      plan_id: number;
+      users: number;
+      duration_sec: number;
+      metrics: PerfMetrics;
+    };
+  };
+  await mutate((k) => typeof k === "string" && k.includes("/results"));
+  return res.data;
+}
+
+// ==================== 知识库 ====================
+export interface KnowledgeBaseItem {
+  id: number;
+  name: string;
+  description: string | null;
+  embedding_model: string;
+  doc_count: number;
+  chunk_count: number;
+}
+
+export interface KBDocumentItem {
+  id: number;
+  filename: string;
+  status: string;
+  chunk_count: number;
+  created_at: string | null;
+}
+
+export interface KBSearchHit {
+  chunk_id: number;
+  doc_id: number;
+  seq: number;
+  content: string;
+  score: number;
+}
+
+export function useKnowledgeBases() {
+  return useApi<KnowledgeBaseItem[]>("/knowledge/bases");
+}
+
+export async function createKnowledgeBase(data: {
+  name: string;
+  description?: string;
+  embedding_model?: string;
+}) {
+  await api.post("/knowledge/bases", data);
+  await mutate("/knowledge/bases");
+}
+
+export async function deleteKnowledgeBase(id: number) {
+  await api.delete(`/knowledge/bases/${id}`);
+  await mutate("/knowledge/bases");
+}
+
+export function useKBDocuments(kbId: number | null) {
+  return useApi<KBDocumentItem[]>(
+    kbId ? `/knowledge/bases/${kbId}/documents` : null
+  );
+}
+
+export async function uploadKBDocument(kbId: number, file: File) {
+  const form = new FormData();
+  form.append("file", file);
+  await api.post(`/knowledge/bases/${kbId}/documents`, form, {
+    headers: { "Content-Type": "multipart/form-data" },
+  });
+  await mutate(`/knowledge/bases/${kbId}/documents`);
+  await mutate("/knowledge/bases");
+}
+
+export async function deleteKBDocument(kbId: number, docId: number) {
+  await api.delete(`/knowledge/documents/${docId}`);
+  await mutate(`/knowledge/bases/${kbId}/documents`);
+  await mutate("/knowledge/bases");
+}
+
+export async function searchKnowledgeBase(kbId: number, query: string, topK = 5) {
+  const res = (await api.post(`/knowledge/bases/${kbId}/search`, {
+    query,
+    top_k: topK,
+  })) as { code: number; data: KBSearchHit[] };
+  return res.data;
+}
+
+// ==================== Skills 市场 + 产物库 ====================
+export interface SkillItem {
+  id: number;
+  name: string;
+  version: string | null;
+  source: string;
+  source_url: string | null;
+  description: string | null;
+  status: string;
+  artifact_count: number;
+  created_at: string | null;
+}
+
+export function useSkills() {
+  return useApi<SkillItem[]>("/skills");
+}
+
+export async function importSkillFromGithub(url: string, description?: string) {
+  await api.post("/skills/import/github", { url, description });
+  await mutate("/skills");
+}
+
+export async function importSkillLocal(file: File) {
+  const form = new FormData();
+  form.append("file", file);
+  await api.post("/skills/import/local", form, {
+    headers: { "Content-Type": "multipart/form-data" },
+  });
+  await mutate("/skills");
+}
+
+export async function deleteSkill(id: number) {
+  await api.delete(`/skills/${id}`);
+  await mutate("/skills");
+}
+
+export async function batchDeleteSkills(ids: number[]) {
+  await api.post("/skills/batch-delete", { ids });
+  await mutate("/skills");
+}
+
+export interface SkillArtifactItem {
+  id: number;
+  skill_id: number | null;
+  session_id: number | null;
+  filename: string;
+  size_bytes: number;
+  content_type: string | null;
+  created_at: string | null;
+}
+
+export function useSkillArtifacts() {
+  return useApi<SkillArtifactItem[]>("/skills/artifacts");
+}
+
+export async function uploadSkillArtifact(file: File, skillId?: number) {
+  const form = new FormData();
+  form.append("file", file);
+  if (skillId) form.append("skill_id", String(skillId));
+  await api.post("/skills/artifacts/upload", form, {
+    headers: { "Content-Type": "multipart/form-data" },
+  });
+  await mutate("/skills/artifacts");
+  await mutate("/skills");
+}
+
+export async function deleteSkillArtifact(id: number) {
+  await api.delete(`/skills/artifacts/${id}`);
+  await mutate("/skills/artifacts");
+}
+
+/** 下载产物：用 axios 取 blob，触发浏览器保存。 */
+export async function downloadSkillArtifact(id: number, filename: string) {
+  const blob = (await api.get(`/skills/artifacts/${id}/download`, {
+    responseType: "blob",
+  })) as unknown as Blob;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}

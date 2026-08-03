@@ -1,0 +1,5 @@
+[compat.claude]
+hooks = false
+
+[compat.cursor]
+hooks = false

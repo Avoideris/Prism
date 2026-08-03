@@ -1,0 +1,147 @@
+<h2>磨砂玻璃的"厚度"——选哪一档？</h2>
+<p class="subtitle">三档都是简白底 + 真实 backdrop-filter。注意侧栏/卡片背后的彩色光斑透出的程度，以及玻璃边缘的亮边高光。点击选择。</p>
+
+<style>
+  .gdemo {
+    position: relative;
+    height: 300px;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #F7F8FA;
+    font-family: ui-sans-serif, system-ui, sans-serif;
+  }
+  /* 背后的光斑层 —— 玻璃需要有东西可模糊 */
+  .gdemo .blobs { position: absolute; inset: -20%; }
+  .gdemo .blobs i {
+    position: absolute; display: block; border-radius: 50%; filter: blur(28px);
+  }
+  .b1 { width: 220px; height: 220px; left: 8%;  top: 10%; background: rgba(56,102,220,.38); }
+  .b2 { width: 190px; height: 190px; right: 12%; top: 4%;  background: rgba(240,150,40,.30); }
+  .b3 { width: 240px; height: 240px; left: 38%; bottom: -8%; background: rgba(90,190,170,.30); }
+
+  .gdemo .row { position: relative; display: flex; height: 100%; }
+  .gdemo .side { width: 132px; padding: 14px 12px; }
+  .gdemo .side .logo { font-size: 12px; font-weight: 700; letter-spacing: .08em; color: #1B2436; margin-bottom: 14px; }
+  .gdemo .side .nav { font-size: 11.5px; color: #4A5568; padding: 6px 8px; border-radius: 6px; margin-bottom: 3px; }
+  .gdemo .side .nav.on { background: rgba(30,60,150,.14); color: #1B2436; font-weight: 600; }
+  .gdemo .main { flex: 1; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .gdemo .top { height: 34px; border-radius: 8px; display: flex; align-items: center; padding: 0 12px; font-size: 11.5px; color: #4A5568; }
+  .gdemo .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; flex: 1; }
+  .gdemo .c { border-radius: 10px; padding: 11px; }
+  .gdemo .c .k { font-size: 9.5px; letter-spacing: .14em; text-transform: uppercase; color: #6B7280; }
+  .gdemo .c .v { font-size: 22px; font-weight: 700; color: #16203A; letter-spacing: -.02em; margin-top: 3px; }
+
+  /* ——— A 轻雾 ——— */
+  .A .side, .A .top, .A .c {
+    background: rgba(255,255,255,.62);
+    -webkit-backdrop-filter: blur(12px) saturate(120%);
+    backdrop-filter: blur(12px) saturate(120%);
+    border: 1px solid rgba(255,255,255,.55);
+  }
+  /* ——— B 标准 macOS ——— */
+  .B .side, .B .top, .B .c {
+    background: rgba(255,255,255,.72);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(24px) saturate(180%);
+    border: 1px solid rgba(255,255,255,.7);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.9), 0 1px 3px rgba(20,30,60,.06);
+  }
+  /* ——— C 重玻璃 ——— */
+  .C .side, .C .top, .C .c {
+    background: rgba(255,255,255,.52);
+    -webkit-backdrop-filter: blur(40px) saturate(200%);
+    backdrop-filter: blur(40px) saturate(200%);
+    border: 1px solid rgba(255,255,255,.85);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,1), inset 0 -1px 0 rgba(255,255,255,.4), 0 4px 14px rgba(20,30,60,.08);
+  }
+</style>
+
+<div class="cards">
+  <div class="card" data-choice="a" onclick="toggleSelect(this)">
+    <div class="card-image" style="padding:0">
+      <div class="gdemo A">
+        <div class="blobs"><i class="b1"></i><i class="b2"></i><i class="b3"></i></div>
+        <div class="row">
+          <div class="side">
+            <div class="logo">AI PLATFORM</div>
+            <div class="nav on">仪表盘</div>
+            <div class="nav">项目管理</div>
+            <div class="nav">用例设计</div>
+            <div class="nav">执行中心</div>
+          </div>
+          <div class="main">
+            <div class="top">仪表盘 / 概览</div>
+            <div class="cards">
+              <div class="c"><div class="k">用例总数</div><div class="v">1,284</div></div>
+              <div class="c"><div class="k">通过率</div><div class="v">96.2%</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card-body">
+      <h3>A — 轻雾 (blur 12 / sat 120)</h3>
+      <p>克制到几乎只是"半透明白"。最接近现在的观感，改动最小，但玻璃感弱，容易被认为只是加了透明度。</p>
+    </div>
+  </div>
+
+  <div class="card" data-choice="b" onclick="toggleSelect(this)">
+    <div class="card-image" style="padding:0">
+      <div class="gdemo B">
+        <div class="blobs"><i class="b1"></i><i class="b2"></i><i class="b3"></i></div>
+        <div class="row">
+          <div class="side">
+            <div class="logo">AI PLATFORM</div>
+            <div class="nav on">仪表盘</div>
+            <div class="nav">项目管理</div>
+            <div class="nav">用例设计</div>
+            <div class="nav">执行中心</div>
+          </div>
+          <div class="main">
+            <div class="top">仪表盘 / 概览</div>
+            <div class="cards">
+              <div class="c"><div class="k">用例总数</div><div class="v">1,284</div></div>
+              <div class="c"><div class="k">通过率</div><div class="v">96.2%</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card-body">
+      <h3>B — 标准 macOS (blur 24 / sat 180)</h3>
+      <p>Sonoma 侧栏的标准配方：顶部 1px 亮边 + 饱和度提升让背后颜色"活"过来。通透但字仍然锐利可读。</p>
+    </div>
+  </div>
+
+  <div class="card" data-choice="c" onclick="toggleSelect(this)">
+    <div class="card-image" style="padding:0">
+      <div class="gdemo C">
+        <div class="blobs"><i class="b1"></i><i class="b2"></i><i class="b3"></i></div>
+        <div class="row">
+          <div class="side">
+            <div class="logo">AI PLATFORM</div>
+            <div class="nav on">仪表盘</div>
+            <div class="nav">项目管理</div>
+            <div class="nav">用例设计</div>
+            <div class="nav">执行中心</div>
+          </div>
+          <div class="main">
+            <div class="top">仪表盘 / 概览</div>
+            <div class="cards">
+              <div class="c"><div class="k">用例总数</div><div class="v">1,284</div></div>
+              <div class="c"><div class="k">通过率</div><div class="v">96.2%</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card-body">
+      <h3>C — 重玻璃 (blur 40 / sat 200)</h3>
+      <p>强通透 + 双向亮边 + 投影。最"苹果发布会"，但面板底色更淡，长时间阅读表格/代码时对比度是风险。</p>
+    </div>
+  </div>
+</div>
+
+<p class="subtitle" style="margin-top:18px">
+  另外注意：三档都依赖背后有<b>彩色光斑</b>才看得出玻璃。这层光斑要不要加、多强，是下一个问题。
+</p>

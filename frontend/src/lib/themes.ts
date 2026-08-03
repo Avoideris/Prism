@@ -1,0 +1,363 @@
+/**
+ * 色相方案数据源 —— 运行时主题切换的唯一真相来源。
+ *
+ * 每套方案含 light / dark 两档 token，均为 HSL 三元组字符串
+ * （"H S% L%"），供 useTheme 以 CSS 变量形式注入 :root。
+ * 改色只改这里；globals.css 仅保留默认 indigo 作为首屏兜底。
+ *
+ * 新增一套主题：往 SCHEMES 里加一项 + 在色板选择器即可见。
+ */
+
+export type ColorSchemeKey =
+  | "indigo"
+  | "emerald"
+  | "coral"
+  | "ink"
+  | "corporate";
+
+/** 一档明暗的完整语义 token（HSL 字符串，不含 hsl() 壳）。 */
+export interface ThemeTokens {
+  background: string;
+  foreground: string;
+  card: string;
+  "card-foreground": string;
+  popover: string;
+  "popover-foreground": string;
+  elevated: string;
+  "elevated-foreground": string;
+  muted: string;
+  "muted-foreground": string;
+  "faint-foreground": string;
+  primary: string;
+  "primary-foreground": string;
+  vermilion: string;
+  "vermilion-foreground": string;
+  accent: string;
+  "accent-foreground": string;
+  destructive: string;
+  "destructive-foreground": string;
+  success: string;
+  warning: string;
+  border: string;
+  input: string;
+  ring: string;
+}
+
+export interface ColorScheme {
+  key: ColorSchemeKey;
+  name: string; // 中文显示名
+  swatch: { light: string; dark: string }; // 色块预览 HSL（主色+底色组合）
+  tokens: { light: ThemeTokens; dark: ThemeTokens };
+}
+
+const white = "0 0% 100%";
+const darkFgL = "222 30% 16%";
+const lightFgD = "222 40% 94%";
+
+export const SCHEMES: ColorScheme[] = [
+  {
+    key: "indigo",
+    name: "活力蓝紫",
+    swatch: { light: "243 75% 59%", dark: "243 85% 70%" },
+    tokens: {
+      light: {
+        background: "222 47% 96%",
+        foreground: "222 30% 16%",
+        card: white,
+        "card-foreground": darkFgL,
+        popover: white,
+        "popover-foreground": darkFgL,
+        elevated: white,
+        "elevated-foreground": darkFgL,
+        muted: "222 40% 93%",
+        "muted-foreground": "222 16% 42%",
+        "faint-foreground": "222 14% 60%",
+        primary: "243 75% 59%",
+        "primary-foreground": white,
+        vermilion: "32 95% 53%",
+        "vermilion-foreground": white,
+        accent: "243 75% 67%",
+        "accent-foreground": white,
+        destructive: "0 84% 60%",
+        "destructive-foreground": white,
+        success: "142 71% 45%",
+        warning: "38 92% 50%",
+        border: "222 30% 86%",
+        input: "222 30% 88%",
+        ring: "243 75% 59%",
+      },
+      dark: {
+        background: "230 38% 12%",
+        foreground: "222 40% 94%",
+        card: "230 36% 16%",
+        "card-foreground": lightFgD,
+        popover: "230 34% 18%",
+        "popover-foreground": lightFgD,
+        elevated: "230 34% 18%",
+        "elevated-foreground": lightFgD,
+        muted: "230 30% 20%",
+        "muted-foreground": "222 22% 68%",
+        "faint-foreground": "222 18% 54%",
+        primary: "243 85% 70%",
+        "primary-foreground": "230 38% 10%",
+        vermilion: "36 95% 58%",
+        "vermilion-foreground": white,
+        accent: "243 85% 74%",
+        "accent-foreground": "230 38% 10%",
+        destructive: "0 80% 64%",
+        "destructive-foreground": white,
+        success: "142 68% 52%",
+        warning: "38 92% 58%",
+        border: "230 24% 27%",
+        input: "230 24% 28%",
+        ring: "243 85% 70%",
+      },
+    },
+  },
+  {
+    key: "emerald",
+    name: "清新青绿",
+    swatch: { light: "160 84% 39%", dark: "160 84% 45%" },
+    tokens: {
+      light: {
+        background: "150 30% 97%",
+        foreground: "160 30% 14%",
+        card: white,
+        "card-foreground": "160 30% 14%",
+        popover: white,
+        "popover-foreground": "160 30% 14%",
+        elevated: white,
+        "elevated-foreground": "160 30% 14%",
+        muted: "150 24% 93%",
+        "muted-foreground": "160 14% 42%",
+        "faint-foreground": "160 12% 60%",
+        primary: "160 84% 39%",
+        "primary-foreground": white,
+        vermilion: "24 95% 53%",
+        "vermilion-foreground": white,
+        accent: "189 94% 43%",
+        "accent-foreground": white,
+        destructive: "0 84% 60%",
+        "destructive-foreground": white,
+        success: "142 71% 45%",
+        warning: "38 92% 50%",
+        border: "160 18% 86%",
+        input: "160 18% 88%",
+        ring: "160 84% 39%",
+      },
+      dark: {
+        background: "170 34% 11%",
+        foreground: "150 30% 92%",
+        card: "170 32% 15%",
+        "card-foreground": "150 30% 92%",
+        popover: "170 30% 17%",
+        "popover-foreground": "150 30% 92%",
+        elevated: "170 30% 17%",
+        "elevated-foreground": "150 30% 92%",
+        muted: "170 28% 19%",
+        "muted-foreground": "150 18% 66%",
+        "faint-foreground": "150 14% 52%",
+        primary: "160 84% 45%",
+        "primary-foreground": "170 34% 9%",
+        vermilion: "28 95% 58%",
+        "vermilion-foreground": white,
+        accent: "189 90% 52%",
+        "accent-foreground": "170 34% 9%",
+        destructive: "0 80% 64%",
+        "destructive-foreground": white,
+        success: "142 68% 52%",
+        warning: "38 92% 58%",
+        border: "170 22% 26%",
+        input: "170 22% 27%",
+        ring: "160 84% 45%",
+      },
+    },
+  },
+  {
+    key: "coral",
+    name: "暖阳珊瑚",
+    swatch: { light: "330 81% 60%", dark: "330 81% 68%" },
+    tokens: {
+      light: {
+        background: "280 30% 97%",
+        foreground: "300 20% 14%",
+        card: white,
+        "card-foreground": "300 20% 14%",
+        popover: white,
+        "popover-foreground": "300 20% 14%",
+        elevated: white,
+        "elevated-foreground": "300 20% 14%",
+        muted: "290 26% 94%",
+        "muted-foreground": "290 12% 42%",
+        "faint-foreground": "290 10% 60%",
+        primary: "330 81% 60%",
+        "primary-foreground": white,
+        vermilion: "40 95% 53%",
+        "vermilion-foreground": "300 30% 12%",
+        accent: "189 90% 45%",
+        "accent-foreground": white,
+        destructive: "0 84% 60%",
+        "destructive-foreground": white,
+        success: "152 68% 42%",
+        warning: "38 92% 50%",
+        border: "290 18% 88%",
+        input: "290 18% 89%",
+        ring: "330 81% 60%",
+      },
+      dark: {
+        background: "290 32% 13%",
+        foreground: "300 30% 93%",
+        card: "290 30% 17%",
+        "card-foreground": "300 30% 93%",
+        popover: "290 28% 19%",
+        "popover-foreground": "300 30% 93%",
+        elevated: "290 28% 19%",
+        "elevated-foreground": "300 30% 93%",
+        muted: "290 26% 21%",
+        "muted-foreground": "300 18% 68%",
+        "faint-foreground": "300 14% 54%",
+        primary: "330 81% 68%",
+        "primary-foreground": "290 32% 12%",
+        vermilion: "42 95% 60%",
+        "vermilion-foreground": "290 32% 12%",
+        accent: "189 86% 56%",
+        "accent-foreground": "290 32% 12%",
+        destructive: "0 80% 64%",
+        "destructive-foreground": white,
+        success: "152 64% 52%",
+        warning: "38 92% 58%",
+        border: "290 22% 28%",
+        input: "290 22% 29%",
+        ring: "330 81% 68%",
+      },
+    },
+  },
+  {
+    key: "ink",
+    name: "静谧墨色",
+    swatch: { light: "220 14% 24%", dark: "0 0% 98%" },
+    tokens: {
+      light: {
+        background: "220 20% 99.5%",
+        foreground: "220 14% 10%",
+        card: white,
+        "card-foreground": "220 14% 10%",
+        popover: white,
+        "popover-foreground": "220 14% 10%",
+        elevated: white,
+        "elevated-foreground": "220 14% 10%",
+        muted: "220 14% 97%",
+        "muted-foreground": "220 9% 44%",
+        "faint-foreground": "220 9% 62%",
+        primary: "220 14% 24%",
+        "primary-foreground": white,
+        vermilion: "355 72% 52%",
+        "vermilion-foreground": white,
+        accent: "238 70% 56%",
+        "accent-foreground": white,
+        destructive: "0 70% 48%",
+        "destructive-foreground": white,
+        success: "142 60% 38%",
+        warning: "38 80% 48%",
+        border: "220 13% 90%",
+        input: "220 13% 88%",
+        ring: "220 14% 24%",
+      },
+      dark: {
+        background: "220 20% 9%",
+        foreground: "220 14% 96%",
+        card: "220 16% 12.5%",
+        "card-foreground": "220 14% 96%",
+        popover: "220 16% 14%",
+        "popover-foreground": "220 14% 96%",
+        elevated: "220 16% 14%",
+        "elevated-foreground": "220 14% 96%",
+        muted: "220 14% 16%",
+        "muted-foreground": "220 10% 64%",
+        "faint-foreground": "220 8% 50%",
+        primary: "0 0% 98%",
+        "primary-foreground": "220 20% 8%",
+        vermilion: "355 74% 62%",
+        "vermilion-foreground": white,
+        accent: "238 70% 68%",
+        "accent-foreground": "220 20% 8%",
+        destructive: "0 66% 56%",
+        "destructive-foreground": white,
+        success: "142 55% 52%",
+        warning: "38 80% 58%",
+        border: "220 14% 21.5%",
+        input: "220 14% 22%",
+        ring: "238 70% 68%",
+      },
+    },
+  },
+  {
+    key: "corporate",
+    name: "企业雪白",
+    swatch: { light: "224 56% 30%", dark: "224 70% 62%" },
+    tokens: {
+      light: {
+        // —— 雪白底:99% 亮度带极淡冷调,避免死白;远比 indigo 的 96% 蓝灰底更干净 ——
+        background: "220 40% 99%",
+        foreground: "222 26% 13%", // 深靛墨字:非纯黑,带克制色温
+        card: white,
+        "card-foreground": "222 26% 13%",
+        popover: white,
+        "popover-foreground": "222 26% 13%",
+        elevated: white,
+        "elevated-foreground": "222 26% 13%",
+        muted: "220 20% 96%", // 次级面:低饱和蓝灰浅,作 Stat 区/hover
+        "muted-foreground": "222 12% 40%",
+        "faint-foreground": "222 10% 58%",
+        // —— 主色:沉稳靛蓝(企业蓝 mid-navy),中低饱和,绝非鲜亮 ——
+        primary: "224 56% 30%",
+        "primary-foreground": white,
+        vermilion: "28 80% 50%", // 琥珀降一档可控,保留 4 类主角语义
+        "vermilion-foreground": white,
+        accent: "218 60% 42%", // 略浅一档的蓝,作链接/tag
+        "accent-foreground": white,
+        destructive: "0 72% 50%",
+        "destructive-foreground": white,
+        success: "152 56% 38%",
+        warning: "38 80% 48%",
+        border: "220 16% 90%", // 弱发丝,企业级低对比分层
+        input: "220 16% 90%",
+        ring: "224 56% 30%",
+      },
+      dark: {
+        // —— 靛蓝深底:纵深梯度,底深 / card 浮起 / popover 最亮 ——
+        background: "224 32% 11%",
+        foreground: "220 20% 92%",
+        card: "224 28% 14%",
+        "card-foreground": "220 20% 92%",
+        popover: "224 26% 16%",
+        "popover-foreground": "220 20% 92%",
+        elevated: "224 26% 16%",
+        "elevated-foreground": "220 20% 92%",
+        muted: "224 24% 18%",
+        "muted-foreground": "220 14% 66%",
+        "faint-foreground": "220 12% 52%",
+        // —— 主色:深色下提亮靛蓝,沉稳不艳 ——
+        primary: "224 70% 62%",
+        "primary-foreground": "224 32% 10%",
+        vermilion: "32 88% 58%",
+        "vermilion-foreground": "224 32% 10%",
+        accent: "210 70% 66%",
+        "accent-foreground": "224 32% 10%",
+        destructive: "0 70% 62%",
+        "destructive-foreground": white,
+        success: "152 56% 52%",
+        warning: "38 84% 58%",
+        border: "224 18% 24%",
+        input: "224 18% 25%",
+        ring: "224 70% 62%",
+      },
+    },
+  },
+];
+
+export const DEFAULT_SCHEME: ColorSchemeKey = "corporate";
+
+export function getScheme(key: ColorSchemeKey): ColorScheme {
+  return SCHEMES.find((s) => s.key === key) ?? SCHEMES[0];
+}

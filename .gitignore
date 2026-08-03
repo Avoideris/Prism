@@ -1,0 +1,38 @@
+# ==== 密钥与本地配置（务必先于 git init 生效）====
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# ==== Python ====
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ==== 数据库 / 运行产物 ====
+*.db
+*.sqlite
+*.sqlite3
+backend/atp_dev.db
+backend/uploads/
+backend/allure_reports/
+backend/reports_output/
+backend/_backend.log
+*.log
+
+# ==== Node / Next.js ====
+node_modules/
+.next/
+out/
+frontend/.env.local
+next-env.d.ts
+
+# ==== 编辑器 / 系统 ====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

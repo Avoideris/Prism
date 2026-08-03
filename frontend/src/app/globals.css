@@ -1,0 +1,206 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ============================================================
+   设计 token —— 企业雪白 (Corporate) 为默认 / 活力蓝紫等为运行时可选
+   原则：雪白底浮纯白纸面，沉稳靛蓝主色克制登场；分层靠发丝分隔与色面浮起。
+   默认 :root 对齐 corporate 浅色档底色，防首屏闪蓝灰；js 注入前即见雪白。
+   ============================================================ */
+@layer base {
+  :root {
+    /* —— 背景层 —— 雪白底带极淡冷调,纯白纸面浮起 —— */
+    --background: 220 40% 99%;           /* 页面底:雪白 ~FCFDFE */
+    --foreground: 222 26% 13%;           /* 主文字:深靛墨,非纯黑 */
+
+    --card: 0 0% 100%;                   /* 内容面:纯白,较蓝灰底明显浮起 */
+    --card-foreground: 222 30% 16%;
+
+    --popover: 0 0% 100%;                /* 浮层:最亮,浮于内容之上 */
+    --popover-foreground: 222 30% 16%;
+
+    /* —— 浮层级(命名):供顶光/Topbar 下沉面,值同 card 留扩展余地 —— */
+    --elevated: 0 0% 100%;
+    --elevated-foreground: 222 30% 16%;
+
+    /* —— 次级层 —— 沉一档低饱和蓝灰,作 Stat 区/hover 面 —— */
+    --muted: 220 20% 96%;
+    --muted-foreground: 222 12% 40%;
+    --faint-foreground: 222 10% 58%;
+
+    /* —— 强调主色:沉稳靛蓝(企业蓝),中低饱和克制登场,承担按钮/选中/主操作 —— */
+    --primary: 224 56% 30%;
+    --primary-foreground: 0 0% 100%;
+
+    /* —— 琥珀橙:生命色,运行中 / 主指标 / live 计数,降一档可控 —— */
+    --vermilion: 28 80% 50%;
+    --vermilion-foreground: 0 0% 100%;
+
+    /* —— accent 蓝:链接 / 参数化 tag,略浅一档的蓝 —— */
+    --accent: 218 60% 42%;
+    --accent-foreground: 0 0% 100%;
+
+    --destructive: 0 72% 50%;
+    --destructive-foreground: 0 0% 100%;
+
+    --success: 152 56% 38%;
+    --warning: 38 80% 48%;
+
+    --border: 220 16% 90%;               /* 发丝线:弱对比,雪白底上低可见 */
+    --input: 220 16% 90%;
+    --ring: 224 56% 30%;                 /* 聚焦环:主色靛蓝 */
+
+    --radius: 0.625rem;
+  }
+
+  .dark {
+    /* —— 背景层 —— 企业靛蓝深底:纵深梯度,底深 / card 浮起 / popover 最亮 —— */
+    --background: 224 32% 11%;           /* 深靛蓝底 (~(224,32,11) ≈ #131722) */
+    --foreground: 220 20% 92%;           /* 主文字:近白带克制色温 */
+
+    --card: 224 28% 14%;                 /* 内容面:提 ~3% 浮于底 */
+    --card-foreground: 220 20% 92%;
+
+    --popover: 224 26% 16%;              /* 浮层:最亮 */
+    --popover-foreground: 220 20% 92%;
+
+    /* —— 浮层级:供顶光/Topbar 下沉面 —— */
+    --elevated: 224 26% 16%;
+    --elevated-foreground: 220 20% 92%;
+
+    /* —— 次级层 —— */
+    --muted: 224 24% 18%;
+    --muted-foreground: 220 14% 66%;
+    --faint-foreground: 220 12% 52%;
+
+    /* —— 强调主色:深色下提亮靛蓝,沉稳不艳 —— */
+    --primary: 224 70% 62%;
+    --primary-foreground: 224 32% 10%;
+
+    /* —— 琥珀橙:深色下提亮,从深底跳出 —— */
+    --vermilion: 32 88% 58%;
+    --vermilion-foreground: 224 32% 10%;
+
+    /* —— accent 蓝:深色下用更亮的蓝 —— */
+    --accent: 210 70% 66%;
+    --accent-foreground: 224 32% 10%;
+
+    --destructive: 0 70% 62%;            /* 深色下提亮的红 */
+    --destructive-foreground: 0 0% 100%;
+
+    --success: 152 56% 52%;              /* 深色下提亮的翠绿 */
+    --warning: 38 84% 58%;               /* 深色下提亮的琥珀 */
+
+    --border: 224 18% 24%;               /* 弱发丝,深底上低可见但够分层 */
+    --input: 224 18% 25%;
+    --ring: 224 70% 62%;                 /* 聚焦环:靛蓝 */
+  }
+
+  * {
+    @apply border-border;
+  }
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    @apply bg-background text-foreground;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11", "ss01";
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* —— 数字即视觉：指标数字等宽对齐 —— */
+  .tnum,
+  [data-stat] {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1, "cv02" 1, "cv11" 1;
+  }
+
+  /* —— 眉题:caption + 极宽字距 + 墨色克制 —— 编辑式 section 编号(收敛自朱砂) —— */
+  .eyebrow {
+    font-size: 0.6875rem;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+    color: hsl(var(--muted-foreground));
+    font-weight: 600;
+  }
+
+  /* —— 聚焦可达性：用 ring 取代默认轮廓 —— */
+  :focus-visible {
+    @apply outline-none ring-2 ring-ring/30;
+  }
+
+  /* —— 尊重 reduced motion —— */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+/* ============================================================
+   滚动条 —— 极简发丝级
+   ============================================================ */
+@layer utilities {
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: hsl(var(--border));
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: hsl(var(--muted-foreground) / 0.5);
+  }
+
+  .scrollbar-none {
+    scrollbar-width: none;
+  }
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* ============================================================
+   过场动画 —— 内容区极克制淡入上浮
+   ============================================================ */
+@keyframes fadeInUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@layer utilities {
+  .anim-fade-in-up {
+    animation: fadeInUp 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
+/* 内容包裹层淡入（与 AppShell 的 [data-content] 联动） */
+main [data-content] {
+  animation: fadeInUp 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* ============================================================
+   内容区顶光 —— 极淡全幅空气感:光从顶部来,向下渐隐;无噪点无图案
+   浅色下近乎不可见的"上方略亮一点",深色下顶部微亮带,制造纵深
+   ============================================================ */
+main {
+  background-image:
+    radial-gradient(110% 50% at 50% -6%, hsl(var(--elevated) / 0.55) 0%, transparent 55%);
+  background-repeat: no-repeat;
+  background-attachment: fixed;
+}

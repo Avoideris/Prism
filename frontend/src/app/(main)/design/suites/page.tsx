@@ -1,0 +1,488 @@
+"use client";
+
+import { useState, useEffect } from "react";
+import { Plus, Trash2, Play, Layers, Loader2, ChevronUp, ChevronDown, Power } from "lucide-react";
+import {
+  PageHeader,
+  Button,
+  Card,
+  Input,
+  Textarea,
+  Select,
+  Modal,
+  EmptyState,
+  StatusBadge,
+  MethodBadge,
+} from "@/components/ui";
+import {
+  useProjects,
+  useSuites,
+  useSuiteCases,
+  useCases,
+  useEnvironments,
+  createSuite,
+  deleteSuite,
+  setSuiteCases,
+  runTests,
+  type SuiteItem,
+} from "@/lib/hooks";
+
+export default function SuitesPage() {
+  const { data: projects } = useProjects();
+  const [projectId, setProjectId] = useState<number | null>(null);
+  const activeProject = projectId ?? projects?.[0]?.id ?? null;
+
+  const { data: suites, isLoading } = useSuites(activeProject);
+  const [activeSuite, setActiveSuite] = useState<SuiteItem | null>(null);
+  const { data: suiteCases } = useSuiteCases(activeSuite?.id ?? null);
+  const { data: allCases } = useCases(activeProject);
+  const { data: envs } = useEnvironments(activeProject);
+
+  const [createOpen, setCreateOpen] = useState(false);
+  const [pickOpen, setPickOpen] = useState(false);
+  const [picked, setPicked] = useState<{ case_id: number; enabled: number }[]>([]);
+  const [form, setForm] = useState({ name: "", description: "", on_failure: "continue" });
+
+  const [running, setRunning] = useState(false);
+  const [envId, setEnvId] = useState<number | null>(null);
+  const [result, setResult] = useState<{
+    status: string;
+    total: number;
+    passed: number;
+    failed: number;
+  } | null>(null);
+
+  // 默认选中首个套件
+  useEffect(() => {
+    if (!activeSuite && suites && suites.length > 0) setActiveSuite(suites[0]);
+    if (activeSuite && suites && !suites.find((s) => s.id === activeSuite.id)) {
+      setActiveSuite(suites[0] ?? null);
+    }
+  }, [suites, activeSuite]);
+
+  // 打开选择器时预填当前套件用例（保留顺序 + 启停状态）
+  useEffect(() => {
+    if (pickOpen && suiteCases) {
+      setPicked(
+        [...suiteCases]
+          .sort((a, b) => a.order_no - b.order_no)
+          .map((c) => ({ case_id: c.case_id, enabled: c.enabled })),
+      );
+    }
+  }, [pickOpen, suiteCases]);
+
+  async function handleCreate() {
+    if (!activeProject || !form.name.trim()) return;
+    await createSuite({ project_id: activeProject, ...form });
+    setCreateOpen(false);
+    setForm({ name: "", description: "", on_failure: "continue" });
+  }
+
+  async function handleSaveCases() {
+    if (!activeSuite) return;
+    await setSuiteCases(
+      activeSuite.id,
+      picked.map((p) => ({ case_id: p.case_id, enabled: p.enabled })),
+    );
+    setPickOpen(false);
+  }
+
+  async function handleRunSuite() {
+    if (!activeSuite) return;
+    setRunning(true);
+    try {
+      const res = await runTests({
+        name: `套件执行：${activeSuite.name}`,
+        suite_id: activeSuite.id,
+        env_id: envId ?? undefined,
+      });
+      setResult(res);
+    } catch (e) {
+      alert("执行失败：" + (e instanceof Error ? e.message : "未知错误"));
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  return (
+    <div className="space-y-10">
+      <PageHeader
+        eyebrow="04 / 设计"
+        title="用例套件"
+        description="将多个用例组装成套件,一键批量执行"
+        actions={
+          <div className="flex items-center gap-2">
+            <Select
+              value={activeProject ?? ""}
+              onChange={(e) => {
+                setProjectId(Number(e.target.value));
+                setActiveSuite(null);
+              }}
+            >
+              {projects?.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </Select>
+            <Button onClick={() => setCreateOpen(true)} disabled={!activeProject}>
+              <Plus className="h-4 w-4" /> 新建套件
+            </Button>
+          </div>
+        }
+      />
+
+      {isLoading ? (
+        <Card className="p-8 text-center text-body text-muted-foreground">加载中…</Card>
+      ) : !suites || suites.length === 0 ? (
+        <EmptyState
+          title="还没有用例套件"
+          action={
+            <Button onClick={() => setCreateOpen(true)} disabled={!activeProject}>
+              <Plus className="h-4 w-4" /> 新建套件
+            </Button>
+          }
+        />
+      ) : (
+        /* 套件列表 <lg Select; lg+ 双栏 */
+        <div className="flex flex-col gap-4 lg:grid lg:grid-cols-[280px_1fr] lg:gap-6">
+          {/* 套件列表 */}
+          <div>
+            <Select
+              className="w-full lg:hidden"
+              value={String(activeSuite?.id ?? "")}
+              onChange={(e) => {
+                const id = e.target.value ? Number(e.target.value) : null;
+                setActiveSuite(suites.find((s) => s.id === id) ?? null);
+              }}
+            >
+              <option value="" disabled>选择套件…</option>
+              {suites.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name} · {s.case_count}
+                </option>
+              ))}
+            </Select>
+
+            <Card className="hidden p-2 lg:block">
+              {suites.map((s) => (
+                <div
+                  key={s.id}
+                  onClick={() => setActiveSuite(s)}
+                  className={
+                    "group flex cursor-pointer items-center gap-2 rounded-md px-3 py-2.5 text-body transition-colors " +
+                    (activeSuite?.id === s.id
+                      ? "bg-muted font-medium text-foreground"
+                      : "text-muted-foreground hover:bg-muted/60")
+                  }
+                >
+                  <Layers className="h-4 w-4 shrink-0 text-faint-foreground" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate">{s.name}</div>
+                    <div className="tnum text-caption text-faint-foreground">{s.case_count} 个用例</div>
+                  </div>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (confirm(`删除套件「${s.name}」?`)) deleteSuite(s.id);
+                    }}
+                    className="text-faint-foreground opacity-0 transition-opacity hover:text-destructive group-hover:opacity-100"
+                    aria-label="删除套件"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </Card>
+          </div>
+
+          {/* 套件详情 */}
+          <Card className="p-5">
+            {!activeSuite ? (
+              <div className="py-12 text-center text-body text-muted-foreground">请选择套件</div>
+            ) : (
+              <>
+                <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div>
+                    <h3 className="text-h3 text-foreground">{activeSuite.name}</h3>
+                    <p className="mt-0.5 text-small text-muted-foreground">
+                      {activeSuite.description || "暂无描述"}
+                    </p>
+                    <span className="mt-1.5 inline-flex rounded bg-muted px-2 py-0.5 text-caption text-muted-foreground">
+                      失败策略:{activeSuite.on_failure === "stop" ? "中止执行" : "继续执行"}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Select
+                      value={envId ?? ""}
+                      onChange={(e) => setEnvId(e.target.value ? Number(e.target.value) : null)}
+                    >
+                      <option value="">不指定环境</option>
+                      {envs?.map((en) => (
+                        <option key={en.id} value={en.id}>
+                          {en.name}
+                        </option>
+                      ))}
+                    </Select>
+                    <Button variant="default" onClick={() => setPickOpen(true)}>
+                      <Plus className="h-4 w-4" /> 管理用例
+                    </Button>
+                    <Button
+                      onClick={handleRunSuite}
+                      disabled={running || !suiteCases || suiteCases.length === 0}
+                    >
+                      {running ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" /> 执行中
+                        </>
+                      ) : (
+                        <>
+                          <Play className="h-4 w-4" /> 执行套件
+                        </>
+                      )}
+                    </Button>
+                  </div>
+                </div>
+
+                {/* 结果横幅 —— hairline vital-sign:失败=朱砂、通过=墨、共=muted */}
+                {result && (
+                  <div className="mb-4 flex flex-wrap items-center gap-x-6 gap-y-2 border-y border-border py-3 text-small">
+                    <StatusBadge status={result.status} />
+                    <span className="tnum text-foreground">
+                      <span className="text-destructive">{result.failed}</span> 失败
+                    </span>
+                    <span className="tnum text-foreground">{result.passed} 通过</span>
+                    <span className="tnum text-muted-foreground">共 {result.total}</span>
+                  </div>
+                )}
+
+                {!suiteCases || suiteCases.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-border/70 py-10 text-center text-small text-muted-foreground">
+                    套件内暂无用例,点击「管理用例」添加
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {suiteCases.map((c, idx) => (
+                      <div
+                        key={c.item_id}
+                        className={`flex items-center gap-3 rounded-md border border-border px-3 py-2 ${
+                          c.enabled === 1 ? "" : "opacity-50"
+                        }`}
+                      >
+                        <span className="tnum w-6 text-caption text-faint-foreground">{idx + 1}</span>
+                        {c.method && <MethodBadge method={c.method} />}
+                        <span className="flex-1 truncate text-body text-foreground">{c.name}</span>
+                        <span className="truncate text-caption text-muted-foreground">{c.url}</span>
+                        {c.enabled === 0 && (
+                          <span className="shrink-0 text-caption text-muted-foreground">
+                            已禁用
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {/* 新建套件 */}
+      <Modal
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        title="新建用例套件"
+        footer={
+          <>
+            <Button variant="default" onClick={() => setCreateOpen(false)}>
+              取消
+            </Button>
+            <Button onClick={handleCreate}>保存</Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <div>
+            <label className="mb-1.5 block text-small text-muted-foreground">套件名称</label>
+            <Input
+              className="w-full"
+              value={form.name}
+              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              placeholder="如:登录冒烟套件"
+            />
+          </div>
+          <div>
+            <label className="mb-1.5 block text-small text-muted-foreground">描述</label>
+            <Textarea
+              className="w-full"
+              rows={2}
+              value={form.description}
+              onChange={(e) => setForm({ ...form, description: e.target.value })}
+            />
+          </div>
+          <div>
+            <label className="mb-1.5 block text-small text-muted-foreground">失败策略</label>
+            <Select
+              className="w-full"
+              value={form.on_failure}
+              onChange={(e) => setForm({ ...form, on_failure: e.target.value })}
+            >
+              <option value="continue">继续执行后续用例</option>
+              <option value="stop">中止执行</option>
+            </Select>
+          </div>
+        </div>
+      </Modal>
+
+      {/* 管理用例 */}
+      <Modal
+        open={pickOpen}
+        onClose={() => setPickOpen(false)}
+        title="管理套件用例"
+        width="max-w-3xl"
+        footer={
+          <>
+            <Button variant="default" onClick={() => setPickOpen(false)}>
+              取消
+            </Button>
+            <Button onClick={handleSaveCases}>保存(已选 {picked.length})</Button>
+          </>
+        }
+      >
+        {!allCases || allCases.length === 0 ? (
+          <div className="py-8 text-center text-body text-muted-foreground">该项目暂无用例</div>
+        ) : (
+          <div className="space-y-5">
+            {/* 已选：按执行顺序，可上下移动、启停、移除 */}
+            <div>
+              <div className="mb-2 text-caption uppercase tracking-wide text-muted-foreground">
+                执行顺序（拖动顺序即执行顺序，可禁用单条）
+              </div>
+              {picked.length === 0 ? (
+                <div className="rounded-md border border-border px-3 py-6 text-center text-small text-muted-foreground">
+                  尚未选入用例，从下方添加
+                </div>
+              ) : (
+                <div className="max-h-56 space-y-px overflow-y-auto">
+                  {picked.map((p, idx) => {
+                    const c = allCases.find((x) => x.id === p.case_id);
+                    if (!c) return null;
+                    const on = p.enabled === 1;
+                    return (
+                      <div
+                        key={p.case_id}
+                        className={`flex items-center gap-2 rounded px-2 py-2 transition-colors hover:bg-muted/60 ${
+                          on ? "" : "opacity-50"
+                        }`}
+                      >
+                        <span className="w-5 shrink-0 text-center text-caption tnum text-faint-foreground">
+                          {idx + 1}
+                        </span>
+                        <div className="flex shrink-0 flex-col">
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() =>
+                              setPicked((prev) => {
+                                const next = [...prev];
+                                [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                return next;
+                              })
+                            }
+                            className="text-faint-foreground transition-colors hover:text-foreground disabled:opacity-30"
+                            title="上移"
+                          >
+                            <ChevronUp className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === picked.length - 1}
+                            onClick={() =>
+                              setPicked((prev) => {
+                                const next = [...prev];
+                                [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+                                return next;
+                              })
+                            }
+                            className="text-faint-foreground transition-colors hover:text-foreground disabled:opacity-30"
+                            title="下移"
+                          >
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPicked((prev) =>
+                              prev.map((it) =>
+                                it.case_id === p.case_id
+                                  ? { ...it, enabled: it.enabled === 1 ? 0 : 1 }
+                                  : it,
+                              ),
+                            )
+                          }
+                          className={`shrink-0 rounded p-1 transition-colors ${
+                            on
+                              ? "text-success hover:bg-success/10"
+                              : "text-faint-foreground hover:bg-muted"
+                          }`}
+                          title={on ? "启用中，点击禁用" : "已禁用，点击启用"}
+                        >
+                          <Power className="h-3.5 w-3.5" />
+                        </button>
+                        {c.method && <MethodBadge method={c.method} />}
+                        <span className="flex-1 truncate text-body text-foreground">{c.name}</span>
+                        <span className="hidden truncate text-caption text-muted-foreground sm:block sm:max-w-[40%]">
+                          {c.url}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPicked((prev) => prev.filter((x) => x.case_id !== p.case_id))
+                          }
+                          className="shrink-0 text-faint-foreground transition-colors hover:text-destructive"
+                          title="移出套件"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* 未选：勾选添加到末尾 */}
+            <div>
+              <div className="mb-2 text-caption uppercase tracking-wide text-muted-foreground">
+                添加用例
+              </div>
+              <div className="max-h-56 space-y-px overflow-y-auto">
+                {allCases
+                  .filter((c) => !picked.some((p) => p.case_id === c.id))
+                  .map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() =>
+                        setPicked((prev) => [...prev, { case_id: c.id, enabled: 1 }])
+                      }
+                      className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-2 text-left transition-colors hover:bg-muted/60"
+                    >
+                      <Plus className="h-3.5 w-3.5 shrink-0 text-faint-foreground" />
+                      {c.method && <MethodBadge method={c.method} />}
+                      <span className="flex-1 truncate text-body text-foreground">{c.name}</span>
+                      <span className="hidden truncate text-caption text-muted-foreground sm:block sm:max-w-[40%]">
+                        {c.url}
+                      </span>
+                    </button>
+                  ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}
