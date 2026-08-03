@@ -26,15 +26,18 @@ passlib[bcrypt]==1.7.4
 python-jose[cryptography]==3.3.0
 
 # 测试引擎
-pytest==8.1.1
-pytest-asyncio==0.23.6
+# 版本按实际安装环境校准（原写 pytest==8.1.1 / pytest-asyncio==0.23.6 与实装不符）
+pytest==9.1.1
+pytest-asyncio==1.4.0
 allure-pytest==2.13.5
 locust==2.24.1
 playwright==1.42.0
+# 注意：playwright 装包后还需下载浏览器内核才能真跑 UI 用例：
+#   python -m playwright install chromium
 
 # 向量检索（知识库）
 # 生产可换 milvus / qdrant，这里用轻量方案
-numpy==1.26.4
+numpy==2.5.1
 
 # HTTP 客户端
 httpx==0.27.0
@@ -42,6 +45,7 @@ httpx==0.27.0
 # 工具
 python-dotenv==1.0.1
 loguru==0.7.2
+psutil==7.2.2          # 性能测试采集 CPU（PF-04）
 
 # JS 前置脚本执行（探测式：未安装则 JS 前置跳过，不诈称执行）
 # quickjs>=1.19

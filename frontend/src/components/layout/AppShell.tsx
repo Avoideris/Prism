@@ -9,9 +9,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   return (
-    <div className="flex h-screen overflow-hidden bg-background">
+    <div data-app-shell className="flex h-screen overflow-hidden bg-background">
       {/* 桌面常驻侧栏（lg 及以上） */}
-      <div className="hidden lg:flex">
+      <div className="relative z-[1] hidden lg:flex">
         <Sidebar />
       </div>
 
@@ -28,7 +28,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       )}
 
-      <div className="flex flex-1 flex-col overflow-hidden">
+      <div className="relative z-[1] flex flex-1 flex-col overflow-hidden">
         <Topbar onOpenNav={() => setMobileNavOpen(true)} />
         <main className="relative flex-1 overflow-y-auto bg-background">
           <div

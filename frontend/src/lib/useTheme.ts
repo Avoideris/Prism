@@ -5,9 +5,16 @@ import {
   SCHEMES,
   DEFAULT_SCHEME,
   getScheme,
+  resolveMaterial,
   type ColorSchemeKey,
+  type Material,
   type ThemeTokens,
 } from "./themes";
+import {
+  MATERIAL_KEY,
+  MATERIAL_TOUCHED_KEY,
+  materialOnSchemeChange,
+} from "./material";
 
 type Mode = "light" | "dark";
 const MODE_KEY = "theme";
@@ -36,6 +43,16 @@ function readScheme(): ColorSchemeKey {
   return DEFAULT_SCHEME;
 }
 
+/** 材质只是 html 上的一个属性——材质 token 全在 CSS 里，无需 JS 注入。 */
+function applyMaterial(m: Material) {
+  document.documentElement.setAttribute("data-material", m);
+  localStorage.setItem(MATERIAL_KEY, m);
+}
+
+function readMaterial(scheme: ColorSchemeKey): Material {
+  return resolveMaterial(localStorage.getItem(MATERIAL_KEY), scheme);
+}
+
 /**
  * 主题钩子：明暗（light/dark）与色相方案两维解耦。
  * - 明暗 → 切 html 的 .dark 类（沿用旧机制，globals.css 的顶光/动画仍生效）。
@@ -47,15 +64,20 @@ export function useTheme() {
   const [scheme, setSchemeState] = useState<ColorSchemeKey | undefined>(
     undefined,
   );
+  const [material, setMaterialState] = useState<Material | undefined>(undefined);
 
   // 挂载时同步持久化状态并注入 token
   useEffect(() => {
     const m = readMode();
     const sc = readScheme();
+    const mat = readMaterial(sc);
     document.documentElement.classList.toggle("dark", m === "dark");
+    document.documentElement.setAttribute("data-color-scheme", sc);
     applyTokens(getScheme(sc).tokens[m]);
+    applyMaterial(mat);
     setModeState(m);
     setSchemeState(sc);
+    setMaterialState(mat);
   }, []);
 
   const setMode = useCallback(
@@ -77,6 +99,21 @@ export function useTheme() {
       : "light";
     applyTokens(getScheme(sc).tokens[m]);
     setSchemeState(sc);
+
+    // 材质联动：用户没手动改过时，跟随目标色板的默认材质
+    const next = materialOnSchemeChange({
+      touched: localStorage.getItem(MATERIAL_TOUCHED_KEY) === "1",
+      current: readMaterial(sc),
+      nextScheme: sc,
+    });
+    applyMaterial(next);
+    setMaterialState(next);
+  }, []);
+
+  const setMaterial = useCallback((m: Material) => {
+    localStorage.setItem(MATERIAL_TOUCHED_KEY, "1");
+    applyMaterial(m);
+    setMaterialState(m);
   }, []);
 
   const toggle = useCallback(() => {
@@ -86,10 +123,13 @@ export function useTheme() {
   return {
     mode,
     scheme,
+    material,
     toggle,
     setMode,
     setScheme,
+    setMaterial,
     schemes: SCHEMES,
     isDark: mode === "dark",
+    isGlass: material === "glass",
   };
 }

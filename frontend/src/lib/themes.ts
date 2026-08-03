@@ -13,7 +13,11 @@ export type ColorSchemeKey =
   | "emerald"
   | "coral"
   | "ink"
-  | "corporate";
+  | "corporate"
+  | "frost";
+
+/** 面板材质：实色 / macOS 磨砂玻璃。与明暗、色相三维正交。 */
+export type Material = "solid" | "glass";
 
 /** 一档明暗的完整语义 token（HSL 字符串，不含 hsl() 壳）。 */
 export interface ThemeTokens {
@@ -48,6 +52,8 @@ export interface ColorScheme {
   name: string; // 中文显示名
   swatch: { light: string; dark: string }; // 色块预览 HSL（主色+底色组合）
   tokens: { light: ThemeTokens; dark: ThemeTokens };
+  /** 选中此方案时的默认材质；未声明等于 "solid"。用户手动改过材质后不再生效。 */
+  defaultMaterial?: Material;
 }
 
 const white = "0 0% 100%";
@@ -354,10 +360,86 @@ export const SCHEMES: ColorScheme[] = [
       },
     },
   },
+  {
+    key: "frost",
+    name: "简白",
+    swatch: { light: "212 92% 45%", dark: "205 90% 62%" },
+    defaultMaterial: "glass",
+    tokens: {
+      light: {
+        // —— 比 corporate 更轻更中性:去掉企业蓝的方向感,主色提亮为清透天青 ——
+        background: "210 30% 99%",
+        foreground: "215 25% 15%",
+        card: white,
+        "card-foreground": "215 25% 15%",
+        popover: white,
+        "popover-foreground": "215 25% 15%",
+        elevated: white,
+        "elevated-foreground": "215 25% 15%",
+        muted: "210 24% 97%",
+        "muted-foreground": "215 12% 42%",
+        "faint-foreground": "215 10% 60%",
+        primary: "212 92% 45%",
+        "primary-foreground": white,
+        vermilion: "28 85% 52%",
+        "vermilion-foreground": white,
+        accent: "199 89% 48%",
+        "accent-foreground": white,
+        destructive: "0 75% 55%",
+        "destructive-foreground": white,
+        success: "152 60% 40%",
+        warning: "38 88% 50%",
+        border: "214 20% 92%",
+        input: "214 20% 90%",
+        ring: "212 92% 45%",
+      },
+      dark: {
+        background: "215 28% 12%",
+        foreground: "210 22% 93%",
+        card: "215 25% 15%",
+        "card-foreground": "210 22% 93%",
+        popover: "215 24% 17%",
+        "popover-foreground": "210 22% 93%",
+        elevated: "215 24% 17%",
+        "elevated-foreground": "210 22% 93%",
+        muted: "215 22% 19%",
+        "muted-foreground": "210 15% 67%",
+        "faint-foreground": "210 12% 53%",
+        primary: "205 90% 62%",
+        "primary-foreground": "215 28% 10%",
+        vermilion: "32 88% 60%",
+        "vermilion-foreground": "215 28% 10%",
+        accent: "193 85% 58%",
+        "accent-foreground": "215 28% 10%",
+        destructive: "0 72% 62%",
+        "destructive-foreground": white,
+        success: "152 58% 52%",
+        warning: "38 86% 58%",
+        border: "215 18% 25%",
+        input: "215 18% 26%",
+        ring: "205 90% 62%",
+      },
+    },
+  },
 ];
 
 export const DEFAULT_SCHEME: ColorSchemeKey = "corporate";
 
+export const DEFAULT_MATERIAL: Material = "solid";
+
 export function getScheme(key: ColorSchemeKey): ColorScheme {
   return SCHEMES.find((s) => s.key === key) ?? SCHEMES[0];
+}
+
+/**
+ * 解析当前应生效的材质。
+ * 优先级：localStorage 持久值 → 色板声明的 defaultMaterial → "solid"。
+ * 非法的持久值视同未设置。
+ */
+export function resolveMaterial(
+  stored: string | null,
+  schemeKey: ColorSchemeKey,
+): Material {
+  if (stored === "solid" || stored === "glass") return stored;
+  return getScheme(schemeKey).defaultMaterial ?? DEFAULT_MATERIAL;
 }

@@ -22,8 +22,9 @@ export const viewport: Viewport = {
   ],
 };
 
-/* 防首屏闪色：hydration 前据 localStorage 注入 .dark 类 + 选中色相的 CSS 变量。
-   token 表由构建期从 themes.ts 序列化注入，运行时单一数据源。 */
+/* 防首屏闪色：hydration 前据 localStorage 注入 .dark 类 + 选中色相的 CSS 变量 + 材质属性。
+   token 表由构建期从 themes.ts 序列化注入，运行时单一数据源。
+   材质解析优先级与 resolveMaterial 一致：持久值 → 色板的 defaultMaterial → solid。 */
 const themeScript = `(function(){try{
   var T=${JSON.stringify(SCHEMES)};
   var SC="${DEFAULT_SCHEME}";
@@ -37,6 +38,9 @@ const themeScript = `(function(){try{
   var mode=dark?'dark':'light';
   var s=null; for(var j=0;j<T.length;j++){if(T[j].key===sc){s=T[j];break;}}
   if(s){var t=s.tokens[mode];for(var k in t){document.documentElement.style.setProperty('--'+k,t[k]);}}
+  var mat=localStorage.getItem('material');
+  if(mat!=='solid'&&mat!=='glass'){mat=(s&&s.defaultMaterial)||'solid';}
+  document.documentElement.setAttribute('data-material',mat);
 }catch(e){}})();`;
 
 export default function RootLayout({

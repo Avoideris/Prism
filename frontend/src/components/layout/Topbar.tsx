@@ -2,7 +2,7 @@
 
 import { useState, useRef, useEffect } from "react";
 import { usePathname } from "next/navigation";
-import { Bell, Search, LogOut, ChevronDown, UserCircle, Menu, Sun, Moon, Palette, Check } from "lucide-react";
+import { Bell, Search, LogOut, ChevronDown, UserCircle, Menu, Sun, Moon, Palette, Check, Sparkles } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { useMyMenu, type MenuNode } from "@/lib/hooks";
 import { navigation } from "@/config/navigation";
@@ -40,7 +40,7 @@ function useBreadcrumb() {
 export function Topbar({ onOpenNav }: { onOpenNav?: () => void }) {
   const crumbs = useBreadcrumb();
   const { user, logout } = useAuth();
-  const { mode, scheme, toggle, setScheme, schemes, isDark } = useTheme();
+  const { mode, scheme, toggle, setScheme, setMaterial, schemes, isDark, isGlass } = useTheme();
   const [menuOpen, setMenuOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -63,7 +63,10 @@ export function Topbar({ onOpenNav }: { onOpenNav?: () => void }) {
   const initial = displayName.slice(0, 1).toUpperCase();
 
   return (
-    <header className="relative z-50 flex h-16 shrink-0 items-center gap-3 border-b border-border bg-card/80 px-4 backdrop-blur-sm sm:gap-4 sm:px-6">
+    <header
+      data-surface="shell"
+      className="relative z-50 flex h-16 shrink-0 items-center gap-3 border-b border-border bg-card px-4 sm:gap-4 sm:px-6"
+    >
       {/* 移动端菜单按钮 */}
       <button
         aria-label="打开导航"
@@ -111,7 +114,10 @@ export function Topbar({ onOpenNav }: { onOpenNav?: () => void }) {
           <Palette className="h-[18px] w-[18px]" />
         </button>
         {paletteOpen && (
-          <div className="absolute right-0 top-full z-50 mt-2 w-56 overflow-hidden rounded-lg border border-border bg-popover py-1.5 shadow">
+          <div
+            data-surface="overlay"
+            className="absolute right-0 top-full z-50 mt-2 w-56 overflow-hidden rounded-lg border border-border bg-popover py-1.5 shadow"
+          >
             <div className="px-3 py-1.5 text-caption font-medium uppercase tracking-wide text-muted-foreground">
               配色方案
             </div>
@@ -130,16 +136,33 @@ export function Topbar({ onOpenNav }: { onOpenNav?: () => void }) {
                   )}
                 >
                   <span
-                    className="h-5 w-5 shrink-0 rounded-full border border-black/10"
+                    className="relative h-5 w-5 shrink-0 overflow-hidden rounded-full border border-black/10"
                     style={{
                       background: `linear-gradient(135deg, hsl(${isDark ? s.swatch.dark : s.swatch.light}), hsl(${isDark ? s.swatch.dark : s.swatch.light}) 50%, hsl(${isDark ? s.tokens.dark.background : s.tokens.light.background}))`,
                     }}
-                  />
+                  >
+                    {/* 玻璃方案：叠一层半透明白，暗示材质 */}
+                    {s.defaultMaterial === "glass" && (
+                      <span className="absolute inset-x-0 bottom-0 top-1/2 bg-white/55 backdrop-blur-[1px]" />
+                    )}
+                  </span>
                   <span className="flex-1 text-left">{s.name}</span>
                   {active && <Check className="h-4 w-4 text-primary" />}
                 </button>
               );
             })}
+            <div className="my-1.5 h-px bg-border" />
+            <button
+              onClick={() => setMaterial(isGlass ? "solid" : "glass")}
+              className={cn(
+                "flex w-full items-center gap-3 px-3 py-2 text-small transition-colors hover:bg-muted",
+                isGlass ? "text-foreground" : "text-muted-foreground",
+              )}
+            >
+              <Sparkles className="h-5 w-5 shrink-0" />
+              <span className="flex-1 text-left">磨砂玻璃</span>
+              {isGlass && <Check className="h-4 w-4 text-primary" />}
+            </button>
           </div>
         )}
       </div>
@@ -176,7 +199,10 @@ export function Topbar({ onOpenNav }: { onOpenNav?: () => void }) {
         </button>
 
         {menuOpen && (
-          <div className="absolute right-0 top-full z-50 mt-2 w-52 overflow-hidden rounded-lg border border-border bg-popover py-1 shadow">
+          <div
+            data-surface="overlay"
+            className="absolute right-0 top-full z-50 mt-2 w-52 overflow-hidden rounded-lg border border-border bg-popover py-1 shadow"
+          >
             <div className="border-b border-border px-4 py-3">
               <div className="text-body font-medium text-foreground">{displayName}</div>
               <div className="text-caption text-muted-foreground">{user?.email}</div>

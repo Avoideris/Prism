@@ -110,6 +110,7 @@ export function ContextMenu({
       ref={ref}
       role="menu"
       tabIndex={-1}
+      data-surface="overlay"
       style={{ left: pos.x, top: pos.y }}
       className="fixed z-50 min-w-[168px] rounded-md border border-border bg-popover py-1 text-popover-foreground shadow outline-none"
       onKeyDown={(e) => {

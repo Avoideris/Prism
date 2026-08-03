@@ -204,3 +204,125 @@ main {
   background-repeat: no-repeat;
   background-attachment: fixed;
 }
+
+/* ============================================================
+   材质 —— 第三维度：solid（默认，无规则）/ glass（macOS 磨砂）
+   token 只描述"材质"，不描述颜色；颜色仍由 themes.ts 注入的 HSL 变量负责。
+   写在所有 @layer 之外：输出位置靠后 + 特异度 (0,2,0)，稳定覆盖 Tailwind 工具类。
+   ============================================================ */
+[data-material="glass"] {
+  --glass-bg: rgba(255, 255, 255, 0.52);
+  --glass-bg-strong: rgba(255, 255, 255, 0.78);
+  --glass-blur: 40px;
+  --glass-saturate: 200%;
+  --glass-border: rgba(255, 255, 255, 0.7);
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --glass-shadow: 0 8px 32px rgba(15, 23, 42, 0.1);
+}
+
+/* 深色玻璃换配方：深底上叠半透明白会发灰,改用半透明黑让背后的光透出来;
+   saturate 降到 160%（200% 会让光斑显脏）;亮边是深底上"玻璃厚度"的唯一线索。 */
+.dark[data-material="glass"] {
+  --glass-bg: rgba(18, 24, 38, 0.58);
+  --glass-bg-strong: rgba(18, 24, 38, 0.8);
+  --glass-blur: 40px;
+  --glass-saturate: 160%;
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  --glass-shadow: 0 8px 32px rgba(0, 0, 0, 0.36);
+}
+
+/* —— 标准档：外壳与卡片 —— */
+[data-material="glass"] [data-surface="shell"],
+[data-material="glass"] [data-surface="panel"] {
+  background-color: var(--glass-bg);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  border-color: var(--glass-border);
+  box-shadow: var(--glass-highlight), var(--glass-shadow);
+}
+
+/* —— 加密档：浮层要压住背后内容，数据面要保住表格可读性 —— */
+[data-material="glass"] [data-surface="overlay"],
+[data-material="glass"] [data-surface="data"] {
+  background-color: var(--glass-bg-strong);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  border-color: var(--glass-border);
+  box-shadow: var(--glass-highlight), var(--glass-shadow);
+}
+
+/* —— glass 态下 main 必须透明：它的 bg-background 与顶光渐变都会遮住光晕 —— */
+[data-material="glass"] main {
+  background-color: transparent;
+  background-image: none;
+}
+
+/* —— 背景光晕 —— 极淡冷调,静止不动画;色相取自当前主题,换色板时跟着变。
+   玻璃需要背后有东西可模糊,否则磨砂退化成灰白实色。 —— */
+[data-material="glass"] [data-app-shell]::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image:
+    radial-gradient(46% 38% at 14% 6%, hsl(var(--primary) / 0.16), transparent 64%),
+    radial-gradient(42% 34% at 86% 78%, hsl(var(--accent) / 0.13), transparent 64%);
+}
+
+/* 深色下需更亮才透得出来 */
+.dark[data-material="glass"] [data-app-shell]::before {
+  background-image:
+    radial-gradient(46% 38% at 14% 6%, hsl(var(--primary) / 0.22), transparent 64%),
+    radial-gradient(42% 34% at 86% 78%, hsl(var(--accent) / 0.18), transparent 64%);
+}
+
+/* —— 祖先上的 transform 会新建 backdrop root,使内部 backdrop-filter 失效。
+   glass 态下过场只做淡入,不做位移。 —— */
+@keyframes fadeInOnly {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+[data-material="glass"] main [data-content],
+[data-material="glass"] .anim-fade-in-up {
+  animation: fadeInOnly 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* ============================================================
+   降级 —— 用户偏好降低透明度 / 浏览器不支持 backdrop-filter
+   需恢复三样：面板实色、光晕隐藏、main 的背景色（glass 态设成了 transparent）
+   与 prefers-reduced-motion 相互独立，互不影响。
+   ============================================================ */
+@media (prefers-reduced-transparency: reduce) {
+  [data-material="glass"] [data-surface] {
+    background-color: hsl(var(--card));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border-color: hsl(var(--border));
+    box-shadow: none;
+  }
+  [data-material="glass"] [data-app-shell]::before,
+  .dark[data-material="glass"] [data-app-shell]::before {
+    display: none;
+  }
+  [data-material="glass"] main {
+    background-color: hsl(var(--background));
+  }
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  [data-material="glass"] [data-surface] {
+    background-color: hsl(var(--card));
+    border-color: hsl(var(--border));
+    box-shadow: none;
+  }
+  [data-material="glass"] [data-app-shell]::before {
+    display: none;
+  }
+  [data-material="glass"] main {
+    background-color: hsl(var(--background));
+  }
+}
+

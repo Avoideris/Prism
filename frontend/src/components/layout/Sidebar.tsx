@@ -37,7 +37,7 @@ function SidebarInner({ onNavigate }: { onNavigate?: () => void }) {
     setOpen((prev) => ({ ...prev, [title]: !prev[title] }));
 
   return (
-    <aside className="flex h-full w-64 flex-col border-r border-border bg-card">
+    <aside data-surface="shell" className="flex h-full w-64 flex-col border-r border-border bg-card">
       {/* Logo —— 墨色实心方块，无渐变 */}
       <div className="flex h-16 items-center gap-3 border-b border-border px-5">
         <div className="flex h-8 w-8 items-center justify-center rounded-md bg-foreground text-small font-semibold text-background">

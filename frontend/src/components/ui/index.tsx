@@ -176,6 +176,7 @@ export function Card({
 }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
+      data-surface="panel"
       className={cn(
         "rounded-lg border border-border bg-card text-card-foreground",
         className
@@ -352,7 +353,7 @@ export function Table<T extends { id: number | string }>({
   onRowContextMenu?: (row: T, e: React.MouseEvent) => void;
 }) {
   return (
-    <div className="overflow-x-auto rounded-lg border border-border bg-card">
+    <div data-surface="data" className="overflow-x-auto rounded-lg border border-border bg-card">
       <table className="w-full text-body">
         <thead>
           <tr className="border-b border-border text-left text-caption font-medium tracking-[0.04em] text-muted-foreground">
@@ -427,6 +428,7 @@ export function Modal({
         onClick={onClose}
       />
       <div
+        data-surface="overlay"
         className={cn(
           "relative z-10 w-full rounded-t-lg border border-border bg-popover p-0 text-popover-foreground shadow sm:rounded-lg",
           width
