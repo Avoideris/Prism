@@ -18,9 +18,11 @@ pytest 不可用时（极端环境）自动降级为直接调用 runner，结果
 """
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -42,13 +44,19 @@ class ExecSession:
     cases: list[dict]
     case_map: dict[int, dict]
     base_url: str = ""
+    # 环境级默认请求头（§3.6）：透传给 runner，作为每个请求的最低优先级头层
+    env_headers: dict[str, str] = field(default_factory=dict)
     variables: dict[str, Any] = field(default_factory=dict)
     elements: dict[int, dict] = field(default_factory=dict)
     on_failure: str = "continue"
     # db_conn_id -> 解密后的 SQLAlchemy 连接串；db 类型断言据此连被测库跑 SQL
     db_urls: dict[int, str] = field(default_factory=dict)
+    # api_id -> 接口定义模板；api_steps 步骤据此组装请求（method/path/headers/params/body）
+    apis: dict[int, dict] = field(default_factory=dict)
     # 进度回调：执行侧传入线程安全的发布函数（见 exec_engine）
     progress: Callable[[dict], None] | None = None
+    # API 用例可并发执行；跨用例变量传递时应保持 1（默认），并发模式每个 worker 使用变量快照。
+    workers: int = 1
 
     # —— 产出 ——
     results: list[dict] = field(default_factory=list)
@@ -62,7 +70,8 @@ class ExecSession:
     def __post_init__(self) -> None:
         if self.runner is None:
             self.runner = ApiCaseRunner(
-                base_url=self.base_url, variables=self.variables, db_urls=self.db_urls
+                base_url=self.base_url, variables=self.variables, db_urls=self.db_urls,
+                apis=self.apis, env_headers=self.env_headers,
             )
 
     def record(self, res: dict) -> None:
@@ -128,60 +137,9 @@ def exec_case(session: ExecSession, case_dict: dict) -> dict:
     """执行单个用例本体（按 case_type 分流 api / ui）。"""
     case_id = case_dict.get("id", 0)
     try:
-        if (case_dict.get("case_type") or "api") == "ui":
-            cr = run_ui_case(case_dict, session.elements, session.base_url)
-            return {
-                "case_id": case_id,
-                "name": cr.name,
-                "status": cr.status,
-                "duration_ms": cr.duration_ms,
-                "extracted": {},
-                "case_type": "ui",
-                "steps": [
-                    {
-                        "name": s.name,
-                        "status": s.status,
-                        "duration_ms": s.duration_ms,
-                        "action": s.action,
-                        "locator": s.locator,
-                        "value": s.value,
-                        "error": s.error,
-                        "request": {},
-                        "response": {},
-                        "assertions": [],
-                    }
-                    for s in cr.steps
-                ],
-            }
-
-        assert session.runner is not None
-        cr = session.runner.run(case_dict)
-        res = {
-            "case_id": case_id,
-            "name": cr.name,
-            "status": cr.status,
-            "duration_ms": cr.duration_ms,
-            "extracted": cr.extracted,
-            "case_type": "api",
-            "steps": [
-                {
-                    "name": s.name,
-                    "status": s.status,
-                    "duration_ms": s.duration_ms,
-                    "request": s.request,
-                    "response": s.response,
-                    "assertions": s.assertions,
-                    "error": s.error,
-                }
-                for s in cr.steps
-            ],
-        }
-        # 前置脚本被跳过（如 JS 未装 quickjs）：透出提示，不改判用例状态
-        if case_dict.get("_pre_skipped"):
-            res["pre_skipped"] = case_dict["_pre_skipped"]
-        return res
+        res = _exec_case_inner(session, case_dict)
     except Exception as exc:  # noqa: BLE001
-        return {
+        res = {
             "case_id": case_id,
             "name": case_dict.get("name", ""),
             "status": "error",
@@ -191,6 +149,147 @@ def exec_case(session: ExecSession, case_dict: dict) -> dict:
             "steps": [],
             "error": str(exc),
         }
+    # 后置处理（Teardown）：无论用例通过/失败/出错均触发，核心场景=清理数据库脏数据。
+    # 后置异常不改变用例主状态，仅把结果附到 res["teardown"]（teardown_status: ok/warn/error）。
+    run_postcondition(session, case_dict, res)
+    return res
+
+
+def _exec_case_inner(session: ExecSession, case_dict: dict) -> dict:
+    """按 case_type 分流执行用例本体，返回结果 dict（不含后置处理）。"""
+    case_id = case_dict.get("id", 0)
+    if (case_dict.get("case_type") or "api") == "ui":
+        cr = run_ui_case(case_dict, session.elements, session.base_url)
+        return {
+            "case_id": case_id,
+            "name": cr.name,
+            "status": cr.status,
+            "duration_ms": cr.duration_ms,
+            "extracted": {},
+            "case_type": "ui",
+            "steps": [
+                {
+                    "name": s.name,
+                    "status": s.status,
+                    "duration_ms": s.duration_ms,
+                    "action": s.action,
+                    "locator": s.locator,
+                    "value": s.value,
+                    "error": s.error,
+                    "request": {},
+                    "response": {},
+                    "assertions": s.assertions,
+                    "artifacts": s.artifacts,
+                }
+                for s in cr.steps
+            ],
+        }
+
+    assert session.runner is not None
+    cr = session.runner.run(case_dict)
+    res = {
+        "case_id": case_id,
+        "name": cr.name,
+        "status": cr.status,
+        "duration_ms": cr.duration_ms,
+        "extracted": cr.extracted,
+        "case_type": "api",
+        "steps": [
+            {
+                "name": s.name,
+                "status": s.status,
+                "duration_ms": s.duration_ms,
+                "request": s.request,
+                "response": s.response,
+                "assertions": s.assertions,
+                "error": s.error,
+            }
+            for s in cr.steps
+        ],
+    }
+    # 前置脚本被跳过（如 JS 未装 quickjs）：透出提示，不改判用例状态
+    if case_dict.get("_pre_skipped"):
+        res["pre_skipped"] = case_dict["_pre_skipped"]
+    return res
+
+
+def run_postcondition(session: ExecSession, case_dict: dict, res: dict) -> None:
+    """后置处理（Teardown）。
+
+    用例执行结束（通过/失败/出错均触发）后运行，核心场景=清理数据库脏数据。
+    执行体由 ``post_language`` 决定：
+    - ``sql``：``post_script`` 视为清理 SQL，按 ``post_db_conn_id`` 连目标库执行
+      （支持多条以分号分隔，逐条执行并 commit；失败回滚该条但不影响其它条）。
+    - ``python`` / ``js`` / ``javascript``：``post_script`` 视为代码，复用前置脚本沙箱
+      （run_pre_python / run_pre_js），传入当前 runner 变量；skipped（如未装 quickjs）
+      记 warn，执行失败记 error，均不改用例主状态。
+    - 未知语言或空 ``post_script``：跳过，记 skipped。
+    后置结果写入 ``res["teardown"]``：{status, durations_ms, message?}，
+    状态取 ok / warn / error / skipped，绝不改为用例的 passed/failed。
+    """
+    script = (case_dict.get("post_script") or "").strip()
+    lang = (case_dict.get("post_language") or "python").lower()
+    td: dict[str, Any] = {"status": "skipped", "duration_ms": 0}
+    if not script:
+        res["teardown"] = td
+        return
+
+    start = time.time()
+    try:
+        if lang == "sql":
+            url = session.db_urls.get(case_dict.get("post_db_conn_id"))
+            if not url:
+                td = {"status": "warn", "duration_ms": 0, "message": "后置清理 SQL 未配置目标库连接"}
+            else:
+                from sqlalchemy import create_engine, text
+                from sqlalchemy.pool import NullPool
+
+                # 按分号拆分多条清理语句，逐条执行；任一条失败回滚该条并记 warn 继续下一条。
+                stmts = [s.strip() for s in script.split(";") if s.strip()]
+                executed = 0
+                msgs: list[str] = []
+                engine = create_engine(url, poolclass=NullPool, connect_args={"connect_timeout": 10})
+                try:
+                    with engine.begin() as conn:
+                        for stmt in stmts:
+                            try:
+                                conn.execute(text(stmt))
+                                executed += 1
+                            except Exception as e:  # noqa: BLE001
+                                msgs.append(f"语句失败: {e}")
+                finally:
+                    engine.dispose()
+                if msgs:
+                    td = {
+                        "status": "warn",
+                        "duration_ms": elapsed_ms(start),
+                        "message": f"执行 {executed}/{len(stmts)} 条；部分失败：{' | '.join(msgs)}",
+                    }
+                else:
+                    td = {
+                        "status": "ok",
+                        "duration_ms": elapsed_ms(start),
+                        "message": f"已执行 {executed} 条清理 SQL",
+                    }
+        elif lang in ("python", "js", "javascript"):
+            from app.runner.precondition import run_pre_js, run_pre_python
+
+            variables = session.runner.variables if session.runner else {}
+            if lang == "python":
+                r = run_pre_python(script, variables)
+            else:
+                r = run_pre_js(script, variables)
+            if r.get("skipped"):
+                td = {"status": "warn", "duration_ms": elapsed_ms(start), "message": str(r.get("error", "后置脚本被跳过"))}
+            elif r.get("ok"):
+                td = {"status": "ok", "duration_ms": elapsed_ms(start), "message": "后置脚本执行完成"}
+            else:
+                td = {"status": "error", "duration_ms": elapsed_ms(start), "message": f"后置脚本执行失败: {r.get('error')}"}
+        else:
+            td = {"status": "skipped", "duration_ms": 0, "message": f"未知后置语言: {lang}"}
+    except Exception as exc:  # noqa: BLE001  后置任何异常都不应改判用例主状态
+        td = {"status": "error", "duration_ms": elapsed_ms(start), "message": f"后置处理异常: {exc}"}
+    res["teardown"] = td
 
 
 def aborted_result(case_dict: dict) -> dict:
@@ -235,6 +334,10 @@ def run_session(session: ExecSession, allure_dir: str | None = None) -> dict:
 
     if not session.cases:
         return {"engine": "none", "exit_code": 0, "allure_dir": None}
+
+    if session.workers > 1:
+        _run_parallel(session)
+        return {"engine": "pytest-compatible-threaded", "exit_code": 0, "allure_dir": None}
 
     if not pytest_available():
         _run_direct(session)
@@ -294,6 +397,33 @@ def _run_direct(session: ExecSession) -> None:
         session.record(res)
         if res.get("status") not in ("passed", "skipped") and session.on_failure == "stop":
             session.aborted = True
+
+
+def _run_parallel(session: ExecSession) -> None:
+    """并发执行相互独立的用例。单个用例内部步骤仍严格按顺序运行。
+
+    每个 worker 持有独立 ApiCaseRunner/变量快照，避免并发写全局变量产生竞态；
+    因而需要“上个用例提取变量给下个用例”的编排时应使用 workers=1。
+    """
+    def run_one(case_dict: dict) -> dict:
+        local = ExecSession(
+            cases=[case_dict],
+            case_map=session.case_map,
+            base_url=session.base_url,
+            env_headers=session.env_headers,
+            variables=dict(session.variables),
+            elements=session.elements,
+            on_failure="continue",
+            db_urls=session.db_urls,
+            apis=session.apis,
+            workers=1,
+        )
+        return exec_case_with_refs(local, case_dict)
+
+    with ThreadPoolExecutor(max_workers=session.workers, thread_name_prefix="prism-pytest") as pool:
+        futures = [pool.submit(run_one, case_dict) for case_dict in session.cases]
+        for future in futures:
+            session.record(future.result())
 
 
 def elapsed_ms(start: float) -> int:

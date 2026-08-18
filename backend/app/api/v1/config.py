@@ -17,9 +17,28 @@ from app.schemas.config import (
     VariableOut,
     VariableUpdate,
 )
-from app.services.dbconn import test_connection as _test_db_conn
+from app.services.dbconn import _DIALECT_DRIVERS, test_connection as _test_db_conn
 
 router = APIRouter(prefix="/config", tags=["项目配置"])
+
+
+@router.get("/db-dialects")
+async def list_db_dialects(_: User = Depends(get_current_user_dep)):
+    """返回支持的数据库方言列表（供前端下拉渲染）。
+
+    kingdata 已按基线脚注合并到人大金仓 kingbase，不再作为独立方言暴露。
+    """
+    # 去掉历史笔误 kingdata（归并到 kingbase）
+    seen = set()
+    out = []
+    for d, (_, _, desc) in _DIALECT_DRIVERS.items():
+        if d == "kingdata":
+            continue
+        if d in seen:
+            continue
+        seen.add(d)
+        out.append({"value": d, "label": desc.split(" 经 ")[0].strip(), "description": desc})
+    return {"code": 200, "data": out}
 
 
 # ==================== 变量 / 参数化 ====================
@@ -187,5 +206,7 @@ async def test_db_connection(
         "data": {
             "reachable": bool(res["ok"]),
             "driver_installed": bool(res.get("driver_installed")),
+            "driver": res.get("driver"),
+            "stage": res.get("stage"),
         },
     }

@@ -1,7 +1,11 @@
 """测试设计 API 路由：接口模块树(ApiModule) + 接口(Api) + 用例(TestCase) 的 CRUD、接口导入。"""
+import asyncio
 import json
+import time
 from datetime import datetime
+from urllib.parse import urlparse
 
+import httpx
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -9,8 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import get_current_user_dep
 from app.core.exceptions import NotFoundError
+from app.core.kv import parse_kv_map
 from app.database import get_db
 from app.models.system import User
+from app.models.project import Environment
 from app.models.testdesign import Api, ApiModule, TestCase, TestScript
 from app.schemas.testdesign import (
     ApiCreate,
@@ -21,8 +27,114 @@ from app.schemas.testdesign import (
     CaseUpdate,
 )
 from app.services.importer import detect_and_parse
+from app.services.browser_recorder import (
+    RecorderStartError,
+    get_recording,
+    recording_info,
+    start_recording,
+    stop_recording,
+)
 
 router = APIRouter(prefix="/design", tags=["测试设计"])
+
+
+class RecordingStartIn(BaseModel):
+    project_id: int
+    name: str
+    url: str
+
+
+@router.post("/recordings/start")
+async def start_browser_recording(
+    data: RecordingStartIn,
+    _: User = Depends(get_current_user_dep),
+):
+    """启动本机 Playwright codegen，用户可在弹出的浏览器中完成操作。"""
+    parsed = urlparse(data.url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return {"code": 400, "message": "请输入完整的 http/https 地址", "data": None}
+    try:
+        # start_recording 里有 2 秒探活（确认 codegen 没有起来就退），
+        # 放到线程里跑，别把单 worker 的事件循环堵住。
+        recording = await asyncio.to_thread(
+            start_recording, data.project_id, data.name.strip() or "录制 UI 用例", data.url.strip()
+        )
+    except RecorderStartError as exc:
+        return {
+            "code": 500,
+            "message": (
+                f"Playwright 录制进程启动后立即退出（退出码 {exc.exit_code}）："
+                f"{exc.detail or '子进程没有任何输出'}"
+            ),
+            "data": None,
+        }
+    except OSError as exc:
+        return {
+            "code": 500,
+            "message": f"无法启动 Playwright 录制：{type(exc).__name__}: {exc}。请先安装 playwright 并执行 playwright install chromium",
+            "data": None,
+        }
+    return {"code": 200, "message": "浏览器已打开，请开始操作", "data": recording_info(recording)}
+
+
+@router.get("/recordings/{recording_id}")
+async def get_browser_recording(
+    recording_id: str,
+    _: User = Depends(get_current_user_dep),
+):
+    recording = get_recording(recording_id)
+    if not recording:
+        raise NotFoundError("录制会话不存在或服务已重启")
+    return {"code": 200, "message": "success", "data": recording_info(recording)}
+
+
+@router.post("/recordings/{recording_id}/stop")
+async def stop_browser_recording(
+    recording_id: str,
+    _: User = Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """停止录制，保存 pytest 脚本并创建可执行的 UI 测试用例。"""
+    try:
+        recording, script = await asyncio.to_thread(stop_recording, recording_id)
+    except KeyError:
+        raise NotFoundError("录制会话不存在或服务已重启")
+    if not script:
+        info = recording_info(recording)
+        # 分清两种「没脚本」：进程自己死了（环境问题，要给日志）vs 用户没操作（提示重来）
+        reason = (
+            f"录制进程已退出（退出码 {info['exit_code']}）：{info['error'] or '子进程没有任何输出'}"
+            if info["error"]
+            else "请至少在浏览器中完成一次操作后再停止录制"
+        )
+        return {
+            "code": 400,
+            "message": f"没有生成脚本：{reason}",
+            "data": info,
+        }
+    template = TestScript(
+        project_id=recording.project_id,
+        name=f"{recording.name}（录制脚本）",
+        language="python",
+        content=script,
+        dependencies=json.dumps(["pytest", "pytest-playwright", "playwright"], ensure_ascii=False),
+    )
+    case = TestCase(
+        project_id=recording.project_id,
+        name=recording.name,
+        case_type="ui",
+        url=recording.url,
+        ui_steps="[]",
+        script_source=script,
+    )
+    db.add_all([template, case])
+    await db.flush()
+    await db.refresh(case)
+    return {
+        "code": 200,
+        "message": "录制脚本和 UI 测试用例已生成",
+        "data": {"case_id": case.id, "script_id": template.id, "script": script},
+    }
 
 
 # ==================== 接口模块树 ApiModule ====================
@@ -279,6 +391,118 @@ async def delete_api(
         raise NotFoundError("接口不存在")
     await db.delete(api)
     return {"code": 200, "message": "已删除", "data": {"id": api_id}}
+
+
+# ==================== 单接口调试（Apifox 式「发送」） ====================
+class ApiDebugReq(BaseModel):
+    """单接口调试请求。
+
+    :param method: HTTP 方法。
+    :param path: 接口路径。无 env_id 时需为完整 URL（含 scheme），有 env_id 时拼到环境 base_url 后。
+    :param headers: KV 行数组 JSON 文本 [{key,value,comment}]，或旧 Record 形态。
+    :param params: query KV 行数组 JSON 文本。
+    :param body: body 模型 JSON 文本 {_t:"json|form|raw",content,form}，或裸 JSON。
+    :param env_id: 可选环境；提供则用其 base_url 做前缀 + 注入环境级 headers。
+    """
+    method: str = "GET"
+    path: str
+    headers: str | None = None
+    params: str | None = None
+    body: str | None = None
+    env_id: int | None = None
+
+
+# KV 解析统一走 app.core.kv：调试端点与执行引擎共用一份，避免解析口径分叉
+_kv_rows_to_dict = parse_kv_map
+
+
+def _body_payload(body_raw: str | None):
+    """把 body 模型文本解析为 (json/content/params_for_form, content_str) 供 httpx。
+    返回 (kind, data)：kind=none→(None,None)；json→('json', obj)；form→('data', dict)；raw→('content', str)。"""
+    if not body_raw or not body_raw.strip():
+        return ("none", None)
+    try:
+        data = json.loads(body_raw)
+    except Exception:  # noqa: BLE001
+        return ("content", body_raw)  # 非 JSON → raw 文本
+    if isinstance(data, dict) and "_t" in data:
+        t = data.get("_t")
+        if t == "json":
+            try:
+                return ("json", json.loads(data.get("content", "") or "{}"))
+            except Exception:  # noqa: BLE001
+                return ("content", data.get("content", ""))
+        if t == "form":
+            rows = data.get("form", []) or []
+            d = {str(r.get("key", "")).strip(): str(r.get("value", "")) for r in rows if isinstance(r, dict) and str(r.get("key", "")).strip()}
+            return ("data", d)
+        if t == "raw":
+            return ("content", data.get("content", ""))
+        return ("content", json.dumps(data, ensure_ascii=False))
+    if isinstance(data, (dict, list)):
+        return ("json", data)
+    return ("content", body_raw)
+
+
+@router.post("/apis/debug")
+async def debug_api(
+    payload: ApiDebugReq,
+    _: User = Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """单接口调试：按 method/path/headers/params/body 发一次真实请求，返回响应与耗时。
+
+    选了 env_id 时用环境 base_url 拼前缀，并叠加环境级 headers（接口 headers 优先）。
+    无 env_id 时 path 需含完整 scheme；返回 {ok, status, headers, body, elapsed_ms, error}。
+    此端点不发起到被测系统的断言/提取，不做用例资产，仅供接口页"发一次看看"。
+    """
+    # base_url 与环境 headers
+    base_url = ""
+    env_headers: dict[str, str] = {}
+    if payload.env_id is not None:
+        env = await db.get(Environment, payload.env_id)
+        if env:
+            base_url = (env.base_url or "").rstrip("/")
+            env_headers = _kv_rows_to_dict(env.headers)
+    url = payload.path if (payload.path.startswith("http://") or payload.path.startswith("https://")) else f"{base_url}{payload.path}"
+
+    headers = {**env_headers, **_kv_rows_to_dict(payload.headers)}
+    params = _kv_rows_to_dict(payload.params)
+    bkind, bdata = _body_payload(payload.body)
+
+    start = time.time()
+    try:
+        kw: dict = {"headers": headers, "params": params}
+        if bkind == "json":
+            kw["json"] = bdata
+        elif bkind == "data":
+            kw["data"] = bdata
+        elif bkind == "content":
+            kw["content"] = bdata.encode() if isinstance(bdata, str) else bdata
+        # none: 不带 body
+        # AsyncClient：避免同步 httpx.Client 在 async 端点里阻塞事件循环（自连更会死锁）。
+        async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
+            resp = await client.request(payload.method.upper(), url, **kw)
+        try:
+            body: object = resp.json()
+        except Exception:  # noqa: BLE001
+            body = resp.text
+        return {
+            "ok": True,
+            "status": resp.status_code,
+            "headers": {k: v for k, v in dict(resp.headers).items()},
+            "body": body,
+            "elapsed_ms": int((time.time() - start) * 1000),
+        }
+    except Exception as e:  # noqa: BLE001
+        return {
+            "ok": False,
+            "status": None,
+            "headers": {},
+            "body": None,
+            "elapsed_ms": int((time.time() - start) * 1000),
+            "error": str(e),
+        }
 
 
 # ==================== 用例 TestCase ====================

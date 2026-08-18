@@ -425,8 +425,11 @@ async def update_menu(
         new_parent = await db.get(Menu, new_parent_id)
         if not new_parent:
             raise NotFoundError("父菜单不存在")
-        desc_ids = await _descendant_ids(db, new_parent_id)
-        if menu_id in desc_ids:
+        # 防环方向：新父亲不能是「被移动菜单自身或其后代」。
+        # 原先取的是 new_parent_id 的后代集再判 menu_id 是否在内 —— 方向反了，
+        # 于是把父菜单挂到自己孩子下会被放行，父子互指成环，整棵子树从树上消失。
+        desc_ids = await _descendant_ids(db, menu_id)
+        if new_parent_id in desc_ids:
             raise HTTPException(status_code=400, detail="不能把菜单移到自身后代下（成环）")
 
     for key in (

@@ -1,6 +1,7 @@
 """知识库 API：KB CRUD + 文档上传切片向量化 + 语义检索。"""
 import json
 import os
+import secrets
 
 from fastapi import APIRouter, Depends, File, UploadFile
 from pydantic import BaseModel
@@ -10,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.auth import get_current_user_dep
 from app.config import settings
 from app.core.exceptions import NotFoundError
+from app.core.paths import safe_filename, safe_join
 from app.database import get_db
 from app.models.ai import KBChunk, KBDocument, KnowledgeBase
 from app.models.system import User
@@ -124,20 +126,23 @@ async def upload_document(
         raise NotFoundError("知识库不存在")
 
     raw = await file.read()
+    # 文件名来自客户端：先压成纯文件名（防 ../ 穿越），解析与落盘都用它
+    display_name = safe_filename(file.filename, fallback="document")
     # 解析文档：PDF→pypdf、DOCX→python-docx、纯文本→UTF-8（探测式降级）
     from app.services.docparser import extract_text
 
-    text, parse_info = extract_text(raw, file.filename or "", file.content_type)
+    text, parse_info = extract_text(raw, display_name, file.content_type)
 
     # 保存文件
     kb_dir = os.path.join(settings.UPLOAD_DIR, "kb", str(kb_id))
     os.makedirs(kb_dir, exist_ok=True)
-    file_path = os.path.join(kb_dir, file.filename)
+    # 随机前缀：同名文档重复上传不会互相覆盖（覆盖后先上传那条记录的切片与原文就对不上了）
+    file_path = safe_join(kb_dir, f"doc_{secrets.token_hex(4)}_{display_name}")
     with open(file_path, "wb") as f:
         f.write(raw)
 
     doc = KBDocument(
-        kb_id=kb_id, filename=file.filename, file_path=file_path, status="processing"
+        kb_id=kb_id, filename=display_name, file_path=file_path, status="processing"
     )
     db.add(doc)
     await db.flush()

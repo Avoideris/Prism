@@ -1,5 +1,5 @@
 """认证与授权 API 路由。"""
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,12 +8,11 @@ from app.core.exceptions import ForbiddenError, UnauthorizedError
 from app.core.security import (
     create_access_token,
     decode_access_token,
-    hash_password,
     verify_password,
 )
 from app.database import get_db
 from app.models.system import User
-from app.schemas.system import TokenResp, UserCreate, UserLogin, UserOut
+from app.schemas.system import TokenResp, UserLogin, UserOut
 
 router = APIRouter(prefix="/auth", tags=["认证"])
 security = HTTPBearer()
@@ -65,26 +64,10 @@ def require_permission(perm: str):
     return _checker
 
 
-@router.post("/register", response_model=UserOut)
-async def register(data: UserCreate, db: AsyncSession = Depends(get_db)):
-    """用户注册。"""
-    stmt = select(User).where(
-        (User.username == data.username) | (User.email == data.email)
-    )
-    existing = await db.scalar(stmt)
-    if existing:
-        raise HTTPException(status_code=409, detail="用户名或邮箱已存在")
-
-    user = User(
-        username=data.username,
-        email=data.email,
-        hashed_password=hash_password(data.password),
-        nickname=data.nickname,
-    )
-    db.add(user)
-    await db.flush()
-    await db.refresh(user)
-    return user
+# 不提供开放注册端点：本平台是内部系统，建号统一走
+# POST /system/users（require_permission("user:manage") 管控）。
+# 历史上这里有个无鉴权的 /auth/register，任何能访问 API 的人都能自建账号，
+# 且前端从无入口，已于 2026-08-10 删除。
 
 
 @router.post("/login", response_model=TokenResp)

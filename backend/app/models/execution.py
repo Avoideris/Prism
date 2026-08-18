@@ -45,6 +45,9 @@ class PerfPlan(IDMixin, TimestampMixin, Base):
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(255))
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 被测端指标采集端点（可选）。指向一个返回 {"cpu": 0~100} 的 JSON 接口，
+    # 例如自建的指标网关或 node_exporter 经 Prometheus 的 `/api/v1/query`（另做适配）。
+    metrics_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
     thread_groups: Mapped[list["PerfThreadGroup"]] = relationship(
         back_populates="plan", cascade="all, delete-orphan", lazy="selectin"

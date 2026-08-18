@@ -8,7 +8,7 @@ import json
 import time
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,7 +18,7 @@ from app.database import get_db
 from app.models.execution import ExecutionRecord
 from app.models.system import User
 from app.services.exec_engine import build_plan, run_execution
-from app.services.exec_stream import get_bus
+from app.services.exec_stream import cleanup_bus, get_bus
 
 router = APIRouter(prefix="/execution", tags=["测试执行"])
 
@@ -30,6 +30,7 @@ class RunRequest(BaseModel):
     case_ids: list[int] = []
     suite_id: int | None = None
     env_id: int | None = None
+    workers: int = Field(default=1, ge=1, le=16)
 
 
 @router.get("/records")
@@ -122,6 +123,7 @@ async def run_tests(
         plan=plan,
         name=payload.name or f"执行 {len(plan.cases)} 个用例",
         triggered_by="manual",
+        workers=payload.workers,
     )
 
     return {"code": 200, "message": "执行完成", "data": data}
@@ -146,6 +148,8 @@ async def _stream_record_events(record_id: int, bus):
                 continue
     finally:
         bus.unsubscribe(queue)
+        # 最后一个订阅者退场且总线已完成 → 回收，否则 _buses 只增不减长跑会涨内存
+        cleanup_bus(record_id)
 
 
 @router.get("/records/{record_id}/stream")

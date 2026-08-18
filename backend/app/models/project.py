@@ -39,7 +39,7 @@ class Variable(IDMixin, TimestampMixin, Base):
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(128), index=True)
     value: Mapped[str | None] = mapped_column(Text, nullable=True)
-    scope: Mapped[str] = mapped_column(String(32), default="project")  # global/project/env
+    scope: Mapped[str] = mapped_column(String(32), default="global")  # global(全局变量) / param(参数化数据集)
     description: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 
@@ -49,7 +49,7 @@ class DBConnection(IDMixin, TimestampMixin, Base):
 
     project_id: Mapped[int | None] = mapped_column(ForeignKey("projects.id"), nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(128))
-    # 方言: mysql / kingbase / dm(达梦) / kingdata
+    # 方言: mysql / kingbase(人大金仓) / dm(达梦) / postgres / sqlite / oracle / mssql / 其它
     dialect: Mapped[str] = mapped_column(String(32))
     host: Mapped[str] = mapped_column(String(255))
     port: Mapped[int] = mapped_column()

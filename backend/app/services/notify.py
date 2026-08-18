@@ -10,8 +10,13 @@
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import smtplib
+import time
+import urllib.parse
 from email.mime.text import MIMEText
 from typing import Any
 
@@ -51,15 +56,40 @@ def send_email(cfg: dict, subject: str, content: str) -> str:
 
 
 async def send_webhook(channel: str, cfg: dict, content: str) -> str:
-    """钉钉 / 飞书 机器人 Webhook 推送。"""
+    """钉钉 / 飞书 机器人 Webhook 推送。
+
+    若配置了加签密钥（cfg.secret），按各厂商算法对请求加签——机器人开启
+    「加签」安全校验后，未加签请求会被拒绝。此前 secret 只存不签导致必发失败。
+    """
     webhook = cfg.get("webhook")
     if not webhook:
         return "未配置 webhook 地址"
+    secret = (cfg.get("secret") or "").strip()
 
     if channel == "dingtalk":
         body = {"msgtype": "text", "text": {"content": content}}
+        if secret:
+            # 钉钉加签：timestamp + "\n" + secret 经 HmacSHA256 后 base64+urlencode
+            timestamp = str(round(time.time() * 1000))
+            string_to_sign = f"{timestamp}\n{secret}"
+            sign = urllib.parse.quote_plus(
+                base64.b64encode(
+                    hmac.new(secret.encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha256).digest()
+                )
+            )
+            sep = "&" if "?" in webhook else "?"
+            webhook = f"{webhook}{sep}timestamp={timestamp}&sign={sign}"
     else:  # feishu
         body = {"msg_type": "text", "content": {"text": content}}
+        if secret:
+            # 飞书加签：timestamp + "\n" + secret 作 key 对空串 HmacSHA256 后 base64
+            timestamp = str(int(time.time()))
+            string_to_sign = f"{timestamp}\n{secret}"
+            sign = base64.b64encode(
+                hmac.new(string_to_sign.encode("utf-8"), b"", hashlib.sha256).digest()
+            ).decode("utf-8")
+            body["timestamp"] = timestamp
+            body["sign"] = sign
 
     try:
         async with httpx.AsyncClient(timeout=15) as client:

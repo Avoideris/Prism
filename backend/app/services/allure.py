@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import time
 import uuid
+from html import escape
 from typing import Any
 
 
@@ -129,13 +130,13 @@ def generate_html_report(results_dir: str, report_dir: str) -> dict[str, Any]:
     """
     cli = _find_allure_cli()
     if not cli:
-        return {"generated": False, "reason": "未找到 allure CLI", "report_dir": None}
+        return _generate_builtin_report(results_dir, report_dir, "未找到 allure CLI，已使用内置 Allure 结果查看器")
     if not _java_available():
-        return {
-            "generated": False,
-            "reason": "未检测到 Java 运行环境（allure CLI 需要 JRE）",
-            "report_dir": None,
-        }
+        return _generate_builtin_report(
+            results_dir,
+            report_dir,
+            "未检测到 Java 运行环境，已使用内置 Allure 结果查看器",
+        )
 
     if os.path.exists(report_dir):
         shutil.rmtree(report_dir, ignore_errors=True)
@@ -149,15 +150,47 @@ def generate_html_report(results_dir: str, report_dir: str) -> dict[str, Any]:
         )
         if proc.returncode == 0 and os.path.exists(os.path.join(report_dir, "index.html")):
             return {"generated": True, "reason": "成功", "report_dir": report_dir}
-        return {
-            "generated": False,
-            "reason": f"allure generate 失败: {proc.stderr[:200] or proc.stdout[:200]}",
-            "report_dir": None,
-        }
+        return _generate_builtin_report(
+            results_dir,
+            report_dir,
+            f"allure generate 失败，已使用内置查看器: {proc.stderr[:200] or proc.stdout[:200]}",
+        )
     except subprocess.TimeoutExpired:
-        return {"generated": False, "reason": "allure generate 超时", "report_dir": None}
+        return _generate_builtin_report(results_dir, report_dir, "allure generate 超时，已使用内置查看器")
     except Exception as e:  # noqa: BLE001
-        return {"generated": False, "reason": f"{type(e).__name__}: {e}", "report_dir": None}
+        return _generate_builtin_report(results_dir, report_dir, f"Allure CLI 异常，已使用内置查看器: {type(e).__name__}: {e}")
+
+
+def _generate_builtin_report(results_dir: str, report_dir: str, reason: str) -> dict[str, Any]:
+    """无 Java/CLI 时生成可直接打开的静态报告，避免只能看到 results 路径。"""
+    if os.path.exists(report_dir):
+        shutil.rmtree(report_dir, ignore_errors=True)
+    os.makedirs(report_dir, exist_ok=True)
+    rows: list[str] = []
+    for filename in sorted(os.listdir(results_dir)):
+        if not filename.endswith("-result.json"):
+            continue
+        try:
+            with open(os.path.join(results_dir, filename), encoding="utf-8") as f:
+                item = json.load(f)
+        except (OSError, ValueError):
+            continue
+        status = str(item.get("status", "unknown"))
+        badge = {"passed": "通过", "failed": "失败", "broken": "错误", "skipped": "跳过"}.get(status, status)
+        steps = "".join(
+            f"<li>{escape(str(step.get('name', '步骤')))} · {escape(str(step.get('status', 'unknown')))}</li>"
+            for step in item.get("steps", []) or []
+        )
+        rows.append(
+            f"<article class='case {escape(status)}'><h2>{escape(str(item.get('name', '未命名用例')))}</h2>"
+            f"<span class='badge'>{escape(badge)}</span><ul>{steps}</ul></article>"
+        )
+    html = """<!doctype html><html lang='zh-CN'><meta charset='utf-8'><title>Allure 报告</title>
+<style>body{font:14px system-ui;background:#f5f7fb;color:#20242b;margin:0;padding:28px}main{max-width:1080px;margin:auto}h1{margin:0 0 8px}.hint{color:#697386;margin-bottom:24px}.case{background:white;border:1px solid #e3e7ef;border-left:5px solid #8a95a8;border-radius:10px;padding:14px 18px;margin:12px 0;box-shadow:0 2px 8px #17203312}.case.passed{border-left-color:#18a66a}.case.failed,.case.broken{border-left-color:#d84a4a}.badge{display:inline-block;border-radius:999px;background:#eef1f6;padding:3px 10px;color:#4d586b}.case.passed .badge{background:#e4f7ed;color:#087443}.case.failed .badge,.case.broken .badge{background:#fdeaea;color:#a32222}ul{margin:10px 0 0;padding-left:20px;color:#687386}</style>
+<main><h1>Allure 报告</h1><div class='hint'>Prism 内置查看器：标准 allure-results 已生成。安装 Java + Allure CLI 后可切换为官方报告。</div>""" + "".join(rows) + "</main></html>"
+    with open(os.path.join(report_dir, "index.html"), "w", encoding="utf-8") as f:
+        f.write(html)
+    return {"generated": True, "reason": reason, "report_dir": report_dir}
 
 
 # 报告根目录（相对后端工作目录）。main.py 会把此目录挂载到 /allure-reports，

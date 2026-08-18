@@ -1,7 +1,22 @@
 """项目配置相关 schemas。"""
+import json
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
+
+
+# 基线 §3.6：环境级 headers 为 JSON 字符串。校验合法性，避免运行期消费时报错难定位。
+def _validate_headers(v: str | None) -> str | None:
+    if not v or not v.strip():
+        return None
+    try:
+        parsed = json.loads(v)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"headers 不是合法 JSON：{exc}") from exc
+    # 规范化为紧凑 JSON，统一存储形态（dict 才是有意义的环境头）
+    if not isinstance(parsed, dict):
+        raise ValueError("headers 必须是 JSON 对象（键值对），如 {\"Content-Type\":\"application/json\"}")
+    return json.dumps(parsed, ensure_ascii=False)
 
 
 # ---------- 项目 ----------
@@ -36,11 +51,15 @@ class EnvCreate(BaseModel):
     base_url: str
     headers: str | None = None
 
+    _validate_headers = field_validator("headers")(_validate_headers)
+
 
 class EnvUpdate(BaseModel):
     name: str | None = None
     base_url: str | None = None
     headers: str | None = None
+
+    _validate_headers = field_validator("headers")(_validate_headers)
 
 
 class EnvOut(BaseModel):

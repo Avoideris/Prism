@@ -1,5 +1,7 @@
 """AI 生态模型：大模型配置、对话会话/消息、知识库、Skills、产物。"""
-from sqlalchemy import ForeignKey, Integer, String, Text
+from datetime import datetime
+
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -15,8 +17,13 @@ class LLMConfig(IDMixin, TimestampMixin, Base):
     model: Mapped[str] = mapped_column(String(128))
     api_key: Mapped[str] = mapped_column(String(512))  # 生产加密
     base_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    usage_query_enabled: Mapped[int] = mapped_column(Integer, default=0)
     is_default: Mapped[int] = mapped_column(Integer, default=0)
     enabled: Mapped[int] = mapped_column(Integer, default=1)
+    # 故障转移顺序：数字小的先试（默认 100，留出前后插入空间）。
+    # 与 is_default 是两件事：is_default 决定"没指定时用谁"，priority 决定"它挂了之后按什么顺序退"。
+    priority: Mapped[int] = mapped_column(Integer, default=100, server_default="100")
 
 
 class ChatSession(IDMixin, TimestampMixin, Base):
@@ -25,6 +32,9 @@ class ChatSession(IDMixin, TimestampMixin, Base):
     user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
     title: Mapped[str] = mapped_column(String(255), default="新会话")
     llm_config_id: Mapped[int | None] = mapped_column(ForeignKey("llm_configs.id"), nullable=True)
+    generation_status: Mapped[str] = mapped_column(String(16), default="idle")
+    generation_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    generation_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     messages: Mapped[list["ChatMessage"]] = relationship(
         back_populates="session", cascade="all, delete-orphan", lazy="selectin"
@@ -91,15 +101,24 @@ class Skill(IDMixin, TimestampMixin, Base):
     install_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="installed")
+    status_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class SkillArtifact(IDMixin, TimestampMixin, Base):
-    """Skills 产物：生成物文件，可下载。"""
+    """Skills 产物：生成物文件，可下载。
+
+    session_id 与 ChatSession **解耦**：删会话时通过 ondelete=SET NULL 置空，
+    不级联删除产物（产物归 Skills，与对话生命周期无关）。
+    """
     __tablename__ = "skill_artifacts"
 
     skill_id: Mapped[int | None] = mapped_column(ForeignKey("skills.id"), nullable=True, index=True)
-    session_id: Mapped[int | None] = mapped_column(ForeignKey("chat_sessions.id"), nullable=True, index=True)
+    # 删除会话后置空（SET NULL），而非删除产物——产物归 Skills，与对话生命周期解耦
+    session_id: Mapped[int | None] = mapped_column(
+        ForeignKey("chat_sessions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     filename: Mapped[str] = mapped_column(String(512))
     file_path: Mapped[str] = mapped_column(String(1024))
     size_bytes: Mapped[int] = mapped_column(Integer, default=0)
     content_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    generation_duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)

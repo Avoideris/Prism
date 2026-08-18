@@ -22,6 +22,7 @@ from app.models.project import Environment
 from app.models.system import User
 from app.models.testdesign import Api
 from app.services import locust_runner
+from app.services.perf_metrics import collect_cpu
 
 router = APIRouter(prefix="/perf", tags=["性能测试"])
 
@@ -31,6 +32,8 @@ class PlanIn(BaseModel):
     project_id: int
     name: str
     description: str | None = None
+    # 被测端 CPU 指标采集端点（可选），由数字网关返回 {"cpu": 0~100}
+    metrics_url: str | None = None
 
 
 @router.get("/plans")
@@ -58,6 +61,7 @@ async def list_plans(
                 "project_id": p.project_id,
                 "name": p.name,
                 "description": p.description,
+                "metrics_url": p.metrics_url,
                 "group_count": len(groups),
                 "created_at": p.created_at.isoformat() if p.created_at else None,
             }
@@ -91,6 +95,27 @@ async def delete_plan(
         raise NotFoundError("计划不存在")
     await db.delete(p)
     return {"code": 200, "message": "已删除", "data": {"id": plan_id}}
+
+
+class PlanMetricsUpdate(BaseModel):
+    """更新性能计划的指标采集端点。"""
+    metrics_url: str | None = None
+
+
+@router.patch("/plans/{plan_id}/metrics")
+async def update_plan_metrics(
+    plan_id: int,
+    data: PlanMetricsUpdate,
+    _: User = Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """设置被测端 CPU 指标采集端点（留空则停用 CPU 采集）。"""
+    p = await db.get(PerfPlan, plan_id)
+    if not p:
+        raise NotFoundError("计划不存在")
+    p.metrics_url = (data.metrics_url or None)
+    await db.flush()
+    return {"code": 200, "message": "已更新", "data": {"id": plan_id, "metrics_url": p.metrics_url}}
 
 
 # ==================== 线程组 ====================
@@ -284,7 +309,7 @@ async def run_perf(
         url = a.path if a.path.startswith("http") else base_url + "/" + a.path.lstrip("/")
         targets.append({"method": (a.method or "GET").upper(), "url": url})
 
-    # 安全上限，避免本地环境被打爆
+    # 安全上限，避免本地环境被打爆（与前端 Slider 上限一致：并发 ≤50、时长 ≤30s）
     users = min(g.users, 50)
     duration = min(g.duration_sec, 30)
 
@@ -299,6 +324,13 @@ async def run_perf(
             metrics = None  # 降级
     if metrics is None:
         metrics = await run_in_threadpool(_run_load, targets, users, duration)
+
+    # 采集被测端服务器 CPU：若计划配置了 metrics_url 则真拉取；否则保持 None 并如实标注。
+    plan = await db.get(PerfPlan, g.plan_id)
+    metrics_url = plan.metrics_url if plan else None
+    cpu_used = await run_in_threadpool(collect_cpu, metrics_url)
+    metrics["cpu_used"] = cpu_used
+    metrics["cpu_source"] = "metrics_url" if cpu_used is not None else "未配置采集端点"
 
     result = PerfResult(
         plan_id=g.plan_id,
