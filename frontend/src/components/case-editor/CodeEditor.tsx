@@ -1,6 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
+import { useTheme } from "@/lib/useTheme";
 
 /**
  * Monaco 编辑器包装。
@@ -28,10 +29,12 @@ export function CodeEditor({
   language?: string;
   height?: string;
 }) {
+  const { isDark } = useTheme();
   return (
     <div className="overflow-hidden rounded-md border border-input" style={{ height }}>
       <MonacoEditor
         height="100%"
+        theme={isDark ? "vs-dark" : "light"}
         language={language}
         value={value}
         onChange={(v) => onChange(v ?? "")}

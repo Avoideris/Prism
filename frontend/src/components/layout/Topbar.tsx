@@ -2,10 +2,9 @@
 
 import { useState, useRef, useEffect } from "react";
 import { usePathname } from "next/navigation";
-import { Bell, Search, LogOut, ChevronDown, UserCircle, Menu, Sun, Moon, Palette, Check, Sparkles } from "lucide-react";
+import { Bell, Search, LogOut, ChevronDown, ChevronRight, UserCircle, Menu, Sun, Moon, Palette, Check, Sparkles, Cpu, Loader2 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
-import { useMyMenu, type MenuNode } from "@/lib/hooks";
-import { navigation } from "@/config/navigation";
+import { useLLMConfigs, setDefaultLLMConfig, type MenuNode } from "@/lib/hooks";
 import { useTheme } from "@/lib/useTheme";
 import { cn } from "@/lib/utils";
 
@@ -26,25 +25,50 @@ function findCrumbs(
 }
 
 /** 根据当前路径推导面包屑标题。 */
-function useBreadcrumb() {
+function useBreadcrumb(tree: MenuNode[]) {
   const pathname = usePathname();
-  const { data: remoteTree } = useMyMenu();
-  const tree =
-    remoteTree && remoteTree.length > 0
-      ? remoteTree
-      : (navigation as unknown as MenuNode[]);
   return findCrumbs(tree, pathname) ?? ["平台"];
 }
 
 /** 顶部栏：面包屑 + 全局搜索 + 主题切换 + 通知 + 用户菜单。响应式。 */
-export function Topbar({ onOpenNav }: { onOpenNav?: () => void }) {
-  const crumbs = useBreadcrumb();
+export function Topbar({
+  onOpenNav,
+  tree,
+}: {
+  onOpenNav?: () => void;
+  tree: MenuNode[];
+}) {
+  const crumbs = useBreadcrumb(tree);
   const { user, logout } = useAuth();
-  const { mode, scheme, toggle, setScheme, setMaterial, schemes, isDark, isGlass } = useTheme();
+  const { scheme, toggle, setScheme, setMaterial, schemes, isDark, isGlass } = useTheme();
   const [menuOpen, setMenuOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [modelOpen, setModelOpen] = useState(false);
+  const [switchingModel, setSwitchingModel] = useState<number | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const paletteRef = useRef<HTMLDivElement>(null);
+  const modelRef = useRef<HTMLDivElement>(null);
+
+  // 快速切换用的模型清单：后端已按 priority 升序返回，序号即故障转移顺序
+  const { data: llmConfigs } = useLLMConfigs();
+  const enabledModels = (llmConfigs ?? []).filter((c) => c.enabled);
+  const activeModel = enabledModels.find((c) => c.is_default) ?? null;
+
+  async function handleSwitchModel(id: number) {
+    setSwitchingModel(id);
+    try {
+      const res = await setDefaultLLMConfig(id);
+      setModelOpen(false);
+      if (res.message) {
+        // 轻量反馈：切换是全局副作用，静默会让人不确定到底生效没有
+        console.info(res.message);
+      }
+    } catch (e) {
+      alert("切换失败：" + (e instanceof Error ? e.message : "未知错误"));
+    } finally {
+      setSwitchingModel(null);
+    }
+  }
 
   useEffect(() => {
     function onClick(e: MouseEvent) {
@@ -53,6 +77,9 @@ export function Topbar({ onOpenNav }: { onOpenNav?: () => void }) {
       }
       if (paletteRef.current && !paletteRef.current.contains(e.target as Node)) {
         setPaletteOpen(false);
+      }
+      if (modelRef.current && !modelRef.current.contains(e.target as Node)) {
+        setModelOpen(false);
       }
     }
     document.addEventListener("mousedown", onClick);
@@ -65,7 +92,7 @@ export function Topbar({ onOpenNav }: { onOpenNav?: () => void }) {
   return (
     <header
       data-surface="shell"
-      className="relative z-50 flex h-16 shrink-0 items-center gap-3 border-b border-border bg-card px-4 sm:gap-4 sm:px-6"
+      className="relative z-50 flex h-16 shrink-0 items-center gap-2 border-b border-border bg-card px-4 sm:gap-3 sm:px-6"
     >
       {/* 移动端菜单按钮 */}
       <button
@@ -76,15 +103,14 @@ export function Topbar({ onOpenNav }: { onOpenNav?: () => void }) {
         <Menu className="h-5 w-5" />
       </button>
 
-      {/* 面包屑 —— md 及以上显示 */}
-      <div className="hidden items-center gap-2 text-small md:flex">
+      <div className="hidden items-center gap-2 text-body md:flex">
         {crumbs.map((c, i) => (
           <span key={i} className="flex items-center gap-2">
-            {i > 0 && <span className="text-faint-foreground">/</span>}
+            {i > 0 && <ChevronRight className="h-3.5 w-3.5 text-faint-foreground" />}
             <span
               className={
                 i === crumbs.length - 1
-                  ? "font-medium text-foreground"
+                  ? "text-foreground"
                   : "text-muted-foreground"
               }
             >
@@ -94,18 +120,88 @@ export function Topbar({ onOpenNav }: { onOpenNav?: () => void }) {
         ))}
       </div>
 
-      {/* 搜索 —— md 及以上展开输入框，窄屏折叠为图标 */}
+      {/* 搜索 —— md 及以上展开胶囊搜索框（§6.2 UI-09 胶囊）,窄屏折叠为图标 */}
       <div className="relative ml-auto hidden max-w-xs flex-1 md:block">
         <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint-foreground" />
         <input
           type="text"
           placeholder="搜索..."
-          className="h-9 w-full rounded-md border border-input bg-card pl-9 pr-3 text-body text-foreground outline-none transition-colors placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
+          className="h-8 w-full rounded-full border border-input bg-card pl-9 pr-3 text-body text-foreground outline-none transition-[border-color,box-shadow] duration-200 placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/15"
         />
       </div>
 
+      {/* 当前模型快速切换（cc-switch 形态）—— 一键改默认模型，不必进配置页 */}
+      <div className="relative ml-auto shrink-0" ref={modelRef}>
+        <button
+          aria-label="切换默认大模型"
+          title={
+            activeModel
+              ? `当前默认：${activeModel.name} · ${activeModel.model}`
+              : "尚未设置默认大模型"
+          }
+          onClick={() => setModelOpen((v) => !v)}
+          className="flex items-center gap-1.5 rounded-md px-2 py-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        >
+          <Cpu className="h-[18px] w-[18px]" />
+          <span className="hidden max-w-28 truncate text-caption xl:inline">
+            {activeModel?.name ?? "未设默认"}
+          </span>
+          <ChevronDown className="hidden h-3 w-3 xl:inline" />
+        </button>
+        {modelOpen && (
+          <div
+            data-surface="overlay"
+            className="absolute right-0 top-full z-50 mt-2 w-72 overflow-hidden rounded-md border border-border bg-popover py-1.5"
+          >
+            <div className="px-3 py-1.5 text-caption font-medium uppercase tracking-wide text-muted-foreground">
+              默认大模型
+            </div>
+            {enabledModels.length === 0 ? (
+              <div className="px-3 py-3 text-small text-muted-foreground">
+                还没有启用的模型配置，先去「Skills 市场 → 大模型配置」新增。
+              </div>
+            ) : (
+              enabledModels.map((m, index) => {
+                const active = m.is_default;
+                return (
+                  <button
+                    key={m.id}
+                    disabled={switchingModel !== null}
+                    onClick={() => void handleSwitchModel(m.id)}
+                    className={cn(
+                      "flex w-full items-center gap-2.5 px-3 py-2 text-small transition-colors hover:bg-muted disabled:opacity-50",
+                      active ? "text-foreground" : "text-muted-foreground",
+                    )}
+                  >
+                    {/* 序号即故障转移顺序，与配置页表格一致 */}
+                    <span className="w-4 shrink-0 text-caption tabular-nums text-faint-foreground">
+                      {index + 1}
+                    </span>
+                    <span className="min-w-0 flex-1 text-left">
+                      <span className="block truncate">{m.name}</span>
+                      <span className="block truncate text-caption text-faint-foreground">
+                        {m.provider} · {m.model}
+                      </span>
+                    </span>
+                    {switchingModel === m.id ? (
+                      <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                    ) : active ? (
+                      <Check className="h-4 w-4 shrink-0 text-primary" />
+                    ) : null}
+                  </button>
+                );
+              })
+            )}
+            <div className="my-1.5 h-px bg-border" />
+            <p className="px-3 pb-1 text-caption text-faint-foreground">
+              顺序即故障转移的尝试次序，可在 Skills 市场 → 大模型配置里调整。
+            </p>
+          </div>
+        )}
+      </div>
+
       {/* 色相方案选择器 —— 运行时换色，无需重编译 */}
-      <div className="relative ml-auto shrink-0 md:ml-auto" ref={paletteRef}>
+      <div className="relative shrink-0" ref={paletteRef}>
         <button
           aria-label="选择配色方案"
           onClick={() => setPaletteOpen((v) => !v)}
@@ -116,7 +212,7 @@ export function Topbar({ onOpenNav }: { onOpenNav?: () => void }) {
         {paletteOpen && (
           <div
             data-surface="overlay"
-            className="absolute right-0 top-full z-50 mt-2 w-56 overflow-hidden rounded-lg border border-border bg-popover py-1.5 shadow"
+            className="absolute right-0 top-full z-50 mt-2 w-56 overflow-hidden rounded-md border border-border bg-popover py-1.5"
           >
             <div className="px-3 py-1.5 text-caption font-medium uppercase tracking-wide text-muted-foreground">
               配色方案
@@ -191,17 +287,17 @@ export function Topbar({ onOpenNav }: { onOpenNav?: () => void }) {
           onClick={() => setMenuOpen((v) => !v)}
           className="flex items-center gap-2 rounded-md p-1 pr-2 transition-colors hover:bg-muted"
         >
-          <div className="flex h-7 w-7 items-center justify-center rounded-full bg-foreground text-small font-semibold text-background">
+          <div className="flex h-7 w-7 items-center justify-center rounded-full bg-primary text-small font-medium text-primary-foreground">
             {initial}
           </div>
-          <span className="hidden text-small font-medium text-foreground sm:inline">{displayName}</span>
+          <span className="hidden text-body text-foreground sm:inline">{displayName}</span>
           <ChevronDown className="h-4 w-4 text-muted-foreground" />
         </button>
 
         {menuOpen && (
           <div
             data-surface="overlay"
-            className="absolute right-0 top-full z-50 mt-2 w-52 overflow-hidden rounded-lg border border-border bg-popover py-1 shadow"
+            className="absolute right-0 top-full z-50 mt-2 w-52 overflow-hidden rounded-md border border-border bg-popover py-1"
           >
             <div className="border-b border-border px-4 py-3">
               <div className="text-body font-medium text-foreground">{displayName}</div>

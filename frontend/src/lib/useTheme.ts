@@ -66,6 +66,20 @@ export function useTheme() {
   );
   const [material, setMaterialState] = useState<Material | undefined>(undefined);
 
+
+  // UI-13: mirror prefers-reduced-transparency onto data attr
+  // (CSS media query is primary; attr enables tests + any matchMedia-only path)
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-reduced-transparency: reduce)");
+    const apply = () => {
+      if (mq.matches) document.documentElement.setAttribute("data-reduce-transparency", "1");
+      else document.documentElement.removeAttribute("data-reduce-transparency");
+    };
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, []);
+
   // 挂载时同步持久化状态并注入 token
   useEffect(() => {
     const m = readMode();

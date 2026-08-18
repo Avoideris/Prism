@@ -112,7 +112,7 @@ export function ContextMenu({
       tabIndex={-1}
       data-surface="overlay"
       style={{ left: pos.x, top: pos.y }}
-      className="fixed z-50 min-w-[168px] rounded-md border border-border bg-popover py-1 text-popover-foreground shadow outline-none"
+      className="fixed z-50 min-w-[168px] rounded-md border border-border bg-popover py-1 text-popover-foreground outline-none"
       onKeyDown={(e) => {
         if (e.key === "Escape") {
           e.preventDefault();

@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Search as SearchIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 // 右键菜单原语单独成文件（用到 portal / 视口夹紧 / 键盘导航），此处统一出口
@@ -16,7 +17,7 @@ export {
    原则：发丝分层取代厚边框阴影；主色隐身；数字即视觉。
    ============================================================ */
 
-/** 页面标题栏：eyebrow 章节编号 + display/title 级标题 + 描述 + 右侧操作区。入口段更大气口。 */
+/** 页面标题栏：AntD Pro 页头 —— 标题 + 描述 + 右侧操作区。间距收敛。 */
 export function PageHeader({
   title,
   description,
@@ -31,30 +32,30 @@ export function PageHeader({
   size?: "title" | "display";
 }) {
   return (
-    <div className="mb-10 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-      <div className="space-y-2">
+    <div className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="space-y-1">
         {eyebrow && <span className="eyebrow">{eyebrow}</span>}
         <h1
           className={cn(
-            "tracking-tight text-foreground",
-            size === "display" ? "text-display" : "text-title"
+            "text-foreground",
+            size === "display" ? "text-display" : "text-headline"
           )}
         >
           {title}
         </h1>
         {description && (
-          <p className="text-small text-muted-foreground">{description}</p>
+          <p className="text-body text-muted-foreground">{description}</p>
         )}
       </div>
       {/* 换行发生在按钮之间，而不是按钮内部（长描述挤压时不再把「新增接口」折成两行） */}
       {actions && (
-        <div className="flex flex-wrap items-center gap-2.5 sm:justify-end">{actions}</div>
+        <div className="flex flex-wrap items-center gap-2 sm:justify-end">{actions}</div>
       )}
     </div>
   );
 }
 
-/** 通用按钮 —— 墨色主按钮 / 描边次按钮 / 幽灵按钮。默认主按钮。 */
+/** 通用按钮 —— AntD 主按钮(实心蓝) / 默认描边 / 危险 / 文字按钮。默认主按钮。 */
 export function Button({
   children,
   variant = "primary",
@@ -66,21 +67,22 @@ export function Button({
   size?: "sm" | "md";
 }) {
   const variants = {
-    primary: "bg-primary text-primary-foreground hover:bg-primary/90",
-    default: "border border-border bg-transparent text-foreground hover:bg-muted",
-    danger: "bg-destructive text-destructive-foreground hover:bg-destructive/90",
-    ghost: "text-muted-foreground hover:bg-muted hover:text-foreground",
+    primary:
+      "bg-primary text-primary-foreground shadow-e1 hover:bg-primary/85 active:bg-primary",
+    default: "border border-input bg-card text-foreground hover:border-primary hover:text-primary",
+    danger: "bg-destructive text-destructive-foreground hover:bg-destructive/85",
+    ghost: "text-primary hover:bg-primary/8",
   };
   const sizes = {
-    sm: "h-7 px-2.5 text-small gap-1",
-    md: "h-9 px-3.5 text-body gap-1.5",
+    sm: "h-7 px-2.5 text-small gap-1 rounded-sm",
+    md: "h-8 px-4 text-body gap-1.5 rounded-md",
   };
   // 按钮文案不参与换行：窄容器下整体收缩，不把「新增接口」折成两行
 
   return (
     <button
       className={cn(
-        "inline-flex shrink-0 items-center justify-center whitespace-nowrap rounded-md font-medium transition-colors disabled:pointer-events-none disabled:opacity-40",
+        "inline-flex shrink-0 items-center justify-center whitespace-nowrap font-normal transition-[color,background-color,border-color,box-shadow] disabled:pointer-events-none disabled:opacity-40",
         variants[variant],
         sizes[size],
         className
@@ -89,6 +91,56 @@ export function Button({
     >
       {children}
     </button>
+  );
+}
+
+/** 连体按钮 C8 —— macOS 工具条 ButtonGroup：首尾外圆角、中间直角、段间 1px 分隔线。
+ *  水平排列；选中态用 filter:brightness 收紧而非 scale（scale 是 transform，会破坏玻璃）。
+ *  各段圆角按位置覆盖：首段 rounded-l-md、尾段 rounded-r-md、中间段 rounded-none；
+ *  段间用 -ml-px + border-l 叠出 1px 缝，与 macOS 工具条的金属分隔线同源。 */
+export function ButtonGroup<T extends string | number>({
+  options,
+  value,
+  onChange,
+  size = "md",
+  className,
+}: {
+  options: { value: T; label: string }[];
+  value: T;
+  onChange: (value: T) => void;
+  size?: "sm" | "md";
+  className?: string;
+}) {
+  const h = size === "sm" ? "h-7" : "h-8";
+  const pad = size === "sm" ? "px-2.5 text-small" : "px-3.5 text-body";
+  return (
+    <div className={cn("inline-flex", className)}>
+      {options.map((o, i) => {
+        const first = i === 0;
+        const last = i === options.length - 1;
+        const active = o.value === value;
+        return (
+          <button
+            key={o.value}
+            type="button"
+            onClick={() => onChange(o.value)}
+            aria-pressed={active}
+            className={cn(
+              "border border-input bg-card font-normal whitespace-nowrap transition-[color,background-color,border-color]",
+              h,
+              pad,
+              active
+                ? "border-primary bg-primary text-primary-foreground hover:bg-primary/90"
+                : "text-muted-foreground hover:border-primary hover:text-primary",
+              first ? "rounded-l-md" : "-ml-px",
+              last ? "rounded-r-md" : "rounded-none"
+            )}
+          >
+            {o.label}
+          </button>
+        );
+      })}
+    </div>
   );
 }
 
@@ -114,16 +166,16 @@ export function Stat({
 }) {
   const up = (delta ?? 0) >= 0;
   return (
-    <div className="flex flex-col gap-2">
-      <span className="text-caption font-medium uppercase tracking-[0.16em] text-muted-foreground">
+    <div className="flex flex-col gap-1.5">
+      <span className="text-body text-muted-foreground">
         {label}
       </span>
       <span
         data-stat
         className={cn(
           "tnum text-foreground font-semibold",
-          size === "display" ? "text-display" : "text-title",
-          dominant && "text-vermilion"
+          size === "display" ? "text-display" : "text-headline",
+          dominant && "text-primary"
         )}
       >
         {loading ? <span className="text-foreground/30">—</span> : value}
@@ -133,7 +185,7 @@ export function Stat({
           <span
             className={cn(
               "tnum font-medium",
-              up ? "text-foreground" : "text-muted-foreground"
+              up ? "text-success" : "text-destructive"
             )}
           >
             {up ? "↑" : "↓"} {Math.abs(delta)}%
@@ -156,27 +208,30 @@ export function SectionLabel({
   action?: React.ReactNode;
 }) {
   return (
-    <div className="border-t border-border pt-4">
-      <div className="flex items-baseline justify-between gap-4">
-        <div className="flex items-baseline gap-3">
+    <div className="border-b border-border pb-3">
+      <div className="flex items-center justify-between gap-4">
+        <div className="flex items-baseline gap-2.5">
           {index && <span className="eyebrow shrink-0">{index}</span>}
-          <h2 className="text-h2 tracking-tight text-foreground">{title}</h2>
+          <h2 className="text-h3 text-foreground">{title}</h2>
         </div>
-        {action && <div className="flex shrink-0 items-center gap-2.5">{action}</div>}
+        {action && <div className="flex shrink-0 items-center gap-2">{action}</div>}
       </div>
     </div>
   );
 }
 
-/** 卡片容器 —— 发丝边框、无阴影、token 底色。 */
+/** 卡片容器 —— AntD 卡片：8px 圆角 + 1px 细边框，极淡阴影由 data-surface 统一给。
+ *  lift：hover 时抬到 e3。仅用于可点击卡与指标卡。抬起只动阴影不动 transform（transform 会破坏玻璃）。 */
 export function Card({
   children,
   className,
+  lift = false,
   ...props
-}: React.HTMLAttributes<HTMLDivElement>) {
+}: React.HTMLAttributes<HTMLDivElement> & { lift?: boolean }) {
   return (
     <div
       data-surface="panel"
+      data-lift={lift ? "" : undefined}
       className={cn(
         "rounded-lg border border-border bg-card text-card-foreground",
         className
@@ -197,30 +252,76 @@ export function DividerBlock({ children }: { children: React.ReactNode }) {
   );
 }
 
-/** 状态徽章 —— 运行中走朱砂生命色(live 点保留),失败走 destructive 语义红,通过走 success,待执行 muted。底色降至极淡 tint。 */
+/** 状态徽章 C9 —— macOS 药丸：rounded-full + 状态色圆点 + 低饱和底，替代方形 tag。
+ *  running 仍走朱砂生命色：圆点保留脉冲（既是状态色又显"活着"），其余状态圆点静止。
+ *  底色降到 /8 tint，药丸在密集表格里不抢列宽。 */
 export function StatusBadge({ status }: { status: string }) {
   const map: Record<string, string> = {
-    passed: "bg-success/10 text-success",
-    通过: "bg-success/10 text-success",
-    failed: "bg-destructive/10 text-destructive",
-    失败: "bg-destructive/10 text-destructive",
-    running: "bg-vermilion/10 text-vermilion",
-    运行中: "bg-vermilion/10 text-vermilion",
+    passed: "bg-success/8 text-success",
+    通过: "bg-success/8 text-success",
+    installed: "bg-success/8 text-success",
+    已安装: "bg-success/8 text-success",
+    completed: "bg-success/8 text-success",
+    已完成: "bg-success/8 text-success",
+    failed: "bg-destructive/8 text-destructive",
+    失败: "bg-destructive/8 text-destructive",
+    running: "bg-vermilion/8 text-vermilion",
+    运行中: "bg-vermilion/8 text-vermilion",
+    processing: "bg-vermilion/8 text-vermilion",
+    处理中: "bg-vermilion/8 text-vermilion",
     pending: "bg-muted text-muted-foreground",
     待执行: "bg-muted text-muted-foreground",
+    待完成: "bg-muted text-muted-foreground",
+    idle: "bg-muted text-muted-foreground",
+    未启用: "bg-muted text-muted-foreground",
   };
-  const live = status === "running" || status === "运行中";
+  const dot: Record<string, string> = {
+    passed: "bg-success",
+    通过: "bg-success",
+    installed: "bg-success",
+    已安装: "bg-success",
+    completed: "bg-success",
+    已完成: "bg-success",
+    failed: "bg-destructive",
+    失败: "bg-destructive",
+    running: "bg-vermilion",
+    运行中: "bg-vermilion",
+    processing: "bg-vermilion",
+    处理中: "bg-vermilion",
+    pending: "bg-muted-foreground/50",
+    待执行: "bg-muted-foreground/50",
+    待完成: "bg-muted-foreground/50",
+    idle: "bg-muted-foreground/50",
+    未启用: "bg-muted-foreground/50",
+  };
+  const labels: Record<string, string> = {
+    passed: "通过",
+    installed: "已安装",
+    completed: "已完成",
+    failed: "失败",
+    running: "运行中",
+    processing: "处理中",
+    pending: "待完成",
+    idle: "未启用",
+  };
+  const live = status === "running" || status === "运行中" || status === "processing" || status === "处理中";
   return (
     <span
       className={cn(
-        "inline-flex items-center rounded px-1.5 py-0.5 text-small font-medium",
+        // whitespace-nowrap 必须有：药丸在窄列里（如 width:90px 的状态列）会把
+        // "待完成"这类三字标签逐字换行，圆点+文字被压成竖排药丸。
+        "inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-small font-medium",
         map[status] ?? "bg-muted text-muted-foreground"
       )}
     >
-      {live && (
-        <span className="mr-1 h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-vermilion" />
-      )}
-      {status}
+      <span
+        className={cn(
+          "h-1.5 w-1.5 shrink-0 rounded-full",
+          dot[status] ?? "bg-muted-foreground/50",
+          live && "animate-pulse"
+        )}
+      />
+      {labels[status] ?? status}
     </span>
   );
 }
@@ -271,7 +372,7 @@ export function Input({
   return (
     <input
       className={cn(
-        "h-9 rounded-md border border-input bg-card px-3 text-body text-foreground outline-none transition-colors placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/20",
+        "h-8 rounded-md border border-input bg-card px-3 text-body text-foreground outline-none transition-colors placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/15",
         className
       )}
       {...props}
@@ -286,7 +387,7 @@ export function Textarea({
   return (
     <textarea
       className={cn(
-        "rounded-md border border-input bg-card px-3 py-2 text-body text-foreground outline-none transition-colors placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/20",
+        "rounded-md border border-input bg-card px-3 py-2 text-body text-foreground outline-none transition-colors placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/15",
         className
       )}
       {...props}
@@ -302,7 +403,7 @@ export function Select({
   return (
     <select
       className={cn(
-        "h-9 rounded-md border border-input bg-card px-2.5 text-body text-foreground outline-none transition-colors focus:border-ring focus:ring-2 focus:ring-ring/20",
+        "h-8 rounded-md border border-input bg-card px-2.5 text-body text-foreground outline-none transition-colors focus:border-ring focus:ring-2 focus:ring-ring/15",
         className
       )}
       {...props}
@@ -312,21 +413,201 @@ export function Select({
   );
 }
 
-/** 搜索输入框（带图标）。 */
+/** 搜索输入框（带图标）—— AntD 直角小圆角，聚焦时向右生长一档。 */
 export function SearchInput({
   placeholder = "搜索",
   className,
+  grow = false,
   ...props
-}: React.InputHTMLAttributes<HTMLInputElement>) {
+}: React.InputHTMLAttributes<HTMLInputElement> & { grow?: boolean }) {
   return (
-    <div className={cn("relative", className)}>
+    <div
+      className={cn(
+        // 盒子尺寸挂在外层：className 是传给这个 div 的，尺寸类写在这里才真正生效。
+        // 之前 input 自己硬编码 h-8 w-64，调用方传的 h-11 w-full 只拉宽了外层壳子，
+        // 里面那截 256px 的输入框纹丝不动，右边留出一大片死白、placeholder 还被截断。
+        "relative h-8",
+        // grow：占满容器（长查询框场景）。聚焦展宽只留给默认的紧凑态——
+        // 全宽状态下再展宽只会把框缩到 w-72，所以两者互斥，用显式开关而不是让
+        // 调用方去猜要不要补一个 focus-within 覆盖。
+        grow ? "w-full" : "w-64 transition-[width] duration-200 focus-within:w-72",
+        className,
+      )}
+    >
       <SearchIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint-foreground" />
       <input
         type="text"
         placeholder={placeholder}
-        className="h-9 w-64 rounded-md border border-input bg-card pl-9 pr-3 text-body text-foreground outline-none transition-colors placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
+        className="h-full w-full rounded-md border border-input bg-card pl-9 pr-3 text-body text-foreground outline-none transition-colors duration-200 placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/15"
         {...props}
       />
+    </div>
+  );
+}
+
+/** 分段控件 C1 —— AntD Segmented：方角小圆角滑块。二到四个互斥项的首选。
+ *  滑块用绝对定位 + left/width 百分比动画：transform 会新建 backdrop root 破坏玻璃。 */
+export function Segmented<T extends string>({
+  options,
+  value,
+  onChange,
+  className,
+}: {
+  options: { value: T; label: string }[];
+  value: T;
+  onChange: (value: T) => void;
+  className?: string;
+}) {
+  const index = Math.max(
+    0,
+    options.findIndex((o) => o.value === value)
+  );
+  const pct = 100 / options.length;
+  return (
+    <div
+      role="tablist"
+      className={cn(
+        "relative inline-flex h-8 items-center rounded-md border border-input bg-muted p-0.5",
+        className
+      )}
+    >
+      <span
+        aria-hidden
+        className="pointer-events-none absolute inset-y-0.5 rounded-sm bg-card shadow-e1 transition-[left] duration-200 ease-out"
+        style={{ left: `calc(${index * pct}% + 2px)`, width: `calc(${pct}% - 4px)` }}
+      />
+      {options.map((o) => (
+        <button
+          key={o.value}
+          role="tab"
+          type="button"
+          aria-selected={value === o.value}
+          onClick={() => onChange(o.value)}
+          className={cn(
+            "relative z-10 flex-1 whitespace-nowrap rounded-sm px-3 text-small transition-colors",
+            value === o.value
+              ? "text-foreground"
+              : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** 开关 C2 —— macOS Switch。44×26（原生 51×31 在 36px 行高的密集后台里过大）。
+ *  仅用于「立即生效的单一布尔开关」；多选列表仍用 checkbox。 */
+export function Switch({
+  checked,
+  onChange,
+  disabled,
+  label,
+  className,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  disabled?: boolean;
+  /** 无可见文字标签时必填，供读屏器 */
+  label?: string;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={cn(
+        "relative inline-flex h-[26px] w-11 shrink-0 items-center rounded-full border border-transparent transition-colors disabled:pointer-events-none disabled:opacity-40",
+        checked ? "bg-primary" : "bg-muted-foreground/30",
+        className
+      )}
+    >
+      <span
+        className={cn(
+          "absolute top-0.5 h-[22px] w-[22px] rounded-full bg-white shadow-e1 transition-[left] duration-200 ease-out",
+          checked ? "left-[calc(100%-24px)]" : "left-0.5"
+        )}
+      />
+    </button>
+  );
+}
+
+
+/** Slider C10 — track 4px, thumb 20px + e2. For perf concurrency/duration. No transform on track. */
+export function Slider({
+  value,
+  onChange,
+  min = 0,
+  max = 100,
+  step = 1,
+  disabled,
+  label,
+  showValue = true,
+  suffix = "",
+  className,
+}: {
+  value: number;
+  onChange: (value: number) => void;
+  min?: number;
+  max?: number;
+  step?: number;
+  disabled?: boolean;
+  /** accessible name; also shown as caption when provided */
+  label?: string;
+  showValue?: boolean;
+  suffix?: string;
+  className?: string;
+}) {
+  const safeMax = max <= min ? min + 1 : max;
+  const clamped = Math.min(safeMax, Math.max(min, Number.isFinite(value) ? value : min));
+  const pct = ((clamped - min) / (safeMax - min)) * 100;
+
+  return (
+    <div className={cn("w-full", className)}>
+      {(label || showValue) && (
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          {label ? (
+            <span className="text-small text-muted-foreground">{label}</span>
+          ) : (
+            <span />
+          )}
+          {showValue && (
+            <span className="tnum text-small font-medium text-foreground">
+              {clamped}
+              {suffix}
+            </span>
+          )}
+        </div>
+      )}
+      <div className="relative flex h-5 items-center">
+        <div
+          aria-hidden
+          className="pointer-events-none absolute inset-x-0 h-1 rounded-full bg-muted"
+        />
+        <div
+          aria-hidden
+          className="pointer-events-none absolute left-0 h-1 rounded-full bg-primary"
+          style={{ width: `${pct}%` }}
+        />
+        <input
+          type="range"
+          min={min}
+          max={safeMax}
+          step={step}
+          value={clamped}
+          disabled={disabled}
+          aria-label={label}
+          onChange={(e) => onChange(Number(e.target.value))}
+          className={cn(
+            "slider-input relative z-[1] h-5 w-full cursor-pointer appearance-none bg-transparent disabled:cursor-not-allowed disabled:opacity-40",
+          )}
+        />
+      </div>
     </div>
   );
 }
@@ -353,12 +634,12 @@ export function Table<T extends { id: number | string }>({
   onRowContextMenu?: (row: T, e: React.MouseEvent) => void;
 }) {
   return (
-    <div data-surface="data" className="overflow-x-auto rounded-lg border border-border bg-card">
+    <div data-surface="data" className="scrollbar-hover overflow-x-auto rounded-lg border border-border bg-card">
       <table className="w-full text-body">
         <thead>
-          <tr className="border-b border-border text-left text-caption font-medium tracking-[0.04em] text-muted-foreground">
+          <tr className="border-b border-border bg-muted/60 text-left text-body font-medium text-foreground">
             {columns.map((c) => (
-              <th key={c.key} className="px-5 py-3.5" style={{ width: c.width }}>
+              <th key={c.key} className="px-4 py-3" style={{ width: c.width }}>
                 {c.title}
               </th>
             ))}
@@ -367,7 +648,7 @@ export function Table<T extends { id: number | string }>({
         <tbody>
           {data.length === 0 ? (
             <tr>
-              <td colSpan={columns.length} className="px-5 py-16 text-center text-small text-muted-foreground">
+              <td colSpan={columns.length} className="px-4 py-16 text-center text-body text-muted-foreground">
                 {empty}
               </td>
             </tr>
@@ -378,10 +659,10 @@ export function Table<T extends { id: number | string }>({
                 onContextMenu={
                   onRowContextMenu ? (e) => onRowContextMenu(row, e) : undefined
                 }
-                className="border-b border-border transition-colors last:border-0 hover:bg-muted/50"
+                className="border-b border-border transition-colors last:border-0 hover:bg-muted/40"
               >
                 {columns.map((c) => (
-                  <td key={c.key} className="px-5 py-3.5 text-foreground">
+                  <td key={c.key} className="px-4 py-3 text-foreground">
                     {c.render ? c.render(row) : (row as Record<string, unknown>)[c.key] as React.ReactNode}
                   </td>
                 ))}
@@ -394,7 +675,8 @@ export function Table<T extends { id: number | string }>({
   );
 }
 
-/* —— 模态框 —— */
+/* —— 模态框 Sheet —— 20px 大圆角（macOS 级），e4 浮层海拔由 data-surface 统一给。
+   遮罩不带 blur：双层模糊（遮罩 blur + 玻璃面 blur）会互相取消且使文字发虚。 */
 
 export function Modal({
   open,
@@ -424,18 +706,21 @@ export function Modal({
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4">
       <div
-        className="absolute inset-0 bg-foreground/30 backdrop-blur-sm"
+        className="absolute inset-0 bg-foreground/25 transition-opacity"
         onClick={onClose}
       />
       <div
         data-surface="overlay"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         className={cn(
-          "relative z-10 w-full rounded-t-lg border border-border bg-popover p-0 text-popover-foreground shadow sm:rounded-lg",
+          "relative z-10 flex max-h-[calc(100dvh-1rem)] w-full flex-col overflow-hidden rounded-t-xl border border-border bg-popover p-0 text-popover-foreground sm:max-h-[calc(100dvh-2rem)] sm:rounded-xl",
           width
         )}
       >
-        <div className="flex items-center justify-between border-b border-border px-5 py-4">
-          <h3 className="text-h2 tracking-tight">{title}</h3>
+        <div className="flex shrink-0 items-center justify-between border-b border-border px-6 py-4">
+          <h3 className="text-h3">{title}</h3>
           <button
             onClick={onClose}
             className="text-muted-foreground transition-colors hover:text-foreground"
@@ -444,9 +729,11 @@ export function Modal({
             ✕
           </button>
         </div>
-        <div className="px-5 py-4">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-5">
+          {children}
+        </div>
         {footer && (
-          <div className="flex justify-end gap-2.5 border-t border-border px-5 py-4">
+          <div className="flex shrink-0 justify-end gap-2 border-t border-border bg-popover px-6 py-4">
             {footer}
           </div>
         )}
@@ -455,7 +742,7 @@ export function Modal({
   );
 }
 
-/** 标签页 —— 极细下划线指示。 */
+/** 标签页 —— AntD Tabs：激活项主色 + 主色下划线。 */
 export function Tabs({
   tabs,
   active,
@@ -474,13 +761,13 @@ export function Tabs({
           className={cn(
             "relative py-2.5 text-body transition-colors",
             active === t.key
-              ? "text-foreground"
+              ? "text-primary"
               : "text-muted-foreground hover:text-foreground"
           )}
         >
           {t.label}
           {active === t.key && (
-            <span className="absolute inset-x-0 -bottom-px h-px bg-foreground" />
+            <span className="absolute inset-x-0 -bottom-px h-0.5 bg-primary" />
           )}
         </button>
       ))}
@@ -488,21 +775,265 @@ export function Tabs({
   );
 }
 
-/* —— 内部图标 —— */
-function SearchIcon({ className }: { className?: string }) {
+/* —— 浮层原语 C5 Popover / C6 Tooltip ——
+   硬约束：玻璃面及其祖先不得用 transform——transform 新建 backdrop root，让
+   backdrop-filter 采样空背景而闪白。因此浮层居中一律走 left:0/right:0 + mx-auto（块级
+   自动外边距），绝不用 -translate-x-1/2。箭头用 clip-path 切三角，不用旋转方块（旋转=transform）。 */
+
+/** 浮层箭头：8px 小三角，底色取 popover 面（玻璃态下与浮层同源合成）。
+    旋转方块会带入 transform 破坏玻璃；改用 clip-path 切三角，无 transform。
+    居中靠 left:0/right:0 + mx-auto（横向），top:0/bottom:0 + my-auto（纵向）。 */
+function PopoverArrow({ side }: { side: "top" | "bottom" | "left" | "right" }) {
+  /* 箭头本身无 backdrop-filter；定位禁用 transform，避免祖先合成层被带偏。 */
+  const base =
+    "absolute h-2 w-2 bg-popover [data-material=glass]:bg-[var(--glass-bg-strong)]";
+  const clip = {
+    top: "clip-path: polygon(0 0, 100% 0, 50% 100%);",
+    bottom: "clip-path: polygon(0 100%, 100% 100%, 50% 0);",
+    left: "clip-path: polygon(0 0, 0 100%, 100% 50%);",
+    right: "clip-path: polygon(100% 0, 100% 100%, 0 50%);",
+  }[side];
+  /* left-0 right-0 + mx-auto 居中，不碰 translate */
+  const pos = {
+    top: "left-0 right-0 mx-auto top-full -mt-0.5",
+    bottom: "left-0 right-0 mx-auto bottom-full -mb-0.5",
+    left: "top-0 bottom-0 my-auto left-full -ml-0.5",
+    right: "top-0 bottom-0 my-auto right-full -mr-0.5",
+  }[side];
+  return <span aria-hidden className={cn(base, pos)} style={{ ...cssVar(clip) }} />;
+}
+
+/** 把 CSS 声明串塞进 style 对象的小桥。 */
+function cssVar(decl: string): React.CSSProperties {
+  const m = decl.match(/([\w-]+)\s*:\s*([^;]+)/);
+  return m
+    ? ({ [m[1].replace(/[A-Z]/g, (c) => "-" + c.toLowerCase())]: m[2].trim() } as React.CSSProperties)
+    : {};
+}
+
+/** C5 Popover —— 加密玻璃 + --e4 浮层，clip-path 箭头。
+ *  定位用 flex 包裹层居中，data-surface 自身禁止 transform（否则 backdrop-filter 白闪）。 */
+export function Popover({
+  open,
+  onOpenChange,
+  trigger,
+  children,
+  side = "top",
+  align = "center",
+  width = "w-56",
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  trigger: React.ReactNode;
+  children: React.ReactNode;
+  side?: "top" | "bottom" | "left" | "right";
+  align?: "start" | "center" | "end";
+  width?: string;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) onOpenChange(false);
+    };
+    const onEsc = (e: KeyboardEvent) => e.key === "Escape" && onOpenChange(false);
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onEsc);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onEsc);
+    };
+  }, [open, onOpenChange]);
+
+  const wrapSide = {
+    top: "bottom-full mb-2",
+    bottom: "top-full mt-2",
+    left: "right-full mr-2",
+    right: "left-full ml-2",
+  }[side];
+
+  const wrapAlign =
+    side === "top" || side === "bottom"
+      ? {
+          start: "left-0 flex justify-start",
+          center: "left-0 right-0 flex justify-center",
+          end: "right-0 flex justify-end",
+        }[align]
+      : {
+          start: "top-0 flex items-start",
+          center: "top-0 bottom-0 flex items-center",
+          end: "bottom-0 flex items-end",
+        }[align];
+
+  return (
+    <div ref={ref} className="relative inline-flex">
+      <button
+        type="button"
+        onClick={() => onOpenChange(!open)}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        className="inline-flex"
+      >
+        {trigger}
+      </button>
+      {open && (
+        <div className={cn("absolute z-50", wrapSide, wrapAlign)}>
+          <div
+            role="dialog"
+            data-surface="overlay"
+            className={cn(
+              "relative rounded-lg border border-border bg-popover p-0 text-popover-foreground",
+              width
+            )}
+          >
+            <PopoverArrow side={side} />
+            <div className="px-3.5 py-2.5">{children}</div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** C6 Tooltip —— 小玻璃片，--radius-sm，延迟 400ms。surface 禁用 transform。 */
+export function Tooltip({
+  content,
+  children,
+  side = "top",
+  delay = 400,
+}: {
+  content: React.ReactNode;
+  children: React.ReactNode;
+  side?: "top" | "bottom";
+  delay?: number;
+}) {
+  const [show, setShow] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const arm = () => {
+    timer.current = setTimeout(() => setShow(true), delay);
+  };
+  const disarm = () => {
+    if (timer.current) clearTimeout(timer.current);
+    setShow(false);
+  };
+  useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    []
+  );
+
+  return (
+    <span
+      className="relative inline-flex"
+      onMouseEnter={arm}
+      onMouseLeave={disarm}
+      onFocus={arm}
+      onBlur={disarm}
+    >
+      {children}
+      {show && (
+        <span
+          className={cn(
+            "pointer-events-none absolute z-50 left-0 right-0 flex justify-center",
+            side === "top" ? "bottom-full mb-2" : "top-full mt-2"
+          )}
+        >
+          <span
+            role="tooltip"
+            data-surface="overlay"
+            className="whitespace-nowrap rounded-sm border border-border bg-popover px-2.5 py-1 text-small text-popover-foreground"
+          >
+            {content}
+          </span>
+        </span>
+      )}
+    </span>
+  );
+}
+
+/** 迷你面积 sparkline —— 主色描边 + 12% 填充；无数据不渲染路径。 */
+export function Sparkline({
+  data,
+  className,
+}: {
+  data: number[];
+  className?: string;
+}) {
+  if (data.length < 2) {
+    return <div className={cn("h-10 w-full", className)} aria-hidden />;
+  }
+  const min = Math.min(...data);
+  const max = Math.max(...data);
+  const range = max - min || 1;
+  const w = 100;
+  const h = 40;
+  const pts = data.map((v, i) => {
+    const x = (i / (data.length - 1)) * w;
+    const y = h - ((v - min) / range) * (h - 4) - 2;
+    return `${x.toFixed(2)},${y.toFixed(2)}`;
+  });
+  const line = pts.join(" ");
+  const area = `0,${h} ${line} ${w},${h}`;
   return (
     <svg
-      className={className}
-      xmlns="http://www.w3.org/2000/svg"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
+      viewBox={`0 0 ${w} ${h}`}
+      className={cn("h-10 w-full text-primary", className)}
+      preserveAspectRatio="none"
+      aria-hidden
     >
-      <circle cx="11" cy="11" r="8" />
-      <path d="m21 21-4.3-4.3" />
+      <polygon points={area} fill="currentColor" opacity="0.12" />
+      <polyline
+        points={line}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinejoin="round"
+        strokeLinecap="round"
+        vectorEffect="non-scaling-stroke"
+      />
     </svg>
+  );
+}
+
+/** 总览指标卡 —— eyebrow + 32px/600 tnum + 同比 + sparkline；Card lift 纵深。 */
+export function MetricCard({
+  label,
+  value,
+  delta,
+  sparkline,
+  loading,
+  className,
+}: {
+  label: string;
+  value: React.ReactNode;
+  delta?: number;
+  sparkline?: number[];
+  loading?: boolean;
+  className?: string;
+}) {
+  const up = (delta ?? 0) >= 0;
+  return (
+    <Card lift className={cn("flex flex-col gap-2 p-5", className)}>
+      <span className="text-body text-muted-foreground">
+        {label}
+      </span>
+      <div className="flex items-end justify-between gap-3">
+        <span className="tnum text-[28px] font-semibold leading-none text-foreground">
+          {loading ? <span className="text-foreground/30">—</span> : value}
+        </span>
+        {delta !== undefined && !loading && (
+          <span
+            className={cn(
+              "tnum mb-0.5 text-small font-medium",
+              up ? "text-success" : "text-destructive"
+            )}
+          >
+            {up ? "↑" : "↓"} {Math.abs(delta)}%
+          </span>
+        )}
+      </div>
+      <Sparkline data={sparkline ?? []} />
+    </Card>
   );
 }

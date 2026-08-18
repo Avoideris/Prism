@@ -1,5 +1,15 @@
 import { describe, it, expect } from "vitest";
-import { SCHEMES, getScheme, resolveMaterial } from "./themes";
+import { SCHEMES, DEFAULT_SCHEME, getScheme, resolveMaterial } from "./themes";
+
+describe("默认配色", () => {
+  // 基线 §6 UI-01 v2（2026-08-18 业务决断收编 Art Design Pro 风）：默认档是
+  // art-design + solid，玻璃降为可切换材质档。`scripts/ui-verify/_verify_p0.mjs`
+  // 同口径断言（此前它按 frost+glass 验收，与本条互相打架，第十五轮已对齐）。
+  it("新用户首访使用 Art Design 实色主题", () => {
+    expect(DEFAULT_SCHEME).toBe("art-design");
+    expect(resolveMaterial(null, DEFAULT_SCHEME)).toBe("solid");
+  });
+});
 
 describe("frost 方案", () => {
   it("存在且默认材质为 glass", () => {
@@ -32,6 +42,35 @@ describe("其他方案不受影响", () => {
   it("既有 5 套方案都不声明 defaultMaterial", () => {
     for (const key of ["indigo", "emerald", "coral", "ink", "corporate"] as const) {
       expect(getScheme(key).defaultMaterial).toBeUndefined();
+    }
+  });
+
+  it("所有深色主题的主按钮颜色都不是近纯白", () => {
+    for (const scheme of SCHEMES) {
+      const lightness = Number(scheme.tokens.dark.primary.split(/\s+/)[2].replace("%", ""));
+      expect(lightness, `${scheme.key} dark primary`).toBeLessThan(90);
+    }
+  });
+});
+
+describe("antd-pro 方案", () => {
+  it("存在且为实色平面风(不声明 defaultMaterial)", () => {
+    const s = SCHEMES.find((x) => x.key === "antd-pro");
+    expect(s).toBeDefined();
+    expect(s!.name).toBe("拂晓蓝");
+    expect(s!.defaultMaterial).toBeUndefined();
+  });
+
+  it("明暗两档 token 键集合与 frost 一致,且均为合法 HSL", () => {
+    const re = /^\d+(\.\d+)?\s+\d+(\.\d+)?%\s+\d+(\.\d+)?%$/;
+    const ap = getScheme("antd-pro");
+    const frostKeys = Object.keys(getScheme("frost").tokens.light).sort();
+    expect(Object.keys(ap.tokens.light).sort()).toEqual(frostKeys);
+    expect(Object.keys(ap.tokens.dark).sort()).toEqual(frostKeys);
+    for (const mode of ["light", "dark"] as const) {
+      for (const [k, v] of Object.entries(ap.tokens[mode])) {
+        expect(re.test(v), `${mode}.${k} = "${v}"`).toBe(true);
+      }
     }
   });
 });

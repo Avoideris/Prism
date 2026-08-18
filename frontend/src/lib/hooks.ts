@@ -31,6 +31,15 @@ export interface ApiItem {
   name: string;
   method: string;
   path: string;
+  headers: string | null;
+  params: string | null;
+  body: string | null;
+  assertions: string | null;
+  /** 接口级前置：纯脚本 setup，每次本接口被步骤引用时执行。无引用用例项——
+      资产反向依赖编排会成环，「先跑另一个用例」属用例级前置（§3.11）。 */
+  pre_language: string;
+  pre_script: string | null;
+  pre_dependencies: string | null;
 }
 
 /** 用例（后端 CaseOut 全字段）。列表页只读前几个字段，详情页读全部。 */
@@ -46,10 +55,19 @@ export interface TestCaseItem {
   assertions: string | null;
   extractors: string | null;
   ui_steps: string | null;
+  script_source: string | null;
+  api_steps: string | null;
   pre_language: string;
   pre_script: string | null;
   pre_ref_case_id: number | null;
   pre_dependencies: string | null;
+  post_language: string;
+  post_script: string | null;
+  post_dependencies: string | null;
+  post_db_conn_id: number | null;
+  /** SQL 用例绑定的数据库连接；后端 TestCaseOut 一直返回它，此处漏声明导致
+      parseCase(data) 类型不匹配（CaseApiPayload 要求该字段）。 */
+  db_conn_id: number | null;
   created_at?: string;
 }
 
@@ -93,6 +111,15 @@ export async function createEnvironment(
   await mutate(`/projects/${projectId}/environments`);
 }
 
+export async function updateEnvironment(
+  projectId: number,
+  envId: number,
+  data: { name?: string; base_url?: string; headers?: string | null }
+) {
+  await api.put(`/projects/environments/${envId}`, data);
+  await mutate(`/projects/${projectId}/environments`);
+}
+
 export async function deleteEnvironment(projectId: number, envId: number) {
   await api.delete(`/projects/environments/${envId}`);
   await mutate(`/projects/${projectId}/environments`);
@@ -124,6 +151,13 @@ export async function createApi(data: {
   method: string;
   path: string;
   module_id?: number | null;
+  headers?: string | null;
+  params?: string | null;
+  body?: string | null;
+  assertions?: string | null;
+  pre_language?: string;
+  pre_script?: string | null;
+  pre_dependencies?: string | null;
 }) {
   await api.post("/design/apis", data);
   await mutate((k) => typeof k === "string" && k.startsWith("/design/apis"));
@@ -131,7 +165,19 @@ export async function createApi(data: {
 
 export async function updateApi(
   id: number,
-  data: { name?: string; method?: string; path?: string; module_id?: number | null }
+  data: {
+    name?: string;
+    method?: string;
+    path?: string;
+    module_id?: number | null;
+    headers?: string | null;
+    params?: string | null;
+  body?: string | null;
+  assertions?: string | null;
+    pre_language?: string;
+    pre_script?: string | null;
+    pre_dependencies?: string | null;
+  }
 ) {
   await api.put(`/design/apis/${id}`, data);
   await mutate((k) => typeof k === "string" && k.startsWith("/design/apis"));
@@ -140,6 +186,28 @@ export async function updateApi(
 export async function deleteApiItem(id: number) {
   await api.delete(`/design/apis/${id}`);
   await mutate((k) => typeof k === "string" && k.startsWith("/design/apis"));
+}
+
+/** 单接口调试响应（后端 /design/apis/debug）。 */
+export interface ApiDebugResult {
+  ok: boolean;
+  status: number | null;
+  headers: Record<string, string>;
+  body: unknown;
+  elapsed_ms: number;
+  error?: string;
+}
+
+/** 单接口调试：发一次真实请求，不落库、不做断言。选 env_id 时用其 base_url 拼前缀。 */
+export async function debugApi(data: {
+  method: string;
+  path: string;
+  headers?: string | null;
+  params?: string | null;
+  body?: string | null;
+  env_id?: number | null;
+}): Promise<ApiDebugResult> {
+  return api.post("/design/apis/debug", data);
 }
 
 // ==================== 用例 ====================
@@ -155,10 +223,8 @@ export async function createCase(data: {
   project_id: number;
   name: string;
   case_type?: string;
-  method?: string;
-  url?: string;
-}) {
-  await api.post("/design/cases", data);
+}): Promise<TestCaseItem> {
+  return api.post("/design/cases", data);
 }
 
 /** 单条用例详情（详情页用）。 */
@@ -311,6 +377,15 @@ export async function createVariable(data: {
   await mutate(`/config/variables?project_id=${data.project_id}`);
 }
 
+export async function updateVariable(
+  projectId: number,
+  id: number,
+  data: { name?: string; value?: string | null; scope?: string; description?: string | null }
+) {
+  await api.put(`/config/variables/${id}`, data);
+  await mutate(`/config/variables?project_id=${projectId}`);
+}
+
 export async function deleteVariable(projectId: number, id: number) {
   await api.delete(`/config/variables/${id}`);
   await mutate(`/config/variables?project_id=${projectId}`);
@@ -334,6 +409,19 @@ export function useDBConnections(projectId: number | null) {
   );
 }
 
+export interface DBDialect {
+  value: string;
+  label: string;
+  description: string;
+}
+
+export function useDBDialects() {
+  // fetcher（lib/swr.ts）已对 { code, data } 包装体统一解包，
+  // 这里 data 直接就是 DBDialect[]，不再二次取 .data（否则恒为空走本地回退）。
+  const { data, ...rest } = useApi<DBDialect[]>("/config/db-dialects");
+  return { dialects: data ?? [], ...rest };
+}
+
 export async function createDBConnection(data: {
   project_id: number;
   name: string;
@@ -348,6 +436,23 @@ export async function createDBConnection(data: {
   await mutate(`/config/db-connections?project_id=${data.project_id}`);
 }
 
+export async function updateDBConnection(
+  projectId: number,
+  id: number,
+  data: {
+    name?: string;
+    dialect?: string;
+    host?: string;
+    port?: number;
+    username?: string;
+    password?: string;
+    database?: string;
+  }
+) {
+  await api.put(`/config/db-connections/${id}`, data);
+  await mutate(`/config/db-connections?project_id=${projectId}`);
+}
+
 export async function deleteDBConnection(projectId: number, id: number) {
   await api.delete(`/config/db-connections/${id}`);
   await mutate(`/config/db-connections?project_id=${projectId}`);
@@ -357,11 +462,78 @@ export async function testDBConnection(id: number) {
   return (await api.post(`/config/db-connections/${id}/test`, {})) as {
     code: number;
     message: string;
-    data: { reachable: boolean };
+    data: {
+      reachable: boolean;
+      driver_installed?: boolean;
+      driver?: string | null;
+      stage?: string | null;
+    };
   };
 }
 
+export interface BrowserRecordingInfo {
+  id: string;
+  status: "recording" | "stopped";
+  duration_seconds: number;
+  script_ready: boolean;
+  /** 进程已退出时的退出码；仍在录制时为 null */
+  exit_code?: number | null;
+  /** 进程自己死了又没留下脚本时的日志尾巴，用来告诉用户浏览器为什么关了 */
+  error?: string;
+}
+
+/** 后端统一信封里 code != 200 不会被 axios 拦截器 reject，必须自己查，否则会拿到 undefined。 */
+function unwrap<T>(res: { code: number; message: string; data: T }): T {
+  if (res.code !== 200) throw new Error(res.message || "请求失败");
+  return res.data;
+}
+
+export async function startBrowserRecording(data: {
+  project_id: number;
+  name: string;
+  url: string;
+}): Promise<BrowserRecordingInfo> {
+  const res = (await api.post("/design/recordings/start", data)) as {
+    code: number;
+    message: string;
+    data: BrowserRecordingInfo;
+  };
+  return unwrap(res);
+}
+
+/** 拉一次录制会话状态：录制进程可能在用户操作期间自己退出（浏览器自动关闭）。 */
+export async function fetchBrowserRecording(id: string): Promise<BrowserRecordingInfo> {
+  const res = (await api.get(`/design/recordings/${id}`)) as {
+    code: number;
+    message: string;
+    data: BrowserRecordingInfo;
+  };
+  return unwrap(res);
+}
+
+export async function stopBrowserRecording(id: string): Promise<{
+  case_id: number;
+  script_id: number;
+  script: string;
+}> {
+  const res = (await api.post(`/design/recordings/${id}/stop`, {})) as {
+    code: number;
+    message: string;
+    data: { case_id: number; script_id: number; script: string };
+  };
+  const data = unwrap(res);
+  await mutate((key) => typeof key === "string" && key.startsWith("/design/cases"));
+  return data;
+}
+
 // ==================== 用户 ====================
+export interface RoleBrief {
+  id: number;
+  name: string;
+  code: string;
+  permissions: string | null;
+}
+
 export interface SysUser {
   id: number;
   username: string;
@@ -369,6 +541,7 @@ export interface SysUser {
   nickname: string | null;
   is_active: boolean;
   is_superuser: boolean;
+  roles: RoleBrief[];
 }
 
 export function useUsers(keyword?: string) {
@@ -380,9 +553,10 @@ export async function createUser(data: {
   email: string;
   password: string;
   nickname?: string;
-}) {
-  await api.post("/system/users", data);
+}): Promise<SysUser> {
+  const res = (await api.post("/system/users", data)) as SysUser;
   await mutate((k) => typeof k === "string" && k.startsWith("/system/users"));
+  return res;
 }
 
 export async function updateUser(id: number, data: Record<string, unknown>) {
@@ -392,6 +566,12 @@ export async function updateUser(id: number, data: Record<string, unknown>) {
 
 export async function deleteUser(id: number) {
   await api.delete(`/system/users/${id}`);
+  await mutate((k) => typeof k === "string" && k.startsWith("/system/users"));
+}
+
+/** 覆盖式设置用户角色（RBAC 闭环：后端 PUT /system/users/{id}/roles 已就绪）。 */
+export async function setUserRoles(userId: number, roleIds: number[]) {
+  await api.put(`/system/users/${userId}/roles`, { role_ids: roleIds });
   await mutate((k) => typeof k === "string" && k.startsWith("/system/users"));
 }
 
@@ -502,23 +682,23 @@ export interface ExecRecord {
   created_at: string | null;
 }
 
-/** SSE 事件帧（后端 /execution/records/{id}/stream 推送）。 */
-export interface ExecStreamEvent {
-  event: "started" | "step" | "done";
-  record_id?: number;
-  total?: number;
-  passed?: number;
-  failed?: number;
-  skipped?: number;
-  duration_ms?: number;
-  status?: string;
-  // step 事件带单条用例结果
-  index?: number;
-  case?: { case_id?: number; name?: string; status?: string; error?: string };
-}
 
 export function useExecRecords() {
   return useApi<ExecRecord[]>("/execution/records");
+}
+
+export async function getExecRecord(id: number) {
+  const response = (await api.get(`/execution/records/${id}`)) as {
+    code: number;
+    data: {
+      status: string;
+      total: number;
+      passed: number;
+      failed: number;
+      results: unknown[];
+    };
+  };
+  return response.data;
 }
 
 export async function runTests(data: {
@@ -526,6 +706,7 @@ export async function runTests(data: {
   case_ids?: number[];
   suite_id?: number;
   env_id?: number;
+  workers?: number;
 }) {
   const res = (await api.post("/execution/run", data)) as {
     code: number;
@@ -538,6 +719,8 @@ export async function runTests(data: {
       skipped: number;
       duration_ms: number;
       results: unknown[];
+      // 参数化数据集展开/截断等计划期提示（§3.7），执行结果里回显
+      notes?: string[];
     };
   };
   await mutate("/execution/records");
@@ -550,85 +733,14 @@ export async function deleteExecRecord(id: number) {
 }
 
 /**
- * 订阅执行记录实时日志流（SSE）。
+ * 订阅执行记录实时日志流（SSE）—— 已按产品决断删除。
  *
- * 后端 `/execution/records/{id}/stream` 推送 started / step / done 三类帧；
- * 对已完成记录，端点会回放历史后补 done 收尾，故历史记录也能复用同一通路。
- * 返回 AbortController，调用 .abort() 即可停止订阅（对应 UI 的「停止」按钮）。
+ * 后端 `/execution/records/{id}/stream` 端点保留（§5「Redis 作执行 SSE 总线」已收编，
+ * 可供外部/后续消费），但 2026-08-16 需求修订明确「执行记录移除无效的『实时日志』
+ * 订阅入口与自动弹出逻辑，执行完成直接展示最终结果」，前端不再有任何订阅方。
+ * 这里原留着一份 90 行的 `subscribeExecStream` 客户端零调用挂着——已于第十五轮删除，
+ * 免得下一轮校验又把它当成"能力已就绪"的证据。要重接就照端点重写，别复活死代码。
  */
-export function subscribeExecStream(
-  recordId: number,
-  handlers: {
-    onEvent: (evt: ExecStreamEvent) => void;
-    onError?: (e: string) => void;
-    onDone?: () => void;
-  }
-): AbortController {
-  const controller = new AbortController();
-  const token =
-    typeof window !== "undefined" ? localStorage.getItem("atp_token") : null;
-
-  (async () => {
-    try {
-      const resp = await fetch(
-        `/api/v1/execution/records/${recordId}/stream`,
-        {
-          method: "GET",
-          signal: controller.signal,
-          headers: {
-            Accept: "text/event-stream",
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-        }
-      );
-      if (!resp.ok || !resp.body) {
-        handlers.onError?.(`HTTP ${resp.status}`);
-        handlers.onDone?.();
-        return;
-      }
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        // 按 SSE 双换行分帧
-        const frames = buf.split("\n\n");
-        buf = frames.pop() ?? "";
-        for (const frame of frames) {
-          const line = frame.trim();
-          if (!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (payload === "[DONE]") {
-            handlers.onDone?.();
-            return;
-          }
-          try {
-            const evt = JSON.parse(payload) as ExecStreamEvent;
-            handlers.onEvent(evt);
-            if (evt.event === "done") {
-              handlers.onDone?.();
-              return;
-            }
-          } catch {
-            /* 忽略无法解析的帧 */
-          }
-        }
-      }
-      handlers.onDone?.();
-    } catch (e) {
-      if ((e as Error).name === "AbortError") {
-        handlers.onDone?.();
-        return;
-      }
-      handlers.onError?.(e instanceof Error ? e.message : "未知错误");
-      handlers.onDone?.();
-    }
-  })();
-
-  return controller;
-}
 
 // ==================== AI ====================
 export interface LLMConfigItem {
@@ -637,8 +749,12 @@ export interface LLMConfigItem {
   provider: string;
   model: string;
   base_url: string | null;
+  user_agent: string | null;
+  usage_query_enabled: boolean;
   enabled: boolean;
   is_default: boolean;
+  /** 故障转移优先级：数字小的先试。列表已按此升序返回。 */
+  priority: number;
   has_key: boolean;
 }
 
@@ -654,23 +770,119 @@ export interface LLMProviderPreset {
   base_url: string;
   model_example: string;
   requires_key: boolean;
+  // §3.1 反查供应商用：后端预设里的认证字段/api 格式标识
+  auth_header?: string;
+  api_format?: string;
 }
 
 export function useLLMProviders() {
   return useApi<LLMProviderPreset[]>("/ai/llm-providers");
 }
 
+/** 按用户输入（base_url/api_key/认证字段/api 格式）反查供应商预设。§3.1 新能力。
+ *  匹配不到后端返回 OpenAI 兼容通用形态兜底。返回的 matched 含 matched_by 命中依据。
+ */
+export async function matchLLMProvider(input: {
+  base_url?: string;
+  api_key?: string;
+  auth_header?: string;
+  api_format?: string;
+}): Promise<LLMProviderPreset & { matched_by?: string }> {
+  const res = (await api.post("/ai/llm-providers/match", input)) as {
+    code: number;
+    data: LLMProviderPreset & { matched_by?: string };
+  };
+  return res.data;
+}
+
 export async function createLLMConfig(data: {
   name: string;
   provider: string;
   model: string;
-  api_key?: string;
-  base_url?: string;
+  api_key: string;
+  base_url: string;
+  user_agent?: string;
+  usage_query_enabled?: boolean;
   enabled?: boolean;
   is_default?: boolean;
+  priority?: number;
 }) {
   await api.post("/ai/llm-configs", data);
   await mutate("/ai/llm-configs");
+}
+
+/** §3.4 更新大模型配置。api_key 传空后端保留原值；is_default 互斥（后端清其它默认）。 */
+export async function updateLLMConfig(
+  id: number,
+  data: {
+    name: string;
+    provider: string;
+    model: string;
+    api_key?: string;
+    base_url: string;
+    user_agent?: string;
+    usage_query_enabled?: boolean;
+    enabled?: boolean;
+    is_default?: boolean;
+    priority?: number;
+  }
+) {
+  await api.put(`/ai/llm-configs/${id}`, data);
+  await mutate("/ai/llm-configs");
+}
+
+/** 一次写完整个故障转移顺序（后端按 10 步长重排 priority）。
+ *  整单提交而非逐条 PUT：中途失败不会留下两个配置同优先级的半成品状态。 */
+export async function reorderLLMConfigs(ids: number[]) {
+  await api.post("/ai/llm-configs/reorder", { ids });
+  await mutate("/ai/llm-configs");
+}
+
+/** 一键切换默认模型（顶栏快速切换用，无需带全量字段）。 */
+export async function setDefaultLLMConfig(id: number) {
+  const res = (await api.post(`/ai/llm-configs/${id}/set-default`, {})) as {
+    code: number;
+    message: string;
+    data: LLMConfigItem;
+  };
+  await mutate("/ai/llm-configs");
+  return res;
+}
+
+export interface LLMRemoteProbeInput {
+  config_id?: number;
+  provider: string;
+  base_url: string;
+  api_key?: string;
+  user_agent?: string;
+  usage_query_enabled?: boolean;
+}
+
+export async function discoverLLMModels(data: LLMRemoteProbeInput): Promise<{
+  models: string[];
+  endpoint: string;
+}> {
+  const res = (await api.post("/ai/llm-configs/discover-models", data)) as {
+    code: number;
+    data: { models: string[]; endpoint: string };
+  };
+  return res.data;
+}
+
+export interface LLMUsageResult {
+  endpoint: string;
+  summary: Record<string, unknown>;
+  raw: unknown;
+}
+
+export async function queryLLMUsage(
+  data: LLMRemoteProbeInput
+): Promise<LLMUsageResult> {
+  const res = (await api.post("/ai/llm-configs/query-usage", data)) as {
+    code: number;
+    data: LLMUsageResult;
+  };
+  return res.data;
 }
 
 export async function deleteLLMConfig(id: number) {
@@ -684,10 +896,35 @@ export interface ChatSessionItem {
   llm_config_id?: number | null;
   message_count: number;
   created_at?: string | null;
+  /** aborted = 客户端断连/手动停止（模型侧没报错），与 failed 区分开显示。 */
+  generation_status?: "idle" | "processing" | "completed" | "failed" | "aborted";
+  generation_error?: string | null;
+  generation_started_at?: string | null;
 }
 
 export function useChatSessions() {
-  return useApi<ChatSessionItem[]>("/ai/sessions");
+  return useApi<ChatSessionItem[]>("/ai/sessions", {
+    refreshInterval: 3000,
+  });
+}
+
+/** 手动解除会话的「处理中」状态。已生成的消息不动，只改状态位。 */
+export async function resetChatGeneration(sessionId: number) {
+  const res = (await api.post(
+    `/ai/sessions/${sessionId}/reset-generation`,
+    {}
+  )) as {
+    code: number;
+    message: string;
+    data: {
+      id: number;
+      previous_status: string;
+      elapsed_seconds?: number;
+      generation_error?: string | null;
+    };
+  };
+  await mutate("/ai/sessions");
+  return res;
 }
 
 export interface ChatMsg {
@@ -736,24 +973,17 @@ export async function uploadChatFile(file: File): Promise<ChatFileRef> {
   return res.data;
 }
 
-export async function sendChat(data: {
-  session_id?: number;
-  content: string;
-  llm_config_id?: number;
-}) {
-  const res = (await api.post("/ai/chat", data)) as {
-    code: number;
-    data: {
-      session_id: number;
-      session_title: string;
-      reply: string;
-      message_id: number;
-      model: string | null;
-      provider: string | null;
-    };
-  };
-  await mutate("/ai/sessions");
-  return res.data;
+/* 非流式 `sendChat`（POST /ai/chat）已于第十五轮删除：AI 对话页只用 sendChatStream，
+   这份客户端零调用挂了多轮。后端 /ai/chat 端点保留（脚本/外部调用仍可用），
+   前端要再用就照端点重写，别把死代码当"能力已就绪"的证据。 */
+
+/** 流式生成的收尾诊断（后端 `data: {"diag": ...}` 帧）：实际用了哪个供应商、试了几个。 */
+export interface ChatStreamDiag {
+  succeeded: string | null;
+  model: string | null;
+  attempts: { name: string; provider: string; ok: boolean; error?: string }[];
+  chars: number;
+  duration_ms: number;
 }
 
 /**
@@ -763,6 +993,7 @@ export async function sendChat(data: {
  *   data: {"session_id":..,"model":..}      首帧元信息
  *   data: {"txt":"..."}                     增量 token
  *   data: {"error":"..."}                   错误
+ *   data: {"diag":{...}}                    收尾诊断（供应商尝试记录）
  *   data: [DONE]                            结束
  */
 export async function sendChatStream(
@@ -778,6 +1009,9 @@ export async function sendChatStream(
     onMeta?: (m: { session_id: number; model: string | null }) => void;
     onToken: (t: string) => void;
     onError?: (e: string) => void;
+    onDiag?: (d: ChatStreamDiag) => void;
+    /** 本地主动 abort（点停止/切页面）时触发；后端会把会话记为 aborted 并保留已生成内容。 */
+    onAbort?: () => void;
     onDone?: () => void;
   }
 ): Promise<AbortController> {
@@ -823,6 +1057,7 @@ export async function sendChatStream(
             const obj = JSON.parse(payload);
             if ("session_id" in obj) handlers.onMeta?.(obj);
             else if ("error" in obj) handlers.onError?.(obj.error);
+            else if ("diag" in obj) handlers.onDiag?.(obj.diag);
             else if ("txt" in obj) handlers.onToken(obj.txt);
           } catch {
             /* 忽略无法解析的帧 */
@@ -832,6 +1067,7 @@ export async function sendChatStream(
       handlers.onDone?.();
     } catch (e) {
       if ((e as Error).name === "AbortError") {
+        handlers.onAbort?.();
         handlers.onDone?.();
         return;
       }
@@ -1073,6 +1309,14 @@ export async function createSuite(data: {
   await mutate((k) => typeof k === "string" && k.startsWith("/suites"));
 }
 
+export async function updateSuite(
+  id: number,
+  data: { name?: string; description?: string; on_failure?: string },
+) {
+  await api.put(`/suites/${id}`, data);
+  await mutate((k) => typeof k === "string" && k.startsWith("/suites"));
+}
+
 export async function deleteSuite(id: number) {
   await api.delete(`/suites/${id}`);
   await mutate((k) => typeof k === "string" && k.startsWith("/suites"));
@@ -1113,6 +1357,19 @@ export async function createNotify(data: {
   await mutate("/notify");
 }
 
+export async function updateNotify(
+  id: number,
+  data: {
+    name?: string;
+    channel?: string;
+    config?: Record<string, unknown>;
+    enabled?: boolean;
+  },
+) {
+  await api.put(`/notify/${id}`, data);
+  await mutate("/notify");
+}
+
 export async function deleteNotify(id: number) {
   await api.delete(`/notify/${id}`);
   await mutate("/notify");
@@ -1130,6 +1387,7 @@ export interface PerfPlanItem {
   project_id: number;
   name: string;
   description: string | null;
+  metrics_url: string | null;
   group_count: number;
 }
 
@@ -1157,6 +1415,7 @@ export interface PerfMetrics {
   concurrency?: number;
   trans_per_sec?: number;
   cpu_used?: number | null;
+  cpu_source?: string;
 }
 
 export interface PerfResultItem {
@@ -1187,6 +1446,7 @@ export async function createPerfPlan(data: {
   project_id: number;
   name: string;
   description?: string;
+  metrics_url?: string | null;
 }) {
   await api.post("/perf/plans", data);
   await mutate((k) => typeof k === "string" && k.startsWith("/perf/plans"));
@@ -1194,6 +1454,12 @@ export async function createPerfPlan(data: {
 
 export async function deletePerfPlan(id: number) {
   await api.delete(`/perf/plans/${id}`);
+  await mutate((k) => typeof k === "string" && k.startsWith("/perf/plans"));
+}
+
+/** 设置性能计划的被测端 CPU 指标采集端点（留空则停用 CPU 采集）。 */
+export async function updatePerfPlanMetricsUrl(id: number, metrics_url: string | null) {
+  await api.patch(`/perf/plans/${id}/metrics`, { metrics_url });
   await mutate((k) => typeof k === "string" && k.startsWith("/perf/plans"));
 }
 
@@ -1318,6 +1584,7 @@ export interface SkillItem {
   source_url: string | null;
   description: string | null;
   status: string;
+  status_reason?: string | null;
   artifact_count: number;
   created_at: string | null;
 }
@@ -1326,17 +1593,33 @@ export function useSkills() {
   return useApi<SkillItem[]>("/skills");
 }
 
-export async function importSkillFromGithub(url: string, description?: string) {
-  await api.post("/skills/import/github", { url, description });
+export async function importSkillFromGithub(
+  url: string,
+  description?: string,
+  onProgress?: (percent: number) => void,
+) {
+  onProgress?.(8);
+  // 回传后端 message：clone 失败时里面带着分类后的可操作原因，调用方要展示给用户
+  const res = (await api.post("/skills/import/github", { url, description })) as {
+    code: number;
+    message: string;
+    data: { id: number; name: string; status: string };
+  };
+  onProgress?.(100);
   await mutate("/skills");
+  return res;
 }
 
-export async function importSkillLocal(file: File) {
+export async function importSkillLocal(file: File, onProgress?: (percent: number) => void) {
   const form = new FormData();
   form.append("file", file);
   await api.post("/skills/import/local", form, {
     headers: { "Content-Type": "multipart/form-data" },
+    onUploadProgress: (event) => {
+      if (event.total) onProgress?.(Math.round((event.loaded / event.total) * 80));
+    },
   });
+  onProgress?.(100);
   await mutate("/skills");
 }
 
@@ -1353,15 +1636,48 @@ export async function batchDeleteSkills(ids: number[]) {
 export interface SkillArtifactItem {
   id: number;
   skill_id: number | null;
+  skill_name: string | null;
   session_id: number | null;
   filename: string;
   size_bytes: number;
   content_type: string | null;
+  generation_duration_ms: number | null;
+  source: "auto" | "upload";
   created_at: string | null;
 }
 
 export function useSkillArtifacts() {
   return useApi<SkillArtifactItem[]>("/skills/artifacts");
+}
+
+export interface SkillArtifactDetail {
+  id: number;
+  skill_id: number | null;
+  session_id: number | null;
+  filename: string;
+  size_bytes: number;
+  content_type: string | null;
+  generation_duration_ms: number | null;
+  readable: boolean;
+  content?: string; // 文本类产物的内联预览内容
+  truncated?: boolean;
+  preview_url?: string; // 图片类：可直接 <img src>
+}
+
+/** 产物详情（含可预览内容：文本内联 / 图片预览地址）。 */
+export async function getSkillArtifact(id: number): Promise<SkillArtifactDetail> {
+  const res = (await api.get(`/skills/artifacts/${id}`)) as {
+    code: number;
+    data: SkillArtifactDetail;
+  };
+  return res.data;
+}
+
+/** 获取产物完整二进制内容，供 HTML/图片等大文件预览使用。 */
+export async function getSkillArtifactBlob(id: number): Promise<Blob> {
+  return (await api.get(`/skills/artifacts/${id}/download`, {
+    responseType: "blob",
+  })) as unknown as Blob;
 }
 
 export async function uploadSkillArtifact(file: File, skillId?: number) {

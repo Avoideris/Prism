@@ -9,6 +9,8 @@
  */
 
 export type ColorSchemeKey =
+  | "art-design"
+  | "antd-pro"
   | "indigo"
   | "emerald"
   | "coral"
@@ -61,6 +63,126 @@ const darkFgL = "222 30% 16%";
 const lightFgD = "222 40% 94%";
 
 export const SCHEMES: ColorScheme[] = [
+  {
+    key: "art-design",
+    name: "Art Design",
+    swatch: { light: "221 83% 53%", dark: "217 91% 60%" },
+    defaultMaterial: "solid",
+    tokens: {
+      light: {
+        // —— Art Design Pro 经典鲜亮蓝：比 antd-pro 更饱和明亮，成型感更强 ——
+        background: "210 40% 99%",
+        foreground: "222 47% 11%",
+        card: white,
+        "card-foreground": "222 47% 11%",
+        popover: white,
+        "popover-foreground": "222 47% 11%",
+        elevated: white,
+        "elevated-foreground": "222 47% 11%",
+        muted: "217 33% 96%",
+        "muted-foreground": "220 14% 40%",
+        "faint-foreground": "220 12% 58%",
+        primary: "221 83% 53%",
+        "primary-foreground": white,
+        vermilion: "24 90% 50%",
+        "vermilion-foreground": white,
+        accent: "199 89% 48%",
+        "accent-foreground": white,
+        destructive: "0 84% 60%",
+        "destructive-foreground": white,
+        success: "142 71% 45%",
+        warning: "38 92% 50%",
+        border: "220 23% 92%",
+        input: "220 20% 88%",
+        ring: "221 83% 53%",
+      },
+      dark: {
+        background: "222 28% 10%",
+        foreground: "210 20% 92%",
+        card: "222 24% 13%",
+        "card-foreground": "210 20% 92%",
+        popover: "222 22% 15%",
+        "popover-foreground": "210 20% 92%",
+        elevated: "222 22% 15%",
+        "elevated-foreground": "210 20% 92%",
+        muted: "222 18% 17%",
+        "muted-foreground": "215 14% 66%",
+        "faint-foreground": "215 12% 52%",
+        primary: "217 91% 60%",
+        "primary-foreground": "222 28% 8%",
+        vermilion: "28 92% 58%",
+        "vermilion-foreground": "222 28% 8%",
+        accent: "193 85% 56%",
+        "accent-foreground": "222 28% 8%",
+        destructive: "0 80% 64%",
+        "destructive-foreground": white,
+        success: "142 68% 52%",
+        warning: "38 92% 58%",
+        border: "222 14% 22%",
+        input: "222 14% 24%",
+        ring: "217 91% 60%",
+      },
+    },
+  },
+  {
+    key: "antd-pro",
+    name: "拂晓蓝",
+    swatch: { light: "217 100% 54%", dark: "213 94% 60%" },
+    tokens: {
+      light: {
+        background: "0 0% 96%",
+        foreground: "0 0% 15%",
+        card: white,
+        "card-foreground": "0 0% 15%",
+        popover: white,
+        "popover-foreground": "0 0% 15%",
+        elevated: white,
+        "elevated-foreground": "0 0% 15%",
+        muted: "0 0% 96%",
+        "muted-foreground": "0 0% 45%",
+        "faint-foreground": "0 0% 65%",
+        primary: "217 100% 54%",
+        "primary-foreground": white,
+        vermilion: "25 95% 53%",
+        "vermilion-foreground": white,
+        accent: "213 94% 60%",
+        "accent-foreground": white,
+        destructive: "358 69% 55%",
+        "destructive-foreground": white,
+        success: "100 78% 36%",
+        warning: "36 100% 50%",
+        border: "220 13% 91%",
+        input: "220 13% 88%",
+        ring: "217 100% 54%",
+      },
+      dark: {
+        background: "0 0% 8%",
+        foreground: "0 0% 92%",
+        card: "0 0% 12%",
+        "card-foreground": "0 0% 92%",
+        popover: "0 0% 16%",
+        "popover-foreground": "0 0% 92%",
+        elevated: "0 0% 16%",
+        "elevated-foreground": "0 0% 92%",
+        muted: "0 0% 16%",
+        "muted-foreground": "0 0% 62%",
+        "faint-foreground": "0 0% 48%",
+        primary: "213 94% 60%",
+        "primary-foreground": "0 0% 8%",
+        vermilion: "28 92% 58%",
+        "vermilion-foreground": "0 0% 8%",
+        accent: "213 92% 64%",
+        "accent-foreground": "0 0% 8%",
+        destructive: "358 68% 60%",
+        "destructive-foreground": "0 0% 8%",
+        success: "100 68% 48%",
+        warning: "36 96% 56%",
+        border: "0 0% 20%",
+        input: "0 0% 26%",
+        ring: "213 94% 60%",
+      },
+    },
+  },
   {
     key: "indigo",
     name: "活力蓝紫",
@@ -241,7 +363,7 @@ export const SCHEMES: ColorScheme[] = [
   {
     key: "ink",
     name: "静谧墨色",
-    swatch: { light: "220 14% 24%", dark: "0 0% 98%" },
+    swatch: { light: "220 14% 24%", dark: "220 20% 56%" },
     tokens: {
       light: {
         background: "220 20% 99.5%",
@@ -281,7 +403,9 @@ export const SCHEMES: ColorScheme[] = [
         muted: "220 14% 16%",
         "muted-foreground": "220 10% 64%",
         "faint-foreground": "220 8% 50%",
-        primary: "0 0% 98%",
+        // 墨色深色模式使用低饱和蓝灰作为主色，避免主按钮退化为刺眼的纯白。
+        // 该亮度与深色前景文字保持足够对比，同时仍保留静谧、克制的墨色气质。
+        primary: "220 20% 56%",
         "primary-foreground": "220 20% 8%",
         vermilion: "355 74% 62%",
         "vermilion-foreground": white,
@@ -423,8 +547,15 @@ export const SCHEMES: ColorScheme[] = [
   },
 ];
 
-export const DEFAULT_SCHEME: ColorSchemeKey = "corporate";
+/** 默认配色：Art Design（art-design）—— 结构化深色侧栏 + 鲜亮蓝 + 实色成型卡片，
+ *  强对标 Art Design Pro 模板观感。art-design 声明 defaultMaterial:"solid"（实色密度感）。
+ *  老用户(localStorage 已存 color-scheme/material 持久值)不受影响，读取时优先持久值。
+ *  深色侧栏不在此配色里实现——侧栏深色是跨所有配色的结构视觉，见 globals.css 的 [data-shell-deep] 规则。 */
+export const DEFAULT_SCHEME: ColorSchemeKey = "art-design";
 
+/** 色板未声明 defaultMaterial 时的缺省回落材质。
+ *  保持 solid：切到 AntD 风等未声明材质的色板应回到实色平面；
+ *  新用户首访的实色材质来自 DEFAULT_SCHEME=art-design 的 defaultMaterial。 */
 export const DEFAULT_MATERIAL: Material = "solid";
 
 export function getScheme(key: ColorSchemeKey): ColorScheme {

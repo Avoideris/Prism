@@ -1,7 +1,7 @@
 "use client";
 
 import { Trash2, Plus } from "lucide-react";
-import { Button, Input, EmptyState } from "@/components/ui";
+import { Button, Input, Select, EmptyState } from "@/components/ui";
 import type { Extractor } from "./types";
 
 export function ExtractorsTab({
@@ -20,14 +20,14 @@ export function ExtractorsTab({
   }
 
   function add() {
-    onChange([...value, { name: "", expr: "" }]);
+    onChange([...value, { name: "", expr: "", scope: "global" }]);
   }
 
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between">
         <p className="text-small text-muted-foreground">
-          提取的变量可在后续用例中用 <code className="font-mono">${"{名称}"}</code> 引用。
+          提取的变量可在后续步骤用 <code className="font-mono">${"{名称}"}</code> 引用；需要跨用例共享时选择全局变量。
         </p>
         <Button variant="default" size="sm" onClick={add}>
           <Plus className="h-3.5 w-3.5" /> 添加提取器
@@ -52,6 +52,14 @@ export function ExtractorsTab({
                 value={x.expr}
                 onChange={(e) => update(i, { expr: e.target.value })}
               />
+              <Select
+                className="w-28"
+                value={x.scope ?? "global"}
+                onChange={(e) => update(i, { scope: e.target.value as "temp" | "global" })}
+              >
+                <option value="temp">临时变量</option>
+                <option value="global">全局变量</option>
+              </Select>
               <button
                 onClick={() => remove(i)}
                 className="text-faint-foreground transition-colors hover:text-destructive"

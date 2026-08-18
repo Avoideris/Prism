@@ -97,7 +97,7 @@ export function AssertionsTab({
 
                 {isDb && (
                   <Textarea
-                    className="font-mono text-small"
+                    className="min-h-28 w-full resize-y font-mono text-small"
                     rows={3}
                     placeholder="SELECT count(*) FROM users WHERE register_date = CURDATE()  -- 取首行首列标量值"
                     value={a.sql ?? ""}
@@ -117,4 +117,3 @@ export function AssertionsTab({
     </div>
   );
 }
-
