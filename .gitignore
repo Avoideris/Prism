@@ -23,16 +23,39 @@ backend/allure_reports/
 backend/reports_output/
 backend/_backend.log
 *.log
+.run/
 
 # ==== Node / Next.js ====
 node_modules/
 .next/
+# 生产模式产物（start.bat -Prod 构建到此，与 dev 的 .next 并存）
+.next-prod/
 out/
 frontend/.env.local
 next-env.d.ts
+
+# 截图取证产物：由 frontend/scripts/ui-verify/_shoot_*.mjs 现场生成，不入库
+frontend/_shots_glass/
+frontend/shots_glass/
+frontend/scripts/ui-verify/shots_*/
 
 # ==== 编辑器 / 系统 ====
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+
+# ==== 本地审查 / 调试生成物 ====
+backend/_*.json
+backend/.repro_*
+logs/
+nul
+frontend/.visual-check/
+frontend/.theme-shots/
+frontend/tsconfig.tsbuildinfo
+
+# ==== 本机运行时依赖 / 上传落盘（体积大且随环境而异）====
+# allure 需要的本地 JRE（21M），由 scripts 按需下载解压
+backend/runtime/
+# 后端 UPLOAD_DIR 相对 cwd，从仓库根启动时落在这里
+uploads/
