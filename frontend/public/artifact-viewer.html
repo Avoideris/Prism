@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>产物预览</title>
+    <!--
+      HTML 产物的「新窗口打开」壳页。
+
+      为什么要这层壳：产物 HTML 是被 LLM/Skill 生成的不可信内容。直接
+      window.open(blob:…) 会让它以**顶层文档**跑在本站源上——localStorage 里的
+      atp_token、同源 fetch、以假乱真的钓鱼页全都到手了（页面里那个
+      localStorage 改写 shim 只是兼容垫片，正则重写挡不住 window['local'+'Storage']
+      这类写法，更管不了 <script src> 外链）。所以顶层只放这张我们自己的壳页，
+      产物本体塞进 sandbox iframe，与弹窗内预览完全同一套隔离。
+
+      刻意不写 CSP：blob: 文档会继承父文档的策略容器，写严了会把产物自己的脚本
+      一起打死，预览就成白屏了。隔离靠 sandbox（无 allow-same-origin → 不透明源，
+      读不到本站 storage、也拿不到 opener）。
+    -->
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #fff;
+        font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+        color: #334155;
+      }
+      #frame {
+        display: block;
+        width: 100%;
+        height: 100%;
+        border: 0;
+      }
+      #error {
+        display: none;
+        padding: 3rem 1.5rem;
+        text-align: center;
+      }
+      #error code {
+        display: inline-block;
+        margin-top: 0.75rem;
+        padding: 0.25rem 0.5rem;
+        border-radius: 4px;
+        background: #f1f5f9;
+        font-size: 12px;
+        word-break: break-all;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="error">
+      <p id="error-text">产物地址无效，请回到产物库重新打开预览。</p>
+      <code id="error-src"></code>
+    </div>
+    <script>
+      (function () {
+        var params = new URLSearchParams(location.search);
+        var src = params.get("src") || "";
+        var name = params.get("name") || "";
+        if (name) document.title = name + " · 产物预览";
+
+        // 只接受本站自己创建的 blob: 地址。放宽到任意 URL 的话，别人只要给一条
+        // 链接就能让"本站域名 + 他家内容"同框出现，白送一个钓鱼壳。
+        var allowedPrefix = "blob:" + location.origin + "/";
+        if (src.slice(0, allowedPrefix.length) !== allowedPrefix) {
+          document.getElementById("error").style.display = "block";
+          document.getElementById("error-src").textContent = src || "(空)";
+          return;
+        }
+
+        var frame = document.createElement("iframe");
+        frame.id = "frame";
+        frame.title = name ? name + " HTML 预览" : "HTML 产物预览";
+        // 与弹窗内预览同一套开关：给脚本/表单/弹窗，但不给 allow-same-origin
+        frame.setAttribute("sandbox", "allow-scripts allow-forms allow-popups");
+        frame.setAttribute("referrerpolicy", "no-referrer");
+        frame.src = src;
+        document.body.appendChild(frame);
+      })();
+    </script>
+  </body>
+</html>

@@ -60,16 +60,16 @@ const config: Config = {
           foreground: "hsl(var(--card-foreground))",
         },
       },
-      /* —— 字体层级：编辑式陡落差 —— 主指标/标题 Inter 700，逐档下沉到 caption 500 —— */
+      /* —— 字体层级：Ant Design 标准 —— 14px 正文为基准，标题逐级克制抬升 —— */
       fontSize: {
-        display: ["3.25rem", { lineHeight: "1.0", letterSpacing: "-0.03em", fontWeight: "700" }],
-        headline: ["2rem", { lineHeight: "1.1", letterSpacing: "-0.025em", fontWeight: "700" }],
-        title: ["2rem", { lineHeight: "1.15", letterSpacing: "-0.022em", fontWeight: "700" }],
-        h2: ["1.375rem", { lineHeight: "1.25", letterSpacing: "-0.015em", fontWeight: "600" }],
-        h3: ["1.0625rem", { lineHeight: "1.35", fontWeight: "600" }],
-        body: ["0.9375rem", { lineHeight: "1.6", fontWeight: "400" }],
+        display: ["2rem", { lineHeight: "1.2", letterSpacing: "-0.01em", fontWeight: "600" }],
+        headline: ["1.5rem", { lineHeight: "1.3", letterSpacing: "-0.01em", fontWeight: "600" }],
+        title: ["1.25rem", { lineHeight: "1.4", fontWeight: "600" }],
+        h2: ["1.125rem", { lineHeight: "1.45", fontWeight: "600" }],
+        h3: ["1rem", { lineHeight: "1.5", fontWeight: "600" }],
+        body: ["0.875rem", { lineHeight: "1.5715", fontWeight: "400" }],
         small: ["0.8125rem", { lineHeight: "1.5", fontWeight: "400" }],
-        caption: ["0.6875rem", { lineHeight: "1.4", letterSpacing: "0.06em", fontWeight: "500" }],
+        caption: ["0.75rem", { lineHeight: "1.5", fontWeight: "400" }],
       },
       /* —— 间距：供呼吸留白；26/32 给旗舰段落更大气口 —— */
       spacing: {
@@ -85,16 +85,28 @@ const config: Config = {
       /* —— 编辑式 measure：内容列收窄，xl 留出两侧呼吸余白 —— */
       maxWidth: {
         editorial: "68rem",
+        /* AntD Pro 内容列更宽：密集后台铺满，xl 仍留边距 */
+        pro: "88rem",
       },
+      /* —— 圆角：面与控件解耦，各档直接映射 token（见 globals.css）——
+         AntD 小圆角：控件 6px / 卡片 8px / 浮层 10px，改 token 即全站生效。 */
       borderRadius: {
-        lg: "var(--radius)",
-        md: "calc(var(--radius) - 2px)",
-        sm: "calc(var(--radius) - 4px)",
+        DEFAULT: "var(--radius-xs)",
+        sm: "var(--radius-sm)",
+        md: "var(--radius-md)",
+        lg: "var(--radius-lg)",
+        xl: "var(--radius-xl)",
       },
-      /* —— Minimal 几乎不用阴影：仅留发丝级极淡一档 —— */
+      /* —— 海拔阶梯：3D 纵深靠光影。e1 贴地 / e2 卡片 / e3 抬起 / e4 浮层 ——
+         subtle 与 DEFAULT 保留为旧名别名，避免历史用法失去阴影。 */
       boxShadow: {
-        subtle: "0 1px 2px 0 rgb(0 0 0 / 0.02)",
-        DEFAULT: "0 1px 3px 0 rgb(0 0 0 / 0.03), 0 1px 2px -1px rgb(0 0 0 / 0.02)",
+        subtle: "var(--e1)",
+        DEFAULT: "var(--e2)",
+        e1: "var(--e1)",
+        e2: "var(--e2)",
+        e3: "var(--e3)",
+        e4: "var(--e4)",
+        lift: "var(--lift-top)",
       },
       fontFamily: {
         sans: ["var(--font-inter)", "ui-sans-serif", "system-ui", "sans-serif"],

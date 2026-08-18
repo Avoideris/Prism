@@ -4,6 +4,9 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:3088';
 
 const nextConfig = {
   reactStrictMode: true,
+  // 构建产物目录可用环境变量改写：dev server 占着 .next 时，
+  // 用 NEXT_DIST_DIR=.next-prod 起生产构建/第二个 dev 实例，互不踩踏。
+  distDir: process.env.NEXT_DIST_DIR || '.next',
   async rewrites() {
     return [
       {
@@ -14,6 +17,10 @@ const nextConfig = {
       {
         source: '/allure-reports/:path*',
         destination: `${API_URL}/allure-reports/:path*`,
+      },
+      {
+        source: '/uploads/:path*',
+        destination: `${API_URL}/uploads/:path*`,
       },
     ];
   },

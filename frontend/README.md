@@ -158,6 +158,19 @@ await api.post("/auth/login", { username: "admin", password: "123" });
 
 ## 构建与部署
 
+### 运行测试
+
+```bash
+npm test              # 运行 Vitest 单元测试
+npm run test:watch    # 开发时监听测试
+```
+
+UI 验收需要先启动 3066 端口的前端和 3088 端口的后端：
+
+```bash
+npm run ui:verify
+```
+
 ### 构建生产版本
 
 ```bash
@@ -208,7 +221,7 @@ NODE_ENV=production
 1. 遵循 TypeScript 严格模式
 2. 组件使用 `"use client"` 指令（客户端交互）
 3. 服务端组件用于数据预取（默认）
-4. 提交前运行 `npm run lint` 和 `npm run type-check`
+4. 提交前运行 `npm test`、`npm run lint` 和 `npm run type-check`
 
 ---
 
