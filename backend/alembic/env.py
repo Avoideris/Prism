@@ -10,8 +10,14 @@ import app.models  # noqa: F401  确保所有模型被注册到 metadata
 
 config = context.config
 
-# 用应用配置覆盖 URL（同步驱动 pymysql 用于迁移）
-sync_url = settings.DATABASE_URL.replace("+aiomysql", "+pymysql")
+# 用应用配置覆盖 URL：迁移走同步驱动，把异步驱动换成对应的同步驱动。
+# aiosqlite 也要换——否则 SQLite 开发库上根本跑不了迁移链（alembic 用的是同步引擎），
+# 迁移只能在 MySQL 上验证，缺迁移的问题就会一直被开发期的运行时补列掩盖。
+sync_url = (
+    settings.DATABASE_URL
+    .replace("+aiomysql", "+pymysql")
+    .replace("+aiosqlite", "+pysqlite")
+)
 config.set_main_option("sqlalchemy.url", sync_url)
 
 if config.config_file_name is not None:

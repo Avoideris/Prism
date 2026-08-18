@@ -8,10 +8,16 @@ sqlalchemy==2.0.29
 alembic==1.13.1
 aiomysql==0.2.0
 pymysql==1.1.0
+psycopg2-binary==2.9.9
+# 人大金仓官方驱动可选；当前 Windows wheel 仍依赖 Kingbase 客户端原生 DLL，
+# 服务端没有这些 DLL 时连接器会自动回退上方 psycopg2 兼容协议。
+# ksycopg2==2.9.1
+oracledb==2.2.1
+pyodbc==5.1.0
+clickhouse-connect==0.7.16
 
-# 缓存 / 消息
+# 缓存 / SSE 背板（可选：不可达时 exec_stream 静默回退进程内总线）
 redis==5.0.3
-celery==5.3.6
 
 # 数据验证 / 配置
 pydantic==2.6.4
@@ -32,27 +38,28 @@ pytest-asyncio==1.4.0
 allure-pytest==2.13.5
 locust==2.24.1
 playwright==1.42.0
+pytest-playwright==0.9.0
 # 注意：playwright 装包后还需下载浏览器内核才能真跑 UI 用例：
 #   python -m playwright install chromium
 
 # 向量检索（知识库）
 # 生产可换 milvus / qdrant，这里用轻量方案
-numpy==2.5.1
+# numpy==2.5.1（2026-08-10 清死代码时移除：全仓库零 import，向量检索未落地）
 
 # HTTP 客户端
 httpx==0.27.0
 
 # 工具
 python-dotenv==1.0.1
-loguru==0.7.2
-psutil==7.2.2          # 性能测试采集 CPU（PF-04）
+# loguru==0.7.2（移除：零 import，日志走 logging）
+# psutil==7.2.2（移除：零 import。性能采集走被测端 /perf/collect 接口返回，不在采集侧装 psutil）
 
 # JS 前置脚本执行（探测式：未安装则 JS 前置跳过，不诈称执行）
 # quickjs>=1.19
 
 # 国产数据库连接驱动（按实际使用的方言安装对应驱动，未安装时测连接诚实降级）
-# psycopg2-binary>=2.9   # 人大金仓/KingData（PG 兼容）
-# dmPython>=2.5          # 达梦
+# 人大金仓/KingbaseES 使用上方 psycopg2-binary（PostgreSQL 兼容协议）
+dmPython==2.5.38        # 达梦官方 DBAPI（Windows/Linux 按厂商平台包选择）
 
 # 知识库文档解析（探测式：未安装则 PDF/DOCX 降级为 UTF-8 文本提取）
 # pypdf>=4.0

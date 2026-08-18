@@ -1,6 +1,6 @@
 # AutoTest Platform (ATP) 后端
 
-FastAPI + SQLAlchemy 2.0 (async) + Alembic + Celery + Redis
+FastAPI + SQLAlchemy 2.0 (async) + Alembic + Redis
 
 ---
 
@@ -11,9 +11,8 @@ FastAPI + SQLAlchemy 2.0 (async) + Alembic + Celery + Redis
 | FastAPI | 0.110+ | Web 框架 |
 | SQLAlchemy | 2.0+ | 异步 ORM |
 | Alembic | 1.13+ | 数据库迁移 |
-| Celery | 5.3+ | 异步任务队列 |
 | Redis | 5.0+ | 缓存 + 消息代理 |
-| pytest | 8.1+ | 测试框架 |
+| pytest | 9.1+ | 测试框架 |
 | Playwright | 1.42+ | UI 自动化 |
 | Locust | 2.24+ | 性能测试 |
 
@@ -51,10 +50,10 @@ alembic upgrade head
 ```bash
 # 启动 API 服务（开发模式）
 uvicorn app.main:app --reload --host 0.0.0.0 --port 3088
-
-# 启动 Celery Worker（另一终端）
-celery -A app.celery_app worker --loglevel=info
 ```
+
+测试执行不需要额外的 worker 进程：执行本体走 `app/services/exec_engine.py`，
+内部用线程池驱动真 pytest，进度经 SSE 推给前端。
 
 ### 4. 访问
 
@@ -72,11 +71,9 @@ backend/
 │   ├── main.py              # FastAPI 应用入口
 │   ├── config.py            # 配置管理
 │   ├── database.py          # 数据库连接
-│   ├── celery_app.py        # Celery 配置
 │   ├── core/                # 核心基础设施
 │   │   ├── security.py      # JWT / 密码哈希
-│   │   ├── exceptions.py    # 自定义异常
-│   │   └── response.py      # 统一响应体
+│   │   └── exceptions.py    # 自定义异常
 │   ├── models/              # SQLAlchemy 模型
 │   │   ├── system.py        # 用户/角色
 │   │   ├── project.py       # 项目/环境
@@ -120,7 +117,7 @@ backend/
 - 用例套件
 
 ### 测试执行
-- Celery 异步执行调度
+- 进程内执行调度（当前为同步请求，pytest 在线程池中运行）
 - pytest/Playwright/Locust Runner（子进程隔离）
 - Allure 报告集成
 - 执行记录与实时日志（SSE）
@@ -165,8 +162,11 @@ alembic downgrade -1
 ### 运行测试
 
 ```bash
-pytest tests/ -v
+python -m pytest
 ```
+
+pytest 配置只收集 `tests/` 下的平台单元测试。`app/runner/test_atp_cases.py`
+属于平台用例执行引擎，由 `pytest_driver` 单独调起，不参与常规测试收集。
 
 ---
 
@@ -183,19 +183,13 @@ services:
     ports: ["3088:3088"]
     env_file: .env
     depends_on: [db, redis]
-  
-  worker:
-    build: .
-    command: celery -A app.celery_app worker --loglevel=info
-    env_file: .env
-    depends_on: [redis]
-  
+
   db:
     image: mysql:8.0
     environment:
       MYSQL_ROOT_PASSWORD: root
       MYSQL_DATABASE: atp
-  
+
   redis:
     image: redis:7-alpine
 ```
