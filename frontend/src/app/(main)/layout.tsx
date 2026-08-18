@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { AppShell } from "@/components/layout/AppShell";
+import { SWRProvider } from "@/lib/SWRProvider";
 import { useAuth } from "@/lib/auth";
 
 /** 主应用路由组布局：认证守卫 + 侧边栏 + 顶栏。 */
@@ -29,5 +30,9 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
   }
   if (!token) return null;
 
-  return <AppShell>{children}</AppShell>;
+  return (
+    <SWRProvider>
+      <AppShell>{children}</AppShell>
+    </SWRProvider>
+  );
 }

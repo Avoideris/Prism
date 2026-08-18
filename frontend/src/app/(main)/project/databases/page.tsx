@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Plug, Plus, Trash2, Database, CheckCircle2, XCircle } from "lucide-react";
+import { Plug, Plus, Trash2, Database, CheckCircle2, XCircle, Pencil } from "lucide-react";
 import {
   PageHeader,
   Button,
@@ -16,18 +16,42 @@ import {
 import {
   useProjects,
   useDBConnections,
+  useDBDialects,
   createDBConnection,
+  updateDBConnection,
   deleteDBConnection,
   testDBConnection,
   type DBConnection,
 } from "@/lib/hooks";
 
-const DIALECTS = [
-  { value: "mysql", label: "MySQL", port: 3306 },
-  { value: "dm", label: "达梦 DM", port: 5236 },
-  { value: "kingbase", label: "人大金仓 Kingbase", port: 54321 },
-  { value: "kingdata", label: "KingData", port: 3306 },
-];
+// 基线 §3.8：kingdata 系笔误，已合并到人大金仓 kingbase。
+// 下拉口径以后端 GET /config/db-dialects 为准（含通用 dialect+driver:// 形态），
+// 下表仅用于回填默认端口 + 表格展示回退，不再作为下拉源。
+const DIALECT_PORT: Record<string, number> = {
+  mysql: 3306,
+  dm: 5236,
+  kingbase: 54321,
+  postgres: 5432,
+  sqlite: 0,
+  oracle: 1521,
+  mssql: 1433,
+  clickhouse: 8123,
+};
+
+const DIALECT_LABEL: Record<string, string> = {
+  mysql: "MySQL",
+  dm: "达梦 DM",
+  kingbase: "人大金仓 Kingbase",
+  postgres: "PostgreSQL",
+  sqlite: "SQLite",
+  oracle: "Oracle",
+  mssql: "SQL Server",
+  clickhouse: "ClickHouse",
+};
+
+function labelFor(value: string, remoteLabel?: string): string {
+  return remoteLabel ?? DIALECT_LABEL[value] ?? value;
+}
 
 export default function DatabasesPage() {
   const { data: projects } = useProjects();
@@ -35,9 +59,23 @@ export default function DatabasesPage() {
   const activeProject = projectId ?? projects?.[0]?.id ?? null;
 
   const { data: conns, isLoading } = useDBConnections(activeProject);
+  // 下拉方言以后端为准（含通用 dialect+driver:// 形态）；
+  // 后端未返回时回退本地已知枚举，保证页面始终可用。
+  const { dialects } = useDBDialects();
+  const dialectOptions =
+    dialects.length > 0
+      ? dialects.map((d) => ({ value: d.value, label: d.label ?? d.value }))
+      : Object.keys(DIALECT_PORT).map((value) => ({
+          value,
+          label: DIALECT_LABEL[value] ?? value,
+        }));
   const [open, setOpen] = useState(false);
+  const [editing, setEditing] = useState<DBConnection | null>(null);
+  const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState<number | null>(null);
-  const [testResult, setTestResult] = useState<Record<number, boolean>>({});
+  const [testResult, setTestResult] = useState<
+    Record<number, { reachable: boolean; message: string; driver?: string | null; stage?: string | null }>
+  >({});
   const [form, setForm] = useState({
     name: "",
     dialect: "mysql",
@@ -48,10 +86,8 @@ export default function DatabasesPage() {
     database: "",
   });
 
-  async function handleCreate() {
-    if (!activeProject || !form.name.trim() || !form.host.trim()) return;
-    await createDBConnection({ project_id: activeProject, ...form });
-    setOpen(false);
+  function openCreate() {
+    setEditing(null);
     setForm({
       name: "",
       dialect: "mysql",
@@ -61,15 +97,77 @@ export default function DatabasesPage() {
       password: "",
       database: "",
     });
+    setOpen(true);
+  }
+
+  function openEdit(c: DBConnection) {
+    setEditing(c);
+    setForm({
+      name: c.name,
+      dialect: c.dialect,
+      host: c.host,
+      port: c.port,
+      username: c.username ?? "",
+      password: "",
+      database: c.database ?? "",
+    });
+    setOpen(true);
+  }
+
+  async function handleSave() {
+    if (!activeProject || !form.name.trim() || !form.host.trim()) return;
+    setSaving(true);
+    try {
+      if (editing) {
+        // 编辑时密码留空表示不变
+        const payload: Record<string, unknown> = {
+          name: form.name,
+          dialect: form.dialect,
+          host: form.host,
+          port: form.port,
+          username: form.username,
+          database: form.database,
+        };
+        if (form.password) payload.password = form.password;
+        await updateDBConnection(activeProject, editing.id, payload as Parameters<typeof updateDBConnection>[2]);
+        setOpen(false);
+      } else {
+        await createDBConnection({ project_id: activeProject, ...form });
+        setOpen(false);
+        setForm({
+          name: "",
+          dialect: "mysql",
+          host: "localhost",
+          port: 3306,
+          username: "",
+          password: "",
+          database: "",
+        });
+      }
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function handleTest(id: number) {
     setTesting(id);
     try {
       const res = await testDBConnection(id);
-      setTestResult((prev) => ({ ...prev, [id]: res.data.reachable }));
-    } catch {
-      setTestResult((prev) => ({ ...prev, [id]: false }));
+      setTestResult((prev) => ({
+        ...prev,
+        [id]: {
+          reachable: res.data.reachable,
+          message: res.message,
+          driver: res.data.driver,
+          stage: res.data.stage,
+        },
+      }));
+    } catch (error) {
+      const message =
+        typeof error === "object" && error && "message" in error
+          ? String((error as { message?: unknown }).message ?? "测试请求失败")
+          : "测试请求失败";
+      setTestResult((prev) => ({ ...prev, [id]: { reachable: false, message } }));
     } finally {
       setTesting(null);
     }
@@ -91,7 +189,7 @@ export default function DatabasesPage() {
       title: "数据库类型",
       render: (r) => (
         <span className="inline-flex rounded bg-muted px-2 py-0.5 text-small font-medium text-muted-foreground">
-          {DIALECTS.find((d) => d.value === r.dialect)?.label ?? r.dialect}
+          {labelFor(r.dialect)}
         </span>
       ),
     },
@@ -104,14 +202,24 @@ export default function DatabasesPage() {
       render: (r) =>
         testResult[r.id] === undefined ? (
           <span className="text-small text-muted-foreground">未测试</span>
-        ) : testResult[r.id] ? (
-          <span className="inline-flex items-center gap-1 text-small text-success">
-            <CheckCircle2 className="h-3.5 w-3.5" /> 可连接
-          </span>
+        ) : testResult[r.id].reachable ? (
+          <div className="max-w-md text-small text-success" title={testResult[r.id].message}>
+            <span className="inline-flex items-center gap-1 font-medium">
+              <CheckCircle2 className="h-3.5 w-3.5" /> 可连接
+            </span>
+            <p className="mt-0.5 line-clamp-2 text-caption text-muted-foreground">
+              {testResult[r.id].message}
+            </p>
+          </div>
         ) : (
-          <span className="inline-flex items-center gap-1 text-small text-destructive">
-            <XCircle className="h-3.5 w-3.5" /> 不可达
-          </span>
+          <div className="max-w-md text-small text-destructive" title={testResult[r.id].message}>
+            <span className="inline-flex items-center gap-1 font-medium">
+              <XCircle className="h-3.5 w-3.5" /> 连接失败
+            </span>
+            <p className="mt-0.5 line-clamp-3 text-caption text-destructive/90">
+              {testResult[r.id].message}
+            </p>
+          </div>
         ),
     },
     {
@@ -128,6 +236,9 @@ export default function DatabasesPage() {
           >
             <Plug className="h-3.5 w-3.5" />
             {testing === r.id ? "测试中" : "测试"}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => openEdit(r)}>
+            <Pencil className="h-3.5 w-3.5" />
           </Button>
           <Button
             size="sm"
@@ -146,7 +257,7 @@ export default function DatabasesPage() {
       <PageHeader
         eyebrow="04 / 项目"
         title="数据库连接"
-        description="管理项目的数据库连接，支持 MySQL、达梦、人大金仓、KingData"
+        description="管理项目的数据库连接，支持 MySQL、达梦、人大金仓 Kingbase 及其它主流数据库"
         actions={
           <div className="flex items-center gap-2.5">
             <Select
@@ -159,7 +270,7 @@ export default function DatabasesPage() {
                 </option>
               ))}
             </Select>
-            <Button onClick={() => setOpen(true)} disabled={!activeProject}>
+            <Button onClick={openCreate} disabled={!activeProject}>
               <Plus className="h-4 w-4" /> 新建连接
             </Button>
           </div>
@@ -172,7 +283,7 @@ export default function DatabasesPage() {
         <EmptyState
           title="还没有数据库连接"
           action={
-            <Button onClick={() => setOpen(true)} disabled={!activeProject}>
+            <Button onClick={openCreate} disabled={!activeProject}>
               <Plus className="h-4 w-4" /> 新建连接
             </Button>
           }
@@ -184,13 +295,15 @@ export default function DatabasesPage() {
       <Modal
         open={open}
         onClose={() => setOpen(false)}
-        title="新建数据库连接"
+        title={editing ? "编辑数据库连接" : "新建数据库连接"}
         footer={
           <>
             <Button variant="default" onClick={() => setOpen(false)}>
               取消
             </Button>
-            <Button onClick={handleCreate}>保存</Button>
+            <Button onClick={handleSave} disabled={saving}>
+              {saving ? "保存中…" : "保存"}
+            </Button>
           </>
         }
       >
@@ -211,11 +324,11 @@ export default function DatabasesPage() {
                 className="w-full"
                 value={form.dialect}
                 onChange={(e) => {
-                  const d = DIALECTS.find((x) => x.value === e.target.value);
-                  setForm({ ...form, dialect: e.target.value, port: d?.port ?? form.port });
+                  const p = DIALECT_PORT[e.target.value];
+                  setForm({ ...form, dialect: e.target.value, port: p ?? form.port });
                 }}
               >
-                {DIALECTS.map((d) => (
+                {dialectOptions.map((d) => (
                   <option key={d.value} value={d.value}>
                     {d.label}
                   </option>
@@ -257,6 +370,7 @@ export default function DatabasesPage() {
                 className="w-full"
                 value={form.password}
                 onChange={(e) => setForm({ ...form, password: e.target.value })}
+                placeholder={editing ? "留空则不修改" : ""}
               />
             </div>
           </div>

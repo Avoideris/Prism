@@ -1,5 +1,6 @@
 "use client";
 
+import { useMemo, useState } from "react";
 import {
   LineChart,
   Line,
@@ -13,26 +14,50 @@ import {
   ResponsiveContainer,
 } from "recharts";
 import { useDashboardStats, useRecentExecutions, useDashboardTrend } from "@/lib/hooks";
-import { PageHeader, Stat, StatusBadge, SectionLabel } from "@/components/ui";
+import {
+  PageHeader,
+  StatusBadge,
+  SectionLabel,
+  Card,
+  MetricCard,
+  ButtonGroup,
+} from "@/components/ui";
 
-/** 数据总览 —— 编辑式:通过率单一主导(朱砂),其余指标降档;图表朱砂主线;最近执行以发丝表收束。 */
+/** 序列首尾相对变化（%）；不足两点不给假 delta。 */
+function seriesDelta(values: number[]): number | undefined {
+  if (values.length < 2) return undefined;
+  const a = values[0];
+  const b = values[values.length - 1];
+  if (a === 0) return b === 0 ? 0 : 100;
+  return Math.round(((b - a) / Math.abs(a)) * 1000) / 10;
+}
+
+/** 通过率用百分点差，避免「率的率」。 */
+function pointDelta(values: number[]): number | undefined {
+  if (values.length < 2) return undefined;
+  return Math.round((values[values.length - 1] - values[0]) * 10) / 10;
+}
+
+/** 数据总览 —— macOS 玻璃指标网格 + panel 图表；无霓虹/粒子/假环比。 */
 export default function DashboardPage() {
+  const [days, setDays] = useState(7);
   const { data: stats, isLoading } = useDashboardStats();
   const { data: recent } = useRecentExecutions();
-  const { data: trend } = useDashboardTrend(7);
+  const { data: trend } = useDashboardTrend(days);
 
   const passRate = stats?.pass_rate ?? 0;
-  // 趋势接真后端 /dashboard/trend；空库时回退空数组，折线渲染空态而非假数据。
   const trendData = trend ?? [];
-  // 无执行记录时不画饼图，避免 Math.max(passRate, 1) 造出 1% 的假"通过"扇区。
   const hasExecutions = (stats?.exec_total ?? 0) > 0;
   const distData = [
     { name: "通过", value: passRate },
     { name: "失败", value: 100 - passRate },
   ];
 
+  const passSeries = useMemo(() => trendData.map((d) => d.通过率 ?? 0), [trendData]);
+  const execSeries = useMemo(() => trendData.map((d) => d.执行量 ?? 0), [trendData]);
+
   return (
-    <div className="space-y-12 lg:space-y-16">
+    <div className="space-y-6">
       <PageHeader
         eyebrow="01 / 总览"
         title="数据总览"
@@ -40,30 +65,50 @@ export default function DashboardPage() {
         size="display"
       />
 
-      {/* —— 指标:通过率单一主导(朱砂,独立段)+ 其余三档降级 —— */}
-      <div className="divide-y divide-border border-y">
-        <div className="py-10 lg:py-12">
-          <Stat
-            label="通过率"
-            value={`${passRate}%`}
-            dominant
-            loading={isLoading}
-          />
-        </div>
-        <div className="grid grid-cols-1 gap-x-8 gap-y-10 py-10 sm:grid-cols-3 lg:gap-x-10">
-          {/* 不显示"较上周"环比：后端 /dashboard/stats 无环比字段，
-              原先写死的 2.1/8.3/12.5/-3.2 是恒定假数据。
-              如需环比，须先在后端按 created_at 分本周/上周聚合后再接回 delta。 */}
-          <Stat label="项目总数" value={stats?.project_total ?? 0} size="title" loading={isLoading} />
-          <Stat label="用例总数" value={stats?.case_total ?? 0} size="title" loading={isLoading} />
-          <Stat label="执行总数" value={stats?.exec_total ?? 0} size="title" loading={isLoading} />
-        </div>
+      {/* —— 指标区：4 列玻璃卡（<xl 2 列）；每卡独立 panel，计入 blur 预算 —— */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <MetricCard
+          label="通过率"
+          value={`${passRate}%`}
+          delta={pointDelta(passSeries)}
+          sparkline={passSeries}
+          loading={isLoading}
+        />
+        <MetricCard
+          label="项目总数"
+          value={stats?.project_total ?? 0}
+          loading={isLoading}
+        />
+        <MetricCard
+          label="用例总数"
+          value={stats?.case_total ?? 0}
+          loading={isLoading}
+        />
+        <MetricCard
+          label="执行总数"
+          value={stats?.exec_total ?? 0}
+          delta={seriesDelta(execSeries)}
+          sparkline={execSeries}
+          loading={isLoading}
+        />
       </div>
 
-      {/* —— 图表区 —— 朱砂主线 / 墨基线 —— */}
-      <div className="grid grid-cols-1 gap-10 lg:grid-cols-3 lg:gap-8">
-        <div className="space-y-5 lg:col-span-2">
-          <SectionLabel index="02" title="执行趋势" />
+      {/* —— 图表区：panel 容器，图本身透明 —— */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3 lg:gap-5">
+        <Card className="space-y-5 p-5 lg:col-span-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <SectionLabel index="02" title="执行趋势" />
+            <ButtonGroup
+              size="sm"
+              value={days}
+              onChange={setDays}
+              options={[
+                { value: 7, label: "7 天" },
+                { value: 14, label: "14 天" },
+                { value: 30, label: "30 天" },
+              ]}
+            />
+          </div>
           <div className="h-[280px] w-full">
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={trendData} margin={{ top: 4, right: 8, left: -16, bottom: 0 }}>
@@ -85,20 +130,34 @@ export default function DashboardPage() {
                   contentStyle={{
                     background: "hsl(var(--popover))",
                     border: "1px solid hsl(var(--border))",
-                    borderRadius: "8px",
+                    borderRadius: "10px",
                     fontSize: "13px",
-                    boxShadow: "0 1px 3px 0 rgb(0 0 0 /0.03)",
+                    boxShadow: "var(--e2)",
                   }}
                   labelStyle={{ color: "hsl(var(--muted-foreground))" }}
                 />
-                <Line type="monotone" dataKey="执行量" stroke="hsl(var(--foreground))" strokeWidth={1.5} dot={false} activeDot={{ r: 3 }} />
-                <Line type="monotone" dataKey="通过率" stroke="hsl(var(--vermilion))" strokeWidth={1.5} dot={false} activeDot={{ r: 3 }} />
+                <Line
+                  type="monotone"
+                  dataKey="执行量"
+                  stroke="hsl(var(--primary))"
+                  strokeWidth={1.5}
+                  dot={false}
+                  activeDot={{ r: 3 }}
+                />
+                <Line
+                  type="monotone"
+                  dataKey="通过率"
+                  stroke="hsl(var(--accent))"
+                  strokeWidth={1.5}
+                  dot={false}
+                  activeDot={{ r: 3 }}
+                />
               </LineChart>
             </ResponsiveContainer>
           </div>
-        </div>
+        </Card>
 
-        <div className="space-y-5">
+        <Card className="space-y-5 p-5">
           <SectionLabel index="03" title="通过率分布" />
           <div className="h-[280px] w-full">
             {hasExecutions ? (
@@ -115,14 +174,14 @@ export default function DashboardPage() {
                     paddingAngle={1}
                     stroke="none"
                   >
-                    <Cell fill="hsl(var(--foreground))" />
+                    <Cell fill="hsl(var(--primary))" />
                     <Cell fill="hsl(var(--destructive))" />
                   </Pie>
                   <Tooltip
                     contentStyle={{
                       background: "hsl(var(--popover))",
                       border: "1px solid hsl(var(--border))",
-                      borderRadius: "8px",
+                      borderRadius: "10px",
                       fontSize: "13px",
                     }}
                   />
@@ -134,28 +193,30 @@ export default function DashboardPage() {
               </div>
             )}
           </div>
-          {/* 分布图例 */}
           {hasExecutions && (
             <div className="flex items-center gap-6 text-small">
               <span className="flex items-center gap-2 text-muted-foreground">
-                <span className="h-2.5 w-2.5 rounded-sm bg-foreground" /> 通过
+                <span className="h-2.5 w-2.5 rounded-full bg-primary" /> 通过
               </span>
               <span className="flex items-center gap-2 text-muted-foreground">
-                <span className="h-2.5 w-2.5 rounded-sm bg-destructive" /> 失败
+                <span className="h-2.5 w-2.5 rounded-full bg-destructive" /> 失败
               </span>
             </div>
           )}
-        </div>
+        </Card>
       </div>
 
-      {/* —— 最近执行 —— hairline 表 —— */}
+      {/* —— 最近执行：单层 data 面，行不带玻璃 —— */}
       <div className="space-y-5">
         <SectionLabel index="04" title="最近执行" />
-        <div className="overflow-x-auto">
+        <div
+          data-surface="data"
+          className="overflow-x-auto rounded-lg border border-border bg-card text-card-foreground"
+        >
           <table className="w-full text-body">
             <thead>
               <tr className="border-b border-border text-left text-caption font-medium tracking-[0.04em] text-muted-foreground">
-                <th className="py-3.5 pr-4 font-medium">名称</th>
+                <th className="px-5 py-3.5 pr-4 font-medium">名称</th>
                 <th className="py-3.5 pr-4 font-medium">类型</th>
                 <th className="py-3.5 pr-4 font-medium">状态</th>
                 <th className="py-3.5 pr-4 font-medium">通过 / 总</th>
@@ -165,7 +226,7 @@ export default function DashboardPage() {
             <tbody>
               {(recent ?? []).length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-12 text-center text-small text-muted-foreground">
+                  <td colSpan={5} className="px-5 py-12 text-center text-small text-muted-foreground">
                     暂无执行记录
                   </td>
                 </tr>
@@ -175,7 +236,7 @@ export default function DashboardPage() {
                     key={r.id}
                     className="border-b border-border transition-colors last:border-0 hover:bg-muted/40"
                   >
-                    <td className="py-3.5 pr-4 font-medium text-foreground">{r.name}</td>
+                    <td className="px-5 py-3.5 pr-4 font-medium text-foreground">{r.name}</td>
                     <td className="py-3.5 pr-4 text-muted-foreground">
                       {r.target_type === "suite" ? "套件" : "用例"}
                     </td>

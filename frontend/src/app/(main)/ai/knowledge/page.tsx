@@ -11,6 +11,7 @@ import {
   type KnowledgeBaseItem,
   type KBSearchHit,
 } from "@/lib/hooks";
+import { KBDocumentsPanel } from "@/components/kb/KBDocumentsPanel";
 
 /** 知识库管理 —— hairline 分隔列表(无卡) + 检索测试面板。朱砂点表选中。 */
 export default function KnowledgePage() {
@@ -131,9 +132,12 @@ export default function KnowledgePage() {
         </div>
       )}
 
+      {/* 文档管理 —— 选中知识库后展示：上传/列表/删除，闭合知识库录入环 */}
+      {activeKb && <KBDocumentsPanel kbId={activeKb} />}
+
       {/* 检索测试面板 —— 工具型,保留 Card,非编号 */}
       <Card className="p-5">
-        <h2 className="text-h2 tracking-tight text-foreground">
+        <h2 className="text-h3 text-foreground">
           检索测试
           {activeKb ? (
             <span className="ml-3 text-small font-normal text-muted-foreground">
@@ -146,15 +150,14 @@ export default function KnowledgePage() {
           )}
         </h2>
         <div className="mt-4 flex flex-col gap-2 sm:flex-row">
-          <div className="flex-1">
-            <SearchInput
-              placeholder="输入查询语句,测试向量检索命中片段"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleSearch()}
-              className="w-full sm:w-auto sm:flex-1"
-            />
-          </div>
+          <SearchInput
+            grow
+            placeholder="输入查询语句,测试向量检索命中片段"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && handleSearch()}
+            className="h-11 sm:flex-1"
+          />
           <Button
             onClick={handleSearch}
             disabled={!activeKb || searching || !query.trim()}

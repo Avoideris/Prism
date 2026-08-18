@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import dynamic from "next/dynamic";
 import {
   Plus,
   Search,
@@ -14,6 +15,7 @@ import {
   ChevronRight,
   Inbox,
   Layers,
+  Upload,
 } from "lucide-react";
 import {
   PageHeader,
@@ -41,6 +43,25 @@ import {
   type ApiItem,
   type ApiModuleItem,
 } from "@/lib/hooks";
+import {
+  parseKV,
+  serializeKV,
+  parseBody,
+  serializeBody,
+  parsePrecondition,
+  serializePrecondition,
+  type ApiEditorForm,
+  type BodyModel,
+  type KVRow,
+  type PreconditionModel,
+} from "@/components/api-editor/model";
+import type { Assertion } from "@/components/case-editor/types";
+
+const loadApiEditorModal = () => import("@/components/api-editor/ApiEditorModal");
+const ApiEditorModal = dynamic(
+  () => loadApiEditorModal().then((module) => module.ApiEditorModal),
+  { ssr: false }
+);
 
 /** 左树选中项：null=全部接口，0=未分组，正数=模块 id */
 type Selection = number | null;
@@ -52,6 +73,7 @@ export default function ApiManagementPage() {
   const activePid = projectId ?? projects?.[0]?.id ?? null;
 
   const [keyword, setKeyword] = useState("");
+  const [modKeyword, setModKeyword] = useState("");
   const [sel, setSel] = useState<Selection>(null);
   const [collapsed, setCollapsed] = useState<Set<number>>(new Set());
 
@@ -67,12 +89,23 @@ export default function ApiManagementPage() {
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editApi, setEditApi] = useState<ApiItem | null>(null);
-  const [form, setForm] = useState({
+  const [form, setForm] = useState<ApiEditorForm>({
     name: "",
     method: "GET",
     path: "",
     module_id: "" as string,
   });
+  // 接口参数（Tab 编辑）：headers / params 行数组、body 模型、默认断言、前置条件模型、当前 Tab
+  const [headerRows, setHeaderRows] = useState<KVRow[]>([]);
+  const [paramRows, setParamRows] = useState<KVRow[]>([]);
+  const [bodyModel, setBodyModel] = useState<BodyModel>({ type: "none", content: "", form: [] });
+  const [assertions, setAssertions] = useState<Assertion[]>([]);
+  const [precondition, setPrecondition] = useState<PreconditionModel>({
+    pre_language: "python",
+    pre_script: "",
+    pre_dependencies: [],
+  });
+  const [apiTab, setApiTab] = useState("headers");
 
   const [modModal, setModModal] = useState(false);
   const [modSaving, setModSaving] = useState(false);
@@ -90,6 +123,7 @@ export default function ApiManagementPage() {
     "auto" | "curl" | "openapi" | "postman" | "yapi" | "apifox"
   >("auto");
   const [importContent, setImportContent] = useState("");
+  const [importFileName, setImportFileName] = useState("");
 
   /** 按 parent_id 组装模块树 */
   const tree = useMemo(() => {
@@ -115,6 +149,44 @@ export default function ApiManagementPage() {
     return { map, ungrouped, total: (allApis ?? []).length };
   }, [allApis]);
 
+  /**
+   * 模块树搜索：命中节点 + 其祖先链（保证可达）+ 其子孙（便于继续下钻）。
+   * 返回 null 表示未过滤。
+   */
+  const visibleModules = useMemo(() => {
+    const kw = modKeyword.trim().toLowerCase();
+    if (!kw) return null;
+    const list = modules ?? [];
+    const byId = new Map(list.map((m) => [m.id, m]));
+    const childrenOf = new Map<number, ApiModuleItem[]>();
+    for (const m of list) {
+      if (m.parent_id == null) continue;
+      const arr = childrenOf.get(m.parent_id);
+      if (arr) arr.push(m);
+      else childrenOf.set(m.parent_id, [m]);
+    }
+    const keep = new Set<number>();
+    for (const m of list) {
+      if (!m.name.toLowerCase().includes(kw)) continue;
+      keep.add(m.id);
+      // 祖先链
+      let p = m.parent_id ?? null;
+      while (p != null && !keep.has(p)) {
+        keep.add(p);
+        p = byId.get(p)?.parent_id ?? null;
+      }
+      // 子孙
+      const stack = [...(childrenOf.get(m.id) ?? [])];
+      while (stack.length) {
+        const c = stack.pop()!;
+        if (keep.has(c.id)) continue;
+        keep.add(c.id);
+        stack.push(...(childrenOf.get(c.id) ?? []));
+      }
+    }
+    return keep;
+  }, [modKeyword, modules]);
+
   function toggle(id: number) {
     setCollapsed((prev) => {
       const next = new Set(prev);
@@ -137,6 +209,17 @@ export default function ApiManagementPage() {
           ? String(sel)
           : "",
     });
+    // 加载接口资产定义：headers/params/body/默认断言/前置条件
+    setHeaderRows(parseKV(item?.headers));
+    setParamRows(parseKV(item?.params));
+    setBodyModel(parseBody(item?.body));
+    try {
+      setAssertions(item?.assertions ? JSON.parse(item.assertions) : []);
+    } catch {
+      setAssertions([]);
+    }
+    setPrecondition(parsePrecondition(item ?? {}));
+    setApiTab("headers");
     setOpen(true);
   }
 
@@ -151,25 +234,34 @@ export default function ApiManagementPage() {
     setSaving(true);
     try {
       const moduleId = form.module_id ? Number(form.module_id) : null;
+      const payload = {
+        name: form.name.trim(),
+        method: form.method,
+        path: form.path,
+        module_id: moduleId,
+        headers: serializeKV(headerRows),
+        params: serializeKV(paramRows),
+        body: serializeBody(bodyModel),
+        assertions: assertions.length ? JSON.stringify(assertions) : null,
+        ...serializePrecondition(precondition),
+      };
       if (editApi) {
-        await updateApi(editApi.id, {
-          name: form.name.trim(),
-          method: form.method,
-          path: form.path,
-          module_id: moduleId,
-        });
+        await updateApi(editApi.id, payload);
       } else {
-        await createApi({
-          project_id: activePid,
-          name: form.name.trim(),
-          method: form.method,
-          path: form.path,
-          module_id: moduleId,
-        });
+        await createApi({ project_id: activePid, ...payload });
       }
       setOpen(false);
       setEditApi(null);
       setForm({ name: "", method: "GET", path: "", module_id: "" });
+      setHeaderRows([]);
+      setParamRows([]);
+      setBodyModel({ type: "none", content: "", form: [] });
+      setAssertions([]);
+      setPrecondition({
+        pre_language: "python",
+        pre_script: "",
+        pre_dependencies: [],
+      });
     } catch (e) {
       alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
@@ -225,11 +317,53 @@ export default function ApiManagementPage() {
         setImportOpen(false);
         setImportContent("");
         setImportSrc("auto");
+        setImportFileName("");
       }
     } catch (e) {
       alert("导入失败：" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
       setImporting(false);
+    }
+  }
+
+  async function handleImportFile(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    const extension = file.name.toLowerCase().split(".").pop() ?? "";
+    const supportedExtensions = new Set(["json", "yaml", "yml", "txt", "curl"]);
+    if (!supportedExtensions.has(extension)) {
+      alert("暂不支持该文件类型，请选择 JSON、YAML、YML、TXT 或 cURL 文件");
+      event.target.value = "";
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      alert("导入文件不能超过 10MB");
+      event.target.value = "";
+      return;
+    }
+
+    try {
+      const content = await file.text();
+      if (!content.trim()) {
+        alert("导入文件为空");
+        return;
+      }
+      setImportContent(content);
+      setImportFileName(file.name);
+      // cURL 文件可以直接走 cURL 解析，其余格式交给 auto 自动识别。
+      if (extension === "curl" || extension === "txt") {
+        const firstLine = content.trimStart().split(/\r?\n/, 1)[0].trimStart();
+        if (firstLine.startsWith("curl ")) setImportSrc("curl");
+        else if (importSrc === "curl") setImportSrc("auto");
+      } else if (importSrc === "curl") {
+        setImportSrc("auto");
+      }
+    } catch {
+      alert("读取导入文件失败，请确认文件可正常打开");
+    } finally {
+      // 允许再次选择同一个文件
+      event.target.value = "";
     }
   }
 
@@ -268,10 +402,13 @@ export default function ApiManagementPage() {
 
   /** 递归渲染模块子树 */
   function renderNodes(parent: number | null, depth: number): React.ReactNode {
-    const children = tree.get(parent) ?? [];
+    let children = tree.get(parent) ?? [];
+    if (visibleModules) children = children.filter((m) => visibleModules.has(m.id));
     return children.map((m) => {
-      const kids = tree.get(m.id) ?? [];
-      const isOpen = !collapsed.has(m.id);
+      let kids = tree.get(m.id) ?? [];
+      if (visibleModules) kids = kids.filter((k) => visibleModules.has(k.id));
+      // 搜索时忽略折叠状态，保证命中节点始终可见
+      const isOpen = visibleModules ? true : !collapsed.has(m.id);
       const active = sel === m.id;
       return (
         <div key={m.id}>
@@ -319,6 +456,11 @@ export default function ApiManagementPage() {
               <Folder className="h-4 w-4 shrink-0 text-faint-foreground" />
             )}
             <span className="flex-1 truncate">{m.name}</span>
+            {m.source !== "manual" && (
+              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-caption text-muted-foreground">
+                {m.source}
+              </span>
+            )}
             <span className="tnum text-caption text-faint-foreground">
               {counts.map.get(m.id) ?? 0}
             </span>
@@ -392,6 +534,11 @@ export default function ApiManagementPage() {
           暂无模块，右键新建
         </div>
       )}
+      {(modules ?? []).length > 0 && visibleModules?.size === 0 && (
+        <div className="px-2 py-6 text-center text-caption text-faint-foreground">
+          没有匹配「{modKeyword.trim()}」的模块
+        </div>
+      )}
     </div>
   );
 
@@ -429,7 +576,12 @@ export default function ApiManagementPage() {
               <Download className="h-4 w-4" />
               导入
             </Button>
-            <Button onClick={() => openApiModal()} disabled={!activePid}>
+            <Button
+              onClick={() => openApiModal()}
+              onMouseEnter={() => void loadApiEditorModal()}
+              onFocus={() => void loadApiEditorModal()}
+              disabled={!activePid}
+            >
               <Plus className="h-4 w-4" />
               新增接口
             </Button>
@@ -475,6 +627,17 @@ export default function ApiManagementPage() {
               >
                 <Plus className="h-4 w-4" />
               </button>
+            </div>
+            {/* 模块树搜索：按模块名过滤，保留祖先链，命中分支自动展开 */}
+            <div className="relative border-b border-border px-3 py-2">
+              <Search className="pointer-events-none absolute left-5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint-foreground" />
+              <input
+                value={modKeyword}
+                onChange={(e) => setModKeyword(e.target.value)}
+                placeholder="搜索模块"
+                aria-label="搜索模块"
+                className="h-8 w-full rounded-md border border-input bg-card pl-7 pr-3 text-small text-foreground outline-none transition-colors placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
+              />
             </div>
             {treeBody}
           </Card>
@@ -529,13 +692,26 @@ export default function ApiManagementPage() {
                         </td>
                         <td className="px-4 py-3 font-medium text-foreground">{a.name}</td>
                         <td className="px-4 py-3 text-right">
-                          <button
-                            onClick={() => handleDelete(a)}
-                            className="text-muted-foreground transition-colors hover:text-destructive"
-                            aria-label="删除"
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
+                          <div className="flex items-center justify-end gap-3">
+                            <button
+                              onClick={() => openApiModal(a)}
+                              onMouseEnter={() => void loadApiEditorModal()}
+                              onFocus={() => void loadApiEditorModal()}
+                              className="text-muted-foreground transition-colors hover:text-foreground"
+                              aria-label="编辑"
+                              title="编辑"
+                            >
+                              <Pencil className="h-4 w-4" />
+                            </button>
+                            <button
+                              onClick={() => handleDelete(a)}
+                              className="text-muted-foreground transition-colors hover:text-destructive"
+                              aria-label="删除"
+                              title="删除"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -547,74 +723,30 @@ export default function ApiManagementPage() {
         </div>
       </div>
 
-      {/* 新建 / 编辑接口 */}
-      <Modal
-        open={open}
-        onClose={() => setOpen(false)}
-        title={editApi ? "编辑接口" : "新增接口"}
-        footer={
-          <>
-            <Button variant="default" onClick={() => setOpen(false)}>
-              取消
-            </Button>
-            <Button onClick={handleSave} disabled={saving || !form.name.trim()}>
-              {saving ? "保存中…" : "保存"}
-            </Button>
-          </>
-        }
-      >
-        <div className="space-y-4">
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">接口名称</label>
-            <Input
-              className="w-full"
-              value={form.name}
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
-              placeholder="如：用户登录"
-            />
-          </div>
-          <div className="grid grid-cols-[100px_1fr] gap-3">
-            <div>
-              <label className="mb-1.5 block text-small text-muted-foreground">方法</label>
-              <Select
-                className="w-full"
-                value={form.method}
-                onChange={(e) => setForm({ ...form, method: e.target.value })}
-              >
-                <option>GET</option>
-                <option>POST</option>
-                <option>PUT</option>
-                <option>DELETE</option>
-                <option>PATCH</option>
-              </Select>
-            </div>
-            <div>
-              <label className="mb-1.5 block text-small text-muted-foreground">路径</label>
-              <Input
-                className="w-full font-mono"
-                value={form.path}
-                onChange={(e) => setForm({ ...form, path: e.target.value })}
-                placeholder="/api/xxx"
-              />
-            </div>
-          </div>
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">所属模块</label>
-            <Select
-              className="w-full"
-              value={form.module_id}
-              onChange={(e) => setForm({ ...form, module_id: e.target.value })}
-            >
-              <option value="">未分组</option>
-              {(modules ?? []).map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name}
-                </option>
-              ))}
-            </Select>
-          </div>
-        </div>
-      </Modal>
+      {open ? (
+        <ApiEditorModal
+          editApi={editApi}
+          form={form}
+          setForm={setForm}
+          saving={saving}
+          onSave={handleSave}
+          onClose={() => setOpen(false)}
+          activePid={activePid}
+          modules={modules}
+          headerRows={headerRows}
+          setHeaderRows={setHeaderRows}
+          paramRows={paramRows}
+          setParamRows={setParamRows}
+          bodyModel={bodyModel}
+          setBodyModel={setBodyModel}
+          assertions={assertions}
+          setAssertions={setAssertions}
+          precondition={precondition}
+          setPrecondition={setPrecondition}
+          apiTab={apiTab}
+          setApiTab={setApiTab}
+        />
+      ) : null}
 
       {/* 新建 / 重命名模块 */}
       <Modal
@@ -689,10 +821,31 @@ export default function ApiManagementPage() {
           </div>
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">内容</label>
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="text-caption text-muted-foreground">也可以从文件导入</span>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-input px-2.5 py-1.5 text-small text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/20">
+                <Upload className="h-3.5 w-3.5" />
+                选择文件
+                <input
+                  type="file"
+                  className="sr-only"
+                  accept=".json,.yaml,.yml,.txt,.curl,application/json,text/yaml,text/plain"
+                  onChange={handleImportFile}
+                />
+              </label>
+            </div>
+            {importFileName && (
+              <p className="mb-2 truncate text-caption text-muted-foreground" title={importFileName}>
+                已选择：{importFileName}
+              </p>
+            )}
             <textarea
               className="h-48 w-full rounded-md border border-input bg-card p-2 font-mono text-small text-foreground outline-none transition-colors placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
               value={importContent}
-              onChange={(e) => setImportContent(e.target.value)}
+              onChange={(e) => {
+                setImportContent(e.target.value);
+                setImportFileName("");
+              }}
               placeholder={
                 importSrc === "curl"
                   ? "curl -X POST 'http://host/api/x' -H 'k:v' -d '{\"a\":1}'"

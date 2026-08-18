@@ -13,12 +13,24 @@ const inter = Inter({
 export const metadata: Metadata = {
   title: "API 自动化测试平台",
   description: "统一 API 测试与管理平台",
+  icons: {
+    icon: [
+      { url: "/favicon.ico", sizes: "any" },
+      { url: "/icon.svg", type: "image/svg+xml" },
+      { url: "/icon-512.png", type: "image/png", sizes: "512x512" },
+    ],
+    shortcut: "/favicon.ico",
+    apple: [
+      { url: "/apple-touch-icon.png", type: "image/png", sizes: "180x180" },
+    ],
+  },
 };
 
 export const viewport: Viewport = {
+  /* 取自默认配色 frost 的 background token（210 30% 99% / 215 28% 12%） */
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#fcfdfe" },
-    { media: "(prefers-color-scheme: dark)", color: "#131722" },
+    { media: "(prefers-color-scheme: light)", color: "#fafbfd" },
+    { media: "(prefers-color-scheme: dark)", color: "#161a24" },
   ],
 };
 

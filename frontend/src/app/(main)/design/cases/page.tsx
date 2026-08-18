@@ -2,11 +2,35 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { Plus, Search, Loader2, Trash2, FlaskConical } from "lucide-react";
+import { useRouter } from "next/navigation";
+import dynamic from "next/dynamic";
+import { Plus, Search, Loader2, Trash2, FlaskConical, FileCode, Video } from "lucide-react";
 import { mutate } from "swr";
-import { PageHeader, Button, Card, Modal, Input, Select, MethodBadge, EmptyState } from "@/components/ui";
+import { PageHeader, Button, Card, Modal, Input, Select, EmptyState } from "@/components/ui";
 import { useProjects, useCases, createCase, type TestCaseItem } from "@/lib/hooks";
 import api from "@/lib/api";
+import { BrowserRecorderModal } from "@/components/case-editor/BrowserRecorderModal";
+
+const loadScriptLibraryModal = () =>
+  import("@/components/case-editor/ScriptLibraryModal");
+const ScriptLibraryModal = dynamic(
+  () => loadScriptLibraryModal().then((module) => module.ScriptLibraryModal),
+  { ssr: false }
+);
+
+function getStepCount(item: TestCaseItem): number {
+  const raw = item.case_type === "ui" ? item.ui_steps : item.api_steps;
+  if (!raw) return 0;
+  try {
+    const steps = JSON.parse(raw) as Array<{ api_id?: number; api_ids?: number[] }>;
+    if (!Array.isArray(steps)) return 0;
+    return item.case_type === "api"
+      ? steps.reduce((count, step) => count + (step.api_ids?.length || (step.api_id ? 1 : 1)), 0)
+      : steps.length;
+  } catch {
+    return 0;
+  }
+}
 
 /** 用例管理 —— 对接后端真实 API。 */
 export default function CasesPage() {
@@ -15,7 +39,10 @@ export default function CasesPage() {
   const [keyword, setKeyword] = useState("");
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [form, setForm] = useState({ name: "", case_type: "api", method: "GET", url: "" });
+  const [scriptLibOpen, setScriptLibOpen] = useState(false);
+  const [recorderOpen, setRecorderOpen] = useState(false);
+  const [form, setForm] = useState({ name: "", case_type: "api" });
+  const router = useRouter();
 
   const activePid = projectId ?? projects?.[0]?.id ?? null;
   const { data: cases, isLoading } = useCases(activePid, keyword || undefined);
@@ -32,10 +59,11 @@ export default function CasesPage() {
     if (!form.name.trim() || !activePid) return;
     setSaving(true);
     try {
-      await createCase({ project_id: activePid, ...form });
+      const created = await createCase({ project_id: activePid, ...form });
       await mutate(cacheKey);
       setOpen(false);
-      setForm({ name: "", case_type: "api", method: "GET", url: "" });
+      setForm({ name: "", case_type: "api" });
+      router.push(`/design/cases/${created.id}`);
     } catch (e) {
       alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
@@ -84,6 +112,20 @@ export default function CasesPage() {
               <Plus className="h-4 w-4" />
               新增用例
             </Button>
+            <Button variant="default" onClick={() => setRecorderOpen(true)} disabled={!activePid}>
+              <Video className="h-4 w-4" />
+              脚本录入
+            </Button>
+            <Button
+              variant="default"
+              onClick={() => setScriptLibOpen(true)}
+              onMouseEnter={() => void loadScriptLibraryModal()}
+              onFocus={() => void loadScriptLibraryModal()}
+              disabled={!activePid}
+            >
+              <FileCode className="h-4 w-4" />
+              前置脚本库
+            </Button>
           </>
         }
       />
@@ -103,8 +145,8 @@ export default function CasesPage() {
                 <tr className="border-b border-border text-left text-caption font-medium uppercase tracking-wide text-muted-foreground">
                   <th className="px-4 py-3">用例名称</th>
                   <th className="px-4 py-3">类型</th>
-                  <th className="px-4 py-3">方法</th>
-                  <th className="px-4 py-3">URL</th>
+                  <th className="px-4 py-3">步骤数</th>
+                  <th className="px-4 py-3">创建时间</th>
                   <th className="px-4 py-3 text-right">操作</th>
                 </tr>
               </thead>
@@ -128,10 +170,10 @@ export default function CasesPage() {
                         {c.case_type === "ui" ? "UI" : "API"}
                       </span>
                     </td>
-                    <td className="px-4 py-3">
-                      {c.method ? <MethodBadge method={c.method} /> : <span className="text-muted-foreground">—</span>}
+                    <td className="px-4 py-3 tnum text-muted-foreground">{getStepCount(c)}</td>
+                    <td className="px-4 py-3 text-small text-muted-foreground">
+                      {c.created_at ? new Date(c.created_at).toLocaleString("zh-CN") : "—"}
                     </td>
-                    <td className="px-4 py-3 font-mono text-small text-muted-foreground">{c.url || "—"}</td>
                     <td className="px-4 py-3 text-right">
                       <button
                         onClick={() => handleDelete(c)}
@@ -173,43 +215,39 @@ export default function CasesPage() {
               placeholder="如：登录成功用例"
             />
           </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="mb-1.5 block text-small text-muted-foreground">类型</label>
-              <Select
-                className="w-full"
-                value={form.case_type}
-                onChange={(e) => setForm({ ...form, case_type: e.target.value })}
-              >
-                <option value="api">API</option>
-                <option value="ui">UI</option>
-              </Select>
-            </div>
-            <div>
-              <label className="mb-1.5 block text-small text-muted-foreground">方法</label>
-              <Select
-                className="w-full"
-                value={form.method}
-                onChange={(e) => setForm({ ...form, method: e.target.value })}
-              >
-                <option>GET</option>
-                <option>POST</option>
-                <option>PUT</option>
-                <option>DELETE</option>
-              </Select>
-            </div>
-          </div>
           <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">URL</label>
-            <Input
-              className="w-full font-mono"
-              value={form.url}
-              onChange={(e) => setForm({ ...form, url: e.target.value })}
-              placeholder="/api/xxx"
-            />
+            <label className="mb-1.5 block text-small text-muted-foreground">自动化类型</label>
+            <Select
+              className="w-full"
+              value={form.case_type}
+              onChange={(e) => setForm({ ...form, case_type: e.target.value })}
+            >
+              <option value="api">接口自动化</option>
+              <option value="ui">UI 自动化</option>
+            </Select>
+            <p className="mt-2 text-caption text-muted-foreground">
+              创建后进入步骤编排页面，再批量选择接口或添加 UI 操作步骤。
+            </p>
           </div>
         </div>
       </Modal>
+
+      {scriptLibOpen ? (
+        <ScriptLibraryModal
+          open
+          onClose={() => setScriptLibOpen(false)}
+          projectId={activePid}
+        />
+      ) : null}
+      <BrowserRecorderModal
+        open={recorderOpen}
+        projectId={activePid}
+        onClose={() => setRecorderOpen(false)}
+        onCreated={(caseId) => {
+          setRecorderOpen(false);
+          router.push(`/design/cases/${caseId}`);
+        }}
+      />
     </div>
   );
 }

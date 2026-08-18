@@ -11,6 +11,7 @@ import {
   Select,
   Modal,
   EmptyState,
+  Slider,
 } from "@/components/ui";
 import {
   useProjects,
@@ -21,6 +22,7 @@ import {
   useEnvironments,
   createPerfPlan,
   deletePerfPlan,
+  updatePerfPlanMetricsUrl,
   createPerfGroup,
   deletePerfGroup,
   runPerf,
@@ -34,7 +36,9 @@ export default function PerformancePage() {
   const activeProject = projectId ?? projects?.[0]?.id ?? null;
 
   const { data: plans, isLoading } = usePerfPlans(activeProject);
-  const [activePlan, setActivePlan] = useState<PerfPlanItem | null>(null);
+  // 以 id 持有选中态，详情始终读列表最新数据（改采集端点后无需手动同步副本）
+  const [activePlanId, setActivePlanId] = useState<number | null>(null);
+  const activePlan: PerfPlanItem | null = plans?.find((p) => p.id === activePlanId) ?? null;
   const { data: groups } = usePerfGroups(activePlan?.id ?? null);
   const { data: results } = usePerfResults(activePlan?.id ?? null);
   const { data: apis } = useApis(activeProject);
@@ -46,34 +50,58 @@ export default function PerformancePage() {
   const [envId, setEnvId] = useState<number | null>(null);
   const [liveMetrics, setLiveMetrics] = useState<PerfMetrics | null>(null);
 
-  const [planForm, setPlanForm] = useState({ name: "", description: "" });
+  const [planForm, setPlanForm] = useState({ name: "", description: "", metrics_url: "" });
+  const [metricsDraft, setMetricsDraft] = useState("");
+  const [metricsSaving, setMetricsSaving] = useState(false);
   const [groupForm, setGroupForm] = useState({
     name: "",
     users: 10,
     spawn_rate: 1,
-    duration_sec: 10,
+    duration_sec: 30,
     api_ids: [] as number[],
   });
 
   useEffect(() => {
-    if (!activePlan && plans && plans.length > 0) setActivePlan(plans[0]);
-    if (activePlan && plans && !plans.find((p) => p.id === activePlan.id)) {
-      setActivePlan(plans[0] ?? null);
+    if (!plans) return;
+    if (!plans.find((p) => p.id === activePlanId)) {
+      setActivePlanId(plans[0]?.id ?? null);
     }
-  }, [plans, activePlan]);
+  }, [plans, activePlanId]);
+
+  // 切换计划时把采集端点草稿重置为该计划的当前值
+  useEffect(() => {
+    setMetricsDraft(plans?.find((p) => p.id === activePlanId)?.metrics_url ?? "");
+  }, [activePlanId, plans]);
 
   async function handleCreatePlan() {
     if (!activeProject || !planForm.name.trim()) return;
-    await createPerfPlan({ project_id: activeProject, ...planForm });
+    await createPerfPlan({
+      project_id: activeProject,
+      name: planForm.name,
+      description: planForm.description || undefined,
+      metrics_url: planForm.metrics_url.trim() || null,
+    });
     setPlanOpen(false);
-    setPlanForm({ name: "", description: "" });
+    setPlanForm({ name: "", description: "", metrics_url: "" });
+  }
+
+  async function handleSaveMetricsUrl() {
+    if (!activePlan || metricsSaving) return;
+    setMetricsSaving(true);
+    try {
+      await updatePerfPlanMetricsUrl(activePlan.id, metricsDraft.trim() || null);
+    } catch (e) {
+      alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
+    } finally {
+      setMetricsSaving(false);
+    }
   }
 
   async function handleCreateGroup() {
     if (!activePlan || !groupForm.name.trim() || groupForm.api_ids.length === 0) return;
     await createPerfGroup(activePlan.id, groupForm);
     setGroupOpen(false);
-    setGroupForm({ name: "", users: 10, spawn_rate: 1, duration_sec: 10, api_ids: [] });
+    setGroupForm({ name: "", users: 10, spawn_rate: 1, duration_sec: 30, api_ids: [] });
   }
 
   async function handleRun(groupId: number) {
@@ -107,7 +135,12 @@ export default function PerformancePage() {
         {
           label: "服务器 CPU",
           value: fmt(liveMetrics.cpu_used, 1),
-          unit: "(未采集)",
+          unit:
+            liveMetrics.cpu_used != null
+              ? liveMetrics.cpu_source
+                ? `% · ${liveMetrics.cpu_source}`
+                : "%"
+              : liveMetrics.cpu_source || "(未配置采集端点)",
         },
       ]
     : [];
@@ -124,7 +157,7 @@ export default function PerformancePage() {
               value={activeProject ?? ""}
               onChange={(e) => {
                 setProjectId(Number(e.target.value));
-                setActivePlan(null);
+                setActivePlanId(null);
               }}
             >
               {projects?.map((p) => (
@@ -177,7 +210,7 @@ export default function PerformancePage() {
             {plans.map((p) => (
               <div
                 key={p.id}
-                onClick={() => setActivePlan(p)}
+                onClick={() => setActivePlanId(p.id)}
                 className={
                   "group flex cursor-pointer items-center gap-2.5 rounded-md px-3 py-2.5 text-body transition-colors " +
                   (activePlan?.id === p.id
@@ -233,6 +266,25 @@ export default function PerformancePage() {
                         <Plus className="h-4 w-4" /> 新增线程组
                       </Button>
                     </div>
+                  </div>
+
+                  {/* CPU 采集端点：建计划后仍可随时改（PATCH /perf/plans/{id}/metrics） */}
+                  <div className="mb-5 flex flex-col gap-2 border-t border-border pt-4 sm:flex-row sm:items-center">
+                    <label className="shrink-0 text-small text-muted-foreground">CPU 采集端点</label>
+                    <Input
+                      className="flex-1 font-mono"
+                      value={metricsDraft}
+                      onChange={(e) => setMetricsDraft(e.target.value)}
+                      placeholder='留空不采集；如 http://被测端:port/metrics 返回 {"cpu": 0~100}'
+                    />
+                    <Button
+                      variant="default"
+                      onClick={handleSaveMetricsUrl}
+                      disabled={metricsSaving || metricsDraft.trim() === (activePlan.metrics_url ?? "")}
+                    >
+                      {metricsSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                      {metricsSaving ? "保存中…" : "保存"}
+                    </Button>
                   </div>
 
                   {!groups || groups.length === 0 ? (
@@ -341,6 +393,20 @@ export default function PerformancePage() {
               onChange={(e) => setPlanForm({ ...planForm, description: e.target.value })}
             />
           </div>
+          <div>
+            <label className="mb-1.5 block text-small text-muted-foreground">
+              CPU 采集端点（可选）
+            </label>
+            <Input
+              className="w-full font-mono"
+              value={planForm.metrics_url}
+              onChange={(e) => setPlanForm({ ...planForm, metrics_url: e.target.value })}
+              placeholder='http://被测端:port/metrics 返回 {"cpu": 0~100}'
+            />
+            <p className="mt-1 text-caption text-muted-foreground">
+              配置后可真实采集被测端服务器 CPU；留空则 CPU 显示为未采集。
+            </p>
+          </div>
         </div>
       </Modal>
 
@@ -369,32 +435,34 @@ export default function PerformancePage() {
               placeholder="如：基准压测"
             />
           </div>
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <div>
-              <label className="mb-1.5 block text-small text-muted-foreground">并发数（≤50）</label>
-              <Input
-                type="number"
-                className="w-full"
-                value={groupForm.users}
-                onChange={(e) => setGroupForm({ ...groupForm, users: Number(e.target.value) })}
-              />
-            </div>
-            <div>
-              <label className="mb-1.5 block text-small text-muted-foreground">每秒启动</label>
-              <Input
-                type="number"
-                className="w-full"
-                value={groupForm.spawn_rate}
-                onChange={(e) => setGroupForm({ ...groupForm, spawn_rate: Number(e.target.value) })}
-              />
-            </div>
-            <div>
-              <label className="mb-1.5 block text-small text-muted-foreground">持续时间（≤30s）</label>
-              <Input
-                type="number"
-                className="w-full"
+          <div className="space-y-4">
+            <Slider
+              label="并发数（≤50）"
+              min={1}
+              max={50}
+              step={1}
+              value={groupForm.users}
+              onChange={(users) => setGroupForm({ ...groupForm, users })}
+              suffix=" 并发"
+            />
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label className="mb-1.5 block text-small text-muted-foreground">每秒启动</label>
+                <Input
+                  type="number"
+                  className="w-full"
+                  value={groupForm.spawn_rate}
+                  onChange={(e) => setGroupForm({ ...groupForm, spawn_rate: Number(e.target.value) })}
+                />
+              </div>
+              <Slider
+                label="持续时间（≤30s，本地安全上限）"
+                min={30}
+                max={30}
+                step={5}
                 value={groupForm.duration_sec}
-                onChange={(e) => setGroupForm({ ...groupForm, duration_sec: Number(e.target.value) })}
+                onChange={(duration_sec) => setGroupForm({ ...groupForm, duration_sec })}
+                suffix="s"
               />
             </div>
           </div>

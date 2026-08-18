@@ -1,12 +1,13 @@
 "use client";
 
 import { useState } from "react";
-import { Plus, Server, Trash2, Loader2 } from "lucide-react";
+import { Plus, Server, Trash2, Pencil, Loader2 } from "lucide-react";
 import { PageHeader, Button, Card, Modal, Input, Select, EmptyState } from "@/components/ui";
 import {
   useProjects,
   useEnvironments,
   createEnvironment,
+  updateEnvironment,
   deleteEnvironment,
   type Environment,
 } from "@/lib/hooks";
@@ -19,18 +20,43 @@ export default function EnvironmentsPage() {
   const { data: envs, isLoading } = useEnvironments(activePid);
 
   const [open, setOpen] = useState(false);
+  const [editing, setEditing] = useState<Environment | null>(null);
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState({ name: "", base_url: "", headers: "" });
+
+  function openCreate() {
+    setEditing(null);
+    setForm({ name: "", base_url: "", headers: "" });
+    setOpen(true);
+  }
+
+  function openEdit(env: Environment) {
+    setEditing(env);
+    setForm({
+      name: env.name,
+      base_url: env.base_url,
+      headers: env.headers ?? "",
+    });
+    setOpen(true);
+  }
 
   async function handleSave() {
     if (!activePid || !form.name.trim() || !form.base_url.trim()) return;
     setSaving(true);
     try {
-      await createEnvironment(activePid, {
-        name: form.name,
-        base_url: form.base_url,
-        headers: form.headers.trim() || undefined,
-      });
+      if (editing) {
+        await updateEnvironment(activePid, editing.id, {
+          name: form.name,
+          base_url: form.base_url,
+          headers: form.headers.trim() || null,
+        });
+      } else {
+        await createEnvironment(activePid, {
+          name: form.name,
+          base_url: form.base_url,
+          headers: form.headers.trim() || undefined,
+        });
+      }
       setOpen(false);
       setForm({ name: "", base_url: "", headers: "" });
     } catch (e) {
@@ -68,7 +94,7 @@ export default function EnvironmentsPage() {
                 </option>
               ))}
             </Select>
-            <Button onClick={() => setOpen(true)} disabled={!activePid}>
+            <Button onClick={openCreate} disabled={!activePid}>
               <Plus className="h-4 w-4" />
               新增环境
             </Button>
@@ -82,7 +108,14 @@ export default function EnvironmentsPage() {
           加载中…
         </div>
       ) : !envs || envs.length === 0 ? (
-        <EmptyState title="该项目下暂无环境" />
+        <EmptyState
+          title="该项目下暂无环境"
+          action={
+            <Button onClick={openCreate} disabled={!activePid}>
+              <Plus className="h-4 w-4" /> 新增环境
+            </Button>
+          }
+        />
       ) : (
         <Card className="overflow-hidden p-0">
           <div className="overflow-x-auto">
@@ -118,12 +151,22 @@ export default function EnvironmentsPage() {
                       )}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <button
-                        onClick={() => handleDelete(e)}
-                        className="text-muted-foreground transition-colors hover:text-destructive"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+                      <div className="flex items-center justify-end gap-1">
+                        <button
+                          onClick={() => openEdit(e)}
+                          className="text-muted-foreground transition-colors hover:text-foreground"
+                          aria-label="编辑"
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </button>
+                        <button
+                          onClick={() => handleDelete(e)}
+                          className="text-muted-foreground transition-colors hover:text-destructive"
+                          aria-label="删除"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -136,7 +179,7 @@ export default function EnvironmentsPage() {
       <Modal
         open={open}
         onClose={() => setOpen(false)}
-        title="新增环境"
+        title={editing ? "编辑环境" : "新增环境"}
         footer={
           <>
             <Button variant="default" onClick={() => setOpen(false)}>

@@ -1,7 +1,17 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { Plus, Trash2, Play, Layers, Loader2, ChevronUp, ChevronDown, Power } from "lucide-react";
+import {
+  Plus,
+  Trash2,
+  Play,
+  Layers,
+  Loader2,
+  ChevronUp,
+  ChevronDown,
+  Power,
+  Pencil,
+} from "lucide-react";
 import {
   PageHeader,
   Button,
@@ -13,6 +23,7 @@ import {
   EmptyState,
   StatusBadge,
   MethodBadge,
+  Segmented,
 } from "@/components/ui";
 import {
   useProjects,
@@ -21,6 +32,7 @@ import {
   useCases,
   useEnvironments,
   createSuite,
+  updateSuite,
   deleteSuite,
   setSuiteCases,
   runTests,
@@ -33,15 +45,20 @@ export default function SuitesPage() {
   const activeProject = projectId ?? projects?.[0]?.id ?? null;
 
   const { data: suites, isLoading } = useSuites(activeProject);
-  const [activeSuite, setActiveSuite] = useState<SuiteItem | null>(null);
+  // 以 id 持有选中态，详情始终读列表最新数据（编辑后无需手动同步副本）
+  const [activeSuiteId, setActiveSuiteId] = useState<number | null>(null);
+  const activeSuite: SuiteItem | null = suites?.find((s) => s.id === activeSuiteId) ?? null;
   const { data: suiteCases } = useSuiteCases(activeSuite?.id ?? null);
   const { data: allCases } = useCases(activeProject);
   const { data: envs } = useEnvironments(activeProject);
 
-  const [createOpen, setCreateOpen] = useState(false);
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
   const [pickOpen, setPickOpen] = useState(false);
   const [picked, setPicked] = useState<{ case_id: number; enabled: number }[]>([]);
+  const [caseFilter, setCaseFilter] = useState<"api" | "ui">("api");
   const [form, setForm] = useState({ name: "", description: "", on_failure: "continue" });
+  const [saving, setSaving] = useState(false);
 
   const [running, setRunning] = useState(false);
   const [envId, setEnvId] = useState<number | null>(null);
@@ -52,13 +69,13 @@ export default function SuitesPage() {
     failed: number;
   } | null>(null);
 
-  // 默认选中首个套件
+  // 默认选中首个套件；选中项被删除时回落到首个
   useEffect(() => {
-    if (!activeSuite && suites && suites.length > 0) setActiveSuite(suites[0]);
-    if (activeSuite && suites && !suites.find((s) => s.id === activeSuite.id)) {
-      setActiveSuite(suites[0] ?? null);
+    if (!suites) return;
+    if (!suites.find((s) => s.id === activeSuiteId)) {
+      setActiveSuiteId(suites[0]?.id ?? null);
     }
-  }, [suites, activeSuite]);
+  }, [suites, activeSuiteId]);
 
   // 打开选择器时预填当前套件用例（保留顺序 + 启停状态）
   useEffect(() => {
@@ -71,11 +88,40 @@ export default function SuitesPage() {
     }
   }, [pickOpen, suiteCases]);
 
-  async function handleCreate() {
-    if (!activeProject || !form.name.trim()) return;
-    await createSuite({ project_id: activeProject, ...form });
-    setCreateOpen(false);
+  function openCreate() {
+    setEditingId(null);
     setForm({ name: "", description: "", on_failure: "continue" });
+    setFormOpen(true);
+  }
+
+  function openEdit(s: SuiteItem) {
+    setEditingId(s.id);
+    setForm({
+      name: s.name,
+      description: s.description ?? "",
+      on_failure: s.on_failure || "continue",
+    });
+    setFormOpen(true);
+  }
+
+  async function handleSubmit() {
+    if (!form.name.trim() || saving) return;
+    setSaving(true);
+    try {
+      if (editingId) {
+        await updateSuite(editingId, form);
+      } else {
+        if (!activeProject) return;
+        await createSuite({ project_id: activeProject, ...form });
+      }
+      setFormOpen(false);
+      setEditingId(null);
+      setForm({ name: "", description: "", on_failure: "continue" });
+    } catch (e) {
+      alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function handleSaveCases() {
@@ -116,7 +162,7 @@ export default function SuitesPage() {
               value={activeProject ?? ""}
               onChange={(e) => {
                 setProjectId(Number(e.target.value));
-                setActiveSuite(null);
+                setActiveSuiteId(null);
               }}
             >
               {projects?.map((p) => (
@@ -125,7 +171,7 @@ export default function SuitesPage() {
                 </option>
               ))}
             </Select>
-            <Button onClick={() => setCreateOpen(true)} disabled={!activeProject}>
+            <Button onClick={openCreate} disabled={!activeProject}>
               <Plus className="h-4 w-4" /> 新建套件
             </Button>
           </div>
@@ -138,7 +184,7 @@ export default function SuitesPage() {
         <EmptyState
           title="还没有用例套件"
           action={
-            <Button onClick={() => setCreateOpen(true)} disabled={!activeProject}>
+            <Button onClick={openCreate} disabled={!activeProject}>
               <Plus className="h-4 w-4" /> 新建套件
             </Button>
           }
@@ -151,10 +197,7 @@ export default function SuitesPage() {
             <Select
               className="w-full lg:hidden"
               value={String(activeSuite?.id ?? "")}
-              onChange={(e) => {
-                const id = e.target.value ? Number(e.target.value) : null;
-                setActiveSuite(suites.find((s) => s.id === id) ?? null);
-              }}
+              onChange={(e) => setActiveSuiteId(e.target.value ? Number(e.target.value) : null)}
             >
               <option value="" disabled>选择套件…</option>
               {suites.map((s) => (
@@ -168,7 +211,7 @@ export default function SuitesPage() {
               {suites.map((s) => (
                 <div
                   key={s.id}
-                  onClick={() => setActiveSuite(s)}
+                  onClick={() => setActiveSuiteId(s.id)}
                   className={
                     "group flex cursor-pointer items-center gap-2 rounded-md px-3 py-2.5 text-body transition-colors " +
                     (activeSuite?.id === s.id
@@ -181,6 +224,16 @@ export default function SuitesPage() {
                     <div className="truncate">{s.name}</div>
                     <div className="tnum text-caption text-faint-foreground">{s.case_count} 个用例</div>
                   </div>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openEdit(s);
+                    }}
+                    className="text-faint-foreground opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100"
+                    aria-label="编辑套件"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
@@ -224,6 +277,9 @@ export default function SuitesPage() {
                         </option>
                       ))}
                     </Select>
+                    <Button variant="default" onClick={() => openEdit(activeSuite)}>
+                      <Pencil className="h-4 w-4" /> 编辑套件
+                    </Button>
                     <Button variant="default" onClick={() => setPickOpen(true)}>
                       <Plus className="h-4 w-4" /> 管理用例
                     </Button>
@@ -288,17 +344,19 @@ export default function SuitesPage() {
         </div>
       )}
 
-      {/* 新建套件 */}
+      {/* 新建 / 编辑套件 */}
       <Modal
-        open={createOpen}
-        onClose={() => setCreateOpen(false)}
-        title="新建用例套件"
+        open={formOpen}
+        onClose={() => setFormOpen(false)}
+        title={editingId ? "编辑用例套件" : "新建用例套件"}
         footer={
           <>
-            <Button variant="default" onClick={() => setCreateOpen(false)}>
+            <Button variant="default" onClick={() => setFormOpen(false)}>
               取消
             </Button>
-            <Button onClick={handleCreate}>保存</Button>
+            <Button onClick={handleSubmit} disabled={saving || !form.name.trim()}>
+              {saving ? "保存中…" : "保存"}
+            </Button>
           </>
         }
       >
@@ -453,21 +511,41 @@ export default function SuitesPage() {
               )}
             </div>
 
-            {/* 未选：勾选添加到末尾 */}
+            {/* 未选：按用例类型分桶切换（接口用例 / UI 用例）勾选添加到末尾 */}
             <div>
               <div className="mb-2 text-caption uppercase tracking-wide text-muted-foreground">
                 添加用例
               </div>
+              <div className="mb-2">
+                <Segmented
+                  className="w-full"
+                  options={[
+                    { value: "api", label: "接口用例" },
+                    { value: "ui", label: "UI 用例" },
+                  ]}
+                  value={caseFilter}
+                  onChange={(v) => setCaseFilter(v as "api" | "ui")}
+                />
+              </div>
               <div className="max-h-56 space-y-px overflow-y-auto">
-                {allCases
-                  .filter((c) => !picked.some((p) => p.case_id === c.id))
-                  .map((c) => (
+                {(() => {
+                  const picks = allCases
+                    .filter((c) => !picked.some((p) => p.case_id === c.id))
+                    .filter((c) =>
+                      caseFilter === "ui" ? c.case_type === "ui" : c.case_type !== "ui",
+                    );
+                  if (picks.length === 0) {
+                    return (
+                      <div className="px-2 py-3 text-small text-faint-foreground">
+                        无可用{caseFilter === "ui" ? "UI" : "接口"}用例
+                      </div>
+                    );
+                  }
+                  return picks.map((c) => (
                     <button
                       key={c.id}
                       type="button"
-                      onClick={() =>
-                        setPicked((prev) => [...prev, { case_id: c.id, enabled: 1 }])
-                      }
+                      onClick={() => setPicked((prev) => [...prev, { case_id: c.id, enabled: 1 }])}
                       className="flex w-full cursor-pointer items-center gap-2 rounded px-2 py-2 text-left transition-colors hover:bg-muted/60"
                     >
                       <Plus className="h-3.5 w-3.5 shrink-0 text-faint-foreground" />
@@ -477,7 +555,8 @@ export default function SuitesPage() {
                         {c.url}
                       </span>
                     </button>
-                  ))}
+                  ));
+                })()}
               </div>
             </div>
           </div>

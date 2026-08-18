@@ -199,15 +199,26 @@ export default function ElementsPage() {
     {
       key: "actions",
       title: "",
-      width: "60px",
+      width: "88px",
       render: (r) => (
-        <button
-          onClick={() => handleDeleteElement(r)}
-          className="text-faint-foreground transition-colors hover:text-destructive"
-          aria-label="删除"
-        >
-          <Trash2 className="h-4 w-4" />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={() => openElModal(r)}
+            className="rounded p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            aria-label={`编辑元素 ${r.name}`}
+            title="编辑元素"
+          >
+            <Pencil className="h-4 w-4" />
+          </button>
+          <button
+            onClick={() => handleDeleteElement(r)}
+            className="rounded p-1 text-faint-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+            aria-label={`删除元素 ${r.name}`}
+            title="删除元素"
+          >
+            <Trash2 className="h-4 w-4" />
+          </button>
+        </div>
       ),
     },
   ];

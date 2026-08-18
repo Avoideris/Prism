@@ -11,6 +11,7 @@ import {
   Modal,
   PageHeader,
   Select,
+  Switch,
   Table,
 } from "@/components/ui";
 import {
@@ -121,20 +122,15 @@ export default function CiPage() {
       key: "enabled",
       title: "状态",
       render: (r) => (
-        <button
-          onClick={async () => {
+        <Switch
+          label={r.enabled ? "已启用" : "已停用"}
+          checked={!!r.enabled}
+          onChange={async (v) => {
             if (activeProject) {
-              await updateCiTrigger(activeProject, r.id, { enabled: !r.enabled });
+              await updateCiTrigger(activeProject, r.id, { enabled: v });
             }
           }}
-          className={
-            r.enabled
-              ? "inline-flex rounded px-2 py-0.5 text-small font-medium text-success transition-colors hover:bg-success/10"
-              : "inline-flex rounded bg-muted px-2 py-0.5 text-small font-medium text-muted-foreground transition-colors hover:bg-muted/80"
-          }
-        >
-          {r.enabled ? "已启用" : "已停用"}
-        </button>
+        />
       ),
     },
     {

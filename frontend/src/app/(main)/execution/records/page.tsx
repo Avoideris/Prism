@@ -1,13 +1,14 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { Play, Trash2, Loader2, CheckCircle2, XCircle, Activity, Square, AlertCircle, MinusCircle } from "lucide-react";
+import { useState } from "react";
+import { Play, Trash2, Loader2, CheckCircle2, XCircle, Eye, ZoomIn } from "lucide-react";
 import {
   PageHeader,
   Button,
   Card,
   Modal,
   Select,
+  Segmented,
   Input,
   Table,
   StatusBadge,
@@ -19,12 +20,12 @@ import {
   useProjects,
   useCases,
   useEnvironments,
+  useSuites,
   runTests,
   deleteExecRecord,
-  subscribeExecStream,
-  mutate,
+  getExecRecord,
   type ExecRecord,
-  type ExecStreamEvent,
+  type SuiteItem,
 } from "@/lib/hooks";
 
 interface StepResult {
@@ -32,6 +33,7 @@ interface StepResult {
   status: string;
   duration_ms: number;
   error?: string;
+  artifacts?: Array<{ type: string; name: string; url: string }>;
 }
 interface CaseResult {
   case_id: number;
@@ -41,21 +43,16 @@ interface CaseResult {
   steps: StepResult[];
   error?: string;
 }
-interface LiveStep {
-  index: number;
-  case_id?: number;
-  name?: string;
-  status?: string;
-}
-interface LiveSummary {
-  total?: number;
-  passed?: number;
-  failed?: number;
-  skipped?: number;
-  status?: string;
-  duration_ms?: number;
-}
 
+function resolveArtifactUrl(url: string): string {
+  try {
+    // URL 构造器会把历史截图中的中文文件名正确转成 percent-encoding，
+    // 同时保留 /uploads 的 Next 代理路径。
+    return new URL(url, window.location.origin).toString();
+  } catch {
+    return url;
+  }
+}
 export default function ExecutionRecordsPage() {
   const { data: records, isLoading } = useExecRecords();
   const { data: projects } = useProjects();
@@ -63,82 +60,31 @@ export default function ExecutionRecordsPage() {
   const [runOpen, setRunOpen] = useState(false);
   const [projectId, setProjectId] = useState<number | null>(null);
   const activeProject = projectId ?? projects?.[0]?.id ?? null;
+  const [runMode, setRunMode] = useState<"case" | "suite">("case");
   const { data: cases } = useCases(activeProject);
   const { data: envs } = useEnvironments(activeProject);
+  const { data: suites } = useSuites(activeProject);
 
   const [selectedCases, setSelectedCases] = useState<number[]>([]);
+  const [selectedSuite, setSelectedSuite] = useState<number | null>(null);
+  // 选用例时的二级类型过滤：接口用例 / UI 用例（需求 §3.13 分类选择器）
+  const [caseFilter, setCaseFilter] = useState<"api" | "ui">("api");
   const [envId, setEnvId] = useState<number | null>(null);
   const [runName, setRunName] = useState("");
+  const [workers, setWorkers] = useState(1);
   const [running, setRunning] = useState(false);
 
   const [resultOpen, setResultOpen] = useState(false);
+  const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [lastResult, setLastResult] = useState<{
     status: string;
     total: number;
     passed: number;
     failed: number;
     results: CaseResult[];
+    // 参数化数据集展开/截断提示（§3.7）；历史记录回看时后端不返回，故可选
+    notes?: string[];
   } | null>(null);
-
-  // —— 实时日志侧栏（SSE）：订阅 /execution/records/{id}/stream ——
-  const [liveOpen, setLiveOpen] = useState(false);
-  const [liveRecordId, setLiveRecordId] = useState<number | null>(null);
-  const [liveSteps, setLiveSteps] = useState<LiveStep[]>([]);
-  const [liveSummary, setLiveSummary] = useState<LiveSummary | null>(null);
-  const [liveError, setLiveError] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-
-  function openLiveLog(recordId: number) {
-    // 先关掉旧订阅
-    abortRef.current?.abort();
-    setLiveRecordId(recordId);
-    setLiveSteps([]);
-    setLiveSummary(null);
-    setLiveError(null);
-    setLiveOpen(true);
-    abortRef.current = subscribeExecStream(recordId, {
-      onEvent: (evt: ExecStreamEvent) => {
-        if (evt.event === "step" && evt.case) {
-          setLiveSteps((prev) => [
-            ...prev,
-            {
-              index: evt.index ?? prev.length + 1,
-              case_id: evt.case?.case_id,
-              name: evt.case?.name,
-              status: evt.case?.status,
-            },
-          ]);
-        } else if (evt.event === "done") {
-          setLiveSummary({
-            total: evt.total,
-            passed: evt.passed,
-            failed: evt.failed,
-            skipped: evt.skipped,
-            status: evt.status,
-            duration_ms: evt.duration_ms,
-          });
-        }
-      },
-      onError: (e) => setLiveError(e),
-      onDone: () => {
-        // 流结束后刷新记录列表，让状态/统计对齐
-        mutate("/execution/records");
-      },
-    });
-  }
-
-  function stopLiveLog() {
-    abortRef.current?.abort();
-    abortRef.current = null;
-  }
-
-  function closeLiveLog() {
-    stopLiveLog();
-    setLiveOpen(false);
-  }
-
-  // 组件卸载时停止订阅，避免泄漏
-  useEffect(() => () => abortRef.current?.abort(), []);
 
   function toggleCase(id: number) {
     setSelectedCases((prev) =>
@@ -147,27 +93,37 @@ export default function ExecutionRecordsPage() {
   }
 
   async function handleRun() {
-    if (selectedCases.length === 0) return;
+    if (runMode === "suite" ? !selectedSuite : selectedCases.length === 0) return;
     setRunning(true);
     try {
       const res = await runTests({
         name: runName || undefined,
-        case_ids: selectedCases,
+        case_ids: runMode === "case" ? selectedCases : undefined,
+        suite_id: runMode === "suite" ? selectedSuite ?? undefined : undefined,
         env_id: envId ?? undefined,
+        workers,
       });
       setLastResult(res as never);
       setRunOpen(false);
       setSelectedCases([]);
+      setSelectedSuite(null);
       setRunName("");
-      // 打开实时日志侧栏：对刚跑的记录订阅流。
-      // run 阻塞返回时执行已结束，stream 会回放历史 step + done 收尾，
-      // 用户能看到逐条进度轨迹与汇总；对仍 running 的记录则实时追加。
-      if (res?.record_id) openLiveLog(res.record_id);
-      else setResultOpen(true);
+      // 接口返回的就是最终执行结果，直接展示，不再打开会无限等待的 SSE 日志。
+      setResultOpen(true);
     } catch (e) {
       alert("执行失败：" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
       setRunning(false);
+    }
+  }
+
+  async function openResult(recordId: number) {
+    try {
+      const detail = await getExecRecord(recordId);
+      setLastResult(detail as unknown as typeof lastResult);
+      setResultOpen(true);
+    } catch (error) {
+      alert("读取执行结果失败：" + (error instanceof Error ? error.message : "未知错误"));
     }
   }
 
@@ -187,7 +143,7 @@ export default function ExecutionRecordsPage() {
         </span>
       ),
     },
-    { key: "status", title: "状态", width: "90px", render: (r) => <StatusBadge status={r.status} /> },
+    { key: "status", title: "状态", width: "110px", render: (r) => <StatusBadge status={r.status} /> },
     {
       key: "result",
       title: "结果",
@@ -213,13 +169,8 @@ export default function ExecutionRecordsPage() {
       width: "120px",
       render: (r) => (
         <div className="flex items-center gap-1">
-          <Button
-            size="sm"
-            variant="ghost"
-            title="实时日志"
-            onClick={() => openLiveLog(r.id)}
-          >
-            <Activity className="h-3.5 w-3.5 text-muted-foreground" />
+          <Button size="sm" variant="ghost" title="查看结果" onClick={() => openResult(r.id)}>
+            <Eye className="h-3.5 w-3.5 text-muted-foreground" />
           </Button>
           <Button size="sm" variant="ghost" onClick={() => deleteExecRecord(r.id)}>
             <Trash2 className="h-3.5 w-3.5 text-destructive" />
@@ -268,14 +219,22 @@ export default function ExecutionRecordsPage() {
             <Button variant="default" onClick={() => setRunOpen(false)}>
               取消
             </Button>
-            <Button onClick={handleRun} disabled={running || selectedCases.length === 0}>
+            <Button
+              onClick={handleRun}
+              disabled={running || (runMode === "suite" ? !selectedSuite : selectedCases.length === 0)}
+            >
               {running ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" /> 执行中…
                 </>
               ) : (
                 <>
-                  <Play className="h-4 w-4" /> 执行 ({selectedCases.length})
+                  <Play className="h-4 w-4" />{" "}
+                  {runMode === "suite"
+                    ? selectedSuite
+                      ? "执行套件"
+                      : "选择套件"
+                    : `执行 (${selectedCases.length})`}
                 </>
               )}
             </Button>
@@ -301,6 +260,7 @@ export default function ExecutionRecordsPage() {
                 onChange={(e) => {
                   setProjectId(Number(e.target.value));
                   setSelectedCases([]);
+                  setSelectedSuite(null);
                 }}
               >
                 {projects?.map((p) => (
@@ -327,35 +287,118 @@ export default function ExecutionRecordsPage() {
             </div>
           </div>
           <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">
-              选择用例（已选 {selectedCases.length}）
-            </label>
-            <div className="max-h-56 space-y-0.5 overflow-y-auto rounded-lg border border-border p-2">
-              {!cases || cases.length === 0 ? (
-                <div className="py-6 text-center text-small text-muted-foreground">该项目暂无用例</div>
-              ) : (
-                cases.map((c) => (
-                  <label
-                    key={c.id}
-                    className="flex cursor-pointer items-center gap-2.5 rounded px-2 py-1.5 transition-colors hover:bg-muted/50"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={selectedCases.includes(c.id)}
-                      onChange={() => toggleCase(c.id)}
-                      className="accent-foreground"
-                    />
-                    <span className="text-body text-foreground">{c.name}</span>
-                    {c.method && (
-                      <span className="ml-auto font-mono text-caption text-muted-foreground">
-                        {c.method} {c.url}
-                      </span>
-                    )}
-                  </label>
-                ))
-              )}
-            </div>
+            <label className="mb-1.5 block text-small text-muted-foreground">并发线程</label>
+            <Select className="w-full" value={workers} onChange={(e) => setWorkers(Number(e.target.value))}>
+              {[1, 2, 4, 8, 16].map((count) => (
+                <option key={count} value={count}>{count} {count === 1 ? "（顺序执行）" : "个 worker"}</option>
+              ))}
+            </Select>
+            <p className="mt-1 text-caption text-faint-foreground">
+              跨用例传递全局变量时请选择 1；并发模式适用于相互独立的用例，单个用例内部步骤仍按顺序执行。
+            </p>
           </div>
+          <div>
+            <label className="mb-1.5 block text-small text-muted-foreground">执行对象</label>
+            <Segmented
+              className="w-full"
+              options={[
+                { value: "case", label: "用例（可多选）" },
+                { value: "suite", label: "用例套件" },
+              ]}
+              value={runMode}
+              onChange={(v) => {
+                setRunMode(v);
+                setSelectedCases([]);
+                setSelectedSuite(null);
+              }}
+            />
+          </div>
+          {runMode === "case" ? (
+            <div>
+              <div className="mb-1.5 flex items-center justify-between">
+                <label className="text-small text-muted-foreground">
+                  选择用例（已选 {selectedCases.length}）
+                </label>
+              </div>
+              {/* 二级类型选择器：按用例类型分桶（接口用例 / UI 用例） */}
+              <div className="mb-2">
+                <Segmented
+                  className="w-full"
+                  options={[
+                    { value: "api", label: "接口用例" },
+                    { value: "ui", label: "UI 用例" },
+                  ]}
+                  value={caseFilter}
+                  onChange={(v) => setCaseFilter(v as "api" | "ui")}
+                />
+              </div>
+              <div className="max-h-56 space-y-0.5 overflow-y-auto rounded-lg border border-border p-2">
+                {(() => {
+                  const filtered = (cases ?? []).filter((c) =>
+                    caseFilter === "ui" ? c.case_type === "ui" : c.case_type !== "ui",
+                  );
+                  if ((cases ?? []).length === 0) {
+                    return <div className="py-6 text-center text-small text-muted-foreground">该项目暂无用例</div>;
+                  }
+                  if (filtered.length === 0) {
+                    return (
+                      <div className="py-6 text-center text-small text-muted-foreground">
+                        该项目下无{caseFilter === "ui" ? "UI" : "接口"}用例
+                      </div>
+                    );
+                  }
+                  return filtered.map((c) => (
+                    <label
+                      key={c.id}
+                      className="flex cursor-pointer items-center gap-2.5 rounded px-2 py-1.5 transition-colors hover:bg-muted/50"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={selectedCases.includes(c.id)}
+                        onChange={() => toggleCase(c.id)}
+                        className="accent-foreground"
+                      />
+                      <span className="text-body text-foreground">{c.name}</span>
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-caption text-muted-foreground">
+                        {c.case_type === "ui" ? "UI" : "API"}
+                      </span>
+                      {c.method && (
+                        <span className="ml-auto font-mono text-caption text-muted-foreground">
+                          {c.method} {c.url}
+                        </span>
+                      )}
+                    </label>
+                  ));
+                })()}
+              </div>
+            </div>
+          ) : (
+            <div>
+              <label className="mb-1.5 block text-small text-muted-foreground">选择套件</label>
+              <div className="max-h-56 space-y-0.5 overflow-y-auto rounded-lg border border-border p-2">
+                {!suites || suites.length === 0 ? (
+                  <div className="py-6 text-center text-small text-muted-foreground">该项目暂无套件</div>
+                ) : (
+                  suites.map((s: SuiteItem) => (
+                    <label
+                      key={s.id}
+                      className="flex cursor-pointer items-center gap-2.5 rounded px-2 py-1.5 transition-colors hover:bg-muted/50"
+                    >
+                      <input
+                        type="radio"
+                        name="suite"
+                        checked={selectedSuite === s.id}
+                        onChange={() => setSelectedSuite(s.id)}
+                        className="accent-foreground"
+                      />
+                      <span className="text-body text-foreground">{s.name}</span>
+                      <span className="ml-auto text-caption text-muted-foreground">{s.case_count} 用例</span>
+                    </label>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </Modal>
 
@@ -374,9 +417,19 @@ export default function ExecutionRecordsPage() {
               <span className="tnum text-success">{lastResult.passed} 通过</span>
               <span className="tnum text-destructive">{lastResult.failed} 失败</span>
               <span className="tnum text-muted-foreground">共 {lastResult.total}</span>
-            </div>            <div className="max-h-72 space-y-2 overflow-y-auto">
-              {lastResult.results.map((r) => (
-                <div key={r.case_id} className="rounded-lg border border-border p-3">
+            </div>
+            {/* 参数化数据驱动提示：展开条数 / 数据集截断，不静默 */}
+            {lastResult.notes && lastResult.notes.length > 0 && (
+              <ul className="space-y-1 rounded-lg border border-border bg-muted/30 p-3 text-small text-muted-foreground">
+                {lastResult.notes.map((n, i) => (
+                  <li key={i}>· {n}</li>
+                ))}
+              </ul>
+            )}
+            <div className="max-h-72 space-y-2 overflow-y-auto">
+              {lastResult.results.map((r, ri) => (
+                // 参数化展开后同一 case_id 会出现多条，key 必须带序号
+                <div key={`${r.case_id}-${ri}`} className="rounded-lg border border-border p-3">
                   <div className="flex items-center gap-2">
                     {r.status === "passed" ? (
                       <CheckCircle2 className="h-4 w-4 text-success" />
@@ -393,6 +446,25 @@ export default function ExecutionRecordsPage() {
                     <div key={i} className="mt-1 pl-6 text-small text-muted-foreground">
                       {s.status === "passed" ? "✓" : "✗"} {s.name}
                       {s.error && <span className="text-destructive"> — {s.error}</span>}
+                      {s.artifacts?.filter((artifact) => artifact.type === "screenshot").map((artifact) => (
+                        <button
+                          key={artifact.url}
+                          type="button"
+                          onClick={() => setPreviewImage(resolveArtifactUrl(artifact.url))}
+                          className="group relative ml-6 mt-2 block h-20 w-32 overflow-hidden rounded-md border border-border bg-muted focus:outline-none focus:ring-2 focus:ring-ring"
+                          aria-label="放大执行截图"
+                          title="点击放大"
+                        >
+                          <img
+                            src={resolveArtifactUrl(artifact.url)}
+                            alt="执行截图缩略图"
+                            className="h-full w-full object-cover transition-transform group-hover:scale-105"
+                          />
+                          <span className="absolute inset-0 flex items-center justify-center bg-black/0 text-white opacity-0 transition group-hover:bg-black/30 group-hover:opacity-100">
+                            <ZoomIn className="h-4 w-4" />
+                          </span>
+                        </button>
+                      ))}
                     </div>
                   ))}
                 </div>
@@ -402,81 +474,24 @@ export default function ExecutionRecordsPage() {
         )}
       </Modal>
 
-      {/* 实时日志侧栏（SSE） */}
       <Modal
-        open={liveOpen}
-        onClose={closeLiveLog}
-        title={`实时日志 #${liveRecordId ?? ""}`}
-        width="max-w-2xl"
-        footer={
-          <div className="flex items-center gap-2">
-            <span className="mr-auto text-caption text-muted-foreground">
-              {liveSummary
-                ? "执行已结束"
-                : liveRecordId
-                ? "正在订阅执行进度…"
-                : ""}
-            </span>
-            <Button
-              variant="default"
-              onClick={closeLiveLog}
-            >
-              关闭
-            </Button>
-            {!liveSummary && (
-              <Button variant="ghost" onClick={stopLiveLog}>
-                <Square className="h-3.5 w-3.5" /> 停止订阅
-              </Button>
-            )}
-          </div>
-        }
+        open={!!previewImage}
+        onClose={() => setPreviewImage(null)}
+        title="执行截图预览"
+        width="max-w-6xl"
+        footer={<Button onClick={() => setPreviewImage(null)}>关闭</Button>}
       >
-        <div className="space-y-4">
-          {liveError && (
-            <div className="flex items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-small text-destructive">
-              <AlertCircle className="h-4 w-4" /> {liveError}
-            </div>
-          )}
-          {liveSummary && (
-            <div className="flex flex-wrap items-center gap-4 rounded-lg bg-muted/50 p-3 text-body">
-              {liveSummary.status && <StatusBadge status={liveSummary.status} />}
-              <span className="tnum text-success">{liveSummary.passed ?? 0} 通过</span>
-              <span className="tnum text-destructive">{liveSummary.failed ?? 0} 失败</span>
-              <span className="tnum text-muted-foreground">{liveSummary.skipped ?? 0} 跳过</span>
-              <span className="tnum text-muted-foreground">/ 共 {liveSummary.total ?? 0}</span>
-            </div>
-          )}
-          <div className="max-h-80 space-y-1.5 overflow-y-auto">
-            {liveSteps.length === 0 && !liveSummary && (
-              <div className="py-6 text-center text-small text-muted-foreground">
-                <Loader2 className="mx-auto mb-2 h-4 w-4 animate-spin" />
-                等待执行进度…
-              </div>
-            )}
-            {liveSteps.map((s, i) => (
-              <div
-                key={i}
-                className="flex items-center gap-2 rounded px-2 py-1.5 text-small"
-              >
-                <span className="tnum w-6 text-caption text-muted-foreground">
-                  {s.index}.
-                </span>
-                {s.status === "passed" ? (
-                  <CheckCircle2 className="h-3.5 w-3.5 text-success" />
-                ) : s.status === "skipped" ? (
-                  <MinusCircle className="h-3.5 w-3.5 text-muted-foreground" />
-                ) : (
-                  <XCircle className="h-3.5 w-3.5 text-destructive" />
-                )}
-                <span className="text-foreground">{s.name ?? `用例 #${s.case_id ?? ""}`}</span>
-                <span className="ml-auto font-mono text-caption text-muted-foreground">
-                  {s.status}
-                </span>
-              </div>
-            ))}
+        {previewImage ? (
+          <div className="flex max-h-[72vh] items-center justify-center overflow-auto rounded-lg bg-black/90 p-3">
+            <img
+              src={previewImage}
+              alt="放大的执行截图"
+              className="max-h-[68vh] max-w-full object-contain"
+            />
           </div>
-        </div>
+        ) : null}
       </Modal>
+
     </div>
   );
 }

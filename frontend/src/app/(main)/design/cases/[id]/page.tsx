@@ -9,22 +9,12 @@ import {
   parseCase,
   serializeCase,
   type CaseDraft,
-  type Assertion,
 } from "@/components/case-editor/types";
-import { RequestTab } from "@/components/case-editor/RequestTab";
-import { AssertionsTab } from "@/components/case-editor/AssertionsTab";
-import { ExtractorsTab } from "@/components/case-editor/ExtractorsTab";
 import { PreconditionTab } from "@/components/case-editor/PreconditionTab";
+import { PostconditionTab } from "@/components/case-editor/PostconditionTab";
+import { ApiStepsTab } from "@/components/case-editor/ApiStepsTab";
 import { UiStepsTab } from "@/components/case-editor/UiStepsTab";
-
-/** 纯数字字符串转 number，供后端严格比较（如 status_code == 200）。 */
-function normalizeAssertions(list: Assertion[]): Assertion[] {
-  return list.map((a) => {
-    const raw = String(a.expected ?? "").trim();
-    const isNumeric = raw !== "" && !Number.isNaN(Number(raw));
-    return { ...a, expected: isNumeric ? Number(raw) : a.expected };
-  });
-}
+import { CodeEditor } from "@/components/case-editor/CodeEditor";
 
 export default function CaseDetailPage() {
   const params = useParams();
@@ -36,7 +26,7 @@ export default function CaseDetailPage() {
   const [draft, setDraft] = useState<CaseDraft | null>(null);
   const { data: dbConns } = useDBConnections(draft?.project_id ?? null);
   const [dirty, setDirty] = useState(false);
-  const [tab, setTab] = useState("request");
+  const [tab, setTab] = useState("steps");
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
 
@@ -61,6 +51,22 @@ export default function CaseDetailPage() {
     setDirty(true);
   }
 
+  function changeCaseType(caseType: string) {
+    if (!draft || caseType === draft.case_type) return;
+    const hasSteps = draft.api_steps.length > 0 || draft.ui_steps.length > 0;
+    if (hasSteps && !confirm("切换自动化类型会清空当前步骤，是否继续？")) return;
+    patch({
+      case_type: caseType,
+      api_steps: [],
+      ui_steps: [],
+      script_source: "",
+      method: "GET",
+      url: caseType === "ui" ? draft.url : "",
+      request: { headers: {}, params: {}, body: "" },
+    });
+    setTab("steps");
+  }
+
   function goBack() {
     if (dirty && !confirm("有未保存的修改，确认离开？")) return;
     router.push("/design/cases");
@@ -71,10 +77,7 @@ export default function CaseDetailPage() {
     setSaving(true);
     setSaveError("");
     try {
-      const payload = serializeCase({
-        ...draft,
-        assertions: normalizeAssertions(draft.assertions),
-      });
+      const payload = serializeCase(draft);
       await updateCase(draft.id, payload);
       setDirty(false);
     } catch (e) {
@@ -106,11 +109,12 @@ export default function CaseDetailPage() {
   }
 
   const tabs = [
-    { key: "request", label: "请求" },
-    { key: "assertions", label: "断言" },
-    { key: "extractors", label: "提取器" },
+    { key: "steps", label: draft.case_type === "api" ? "接口步骤" : "UI 步骤" },
+    ...(draft.case_type === "ui" && draft.script_source
+      ? [{ key: "recorded-script", label: "录制脚本" }]
+      : []),
     { key: "precondition", label: "前置条件" },
-    ...(draft.case_type === "ui" ? [{ key: "ui_steps", label: "UI 步骤" }] : []),
+    { key: "postcondition", label: "后置处理" },
   ];
 
   return (
@@ -144,39 +148,25 @@ export default function CaseDetailPage() {
         </p>
       )}
 
-      {/* 方法 + URL + 目标数据库 */}
+      {/* 请求方法和 URL 属于步骤；这里仅保留用例类型与运行级设置。 */}
       <Card className="space-y-2 p-3">
         <div className="flex items-center gap-2">
           <Select
-            className="w-28"
-            value={draft.method}
-            onChange={(e) => patch({ method: e.target.value })}
-          >
-            <option>GET</option>
-            <option>POST</option>
-            <option>PUT</option>
-            <option>DELETE</option>
-            <option>PATCH</option>
-          </Select>
-          <Input
-            className="flex-1 font-mono"
-            placeholder="/api/xxx"
-            value={draft.url}
-            onChange={(e) => patch({ url: e.target.value })}
-          />
-          <Select
-            className="w-24"
+            className="w-32"
             value={draft.case_type}
-            onChange={(e) => patch({ case_type: e.target.value })}
+            onChange={(e) => changeCaseType(e.target.value)}
           >
-            <option value="api">API</option>
-            <option value="ui">UI</option>
+            <option value="api">接口自动化</option>
+            <option value="ui">UI 自动化</option>
           </Select>
+          <span className="text-small text-muted-foreground">
+            {draft.case_type === "api" ? `${draft.api_steps.length} 个接口步骤` : `${draft.ui_steps.length} 个 UI 步骤`}
+          </span>
         </div>
 
-        {draft.case_type === "api" && (
+        {draft.case_type === "api" ? (
           <div className="flex items-center gap-2">
-            <span className="shrink-0 text-small text-muted-foreground">目标数据库</span>
+            <span className="shrink-0 text-small text-muted-foreground">数据库断言连接</span>
             <Select
               className="w-52"
               value={String(draft.db_conn_id ?? "")}
@@ -186,16 +176,24 @@ export default function CaseDetailPage() {
                 })
               }
             >
-              <option value="">不绑定（数据库断言将无法执行）</option>
+              <option value="">不绑定</option>
               {dbConns?.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}（{c.dialect}）
                 </option>
               ))}
             </Select>
-            <span className="truncate text-caption text-faint-foreground">
-              仅供"数据库断言"使用，连接凭据由后端在执行时解密拼接
-            </span>
+            <span className="truncate text-caption text-faint-foreground">仅供步骤中的数据库断言使用</span>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2">
+            <span className="shrink-0 text-small text-muted-foreground">起始地址</span>
+            <Input
+              className="flex-1 font-mono"
+              placeholder="https://example.com/login 或 /login"
+              value={draft.url}
+              onChange={(e) => patch({ url: e.target.value })}
+            />
           </div>
         )}
       </Card>
@@ -204,30 +202,38 @@ export default function CaseDetailPage() {
       <Card className="p-4">
         <Tabs tabs={tabs} active={tab} onChange={setTab} />
         <div className="pt-5">
-          {tab === "request" && (
-            <RequestTab value={draft.request} onChange={(request) => patch({ request })} />
-          )}
-          {tab === "assertions" && (
-            <AssertionsTab
-              value={draft.assertions}
-              onChange={(assertions) => patch({ assertions })}
+          {tab === "steps" && draft.case_type === "api" && (
+            <ApiStepsTab
+              value={draft.api_steps}
+              onChange={(api_steps) => patch({ api_steps })}
+              projectId={draft.project_id}
             />
           )}
-          {tab === "extractors" && (
-            <ExtractorsTab
-              value={draft.extractors}
-              onChange={(extractors) => patch({ extractors })}
-            />
-          )}
-          {tab === "precondition" && (
-            <PreconditionTab draft={draft} onChange={patch} projectId={draft.project_id} />
-          )}
-          {tab === "ui_steps" && draft.case_type === "ui" && (
+          {tab === "steps" && draft.case_type === "ui" && (
             <UiStepsTab
               value={draft.ui_steps}
               onChange={(ui_steps) => patch({ ui_steps })}
               projectId={draft.project_id}
             />
+          )}
+          {tab === "recorded-script" && draft.case_type === "ui" && (
+            <div className="space-y-3">
+              <p className="text-small text-muted-foreground">
+                该脚本由 Playwright codegen 生成，执行时由 pytest-playwright 原生运行；可继续编辑并使用 pytest fixture、parametrize 与 expect。
+              </p>
+              <CodeEditor
+                value={draft.script_source}
+                onChange={(script_source) => patch({ script_source })}
+                language="python"
+                height="460px"
+              />
+            </div>
+          )}
+          {tab === "precondition" && (
+            <PreconditionTab draft={draft} onChange={patch} projectId={draft.project_id} />
+          )}
+          {tab === "postcondition" && (
+            <PostconditionTab draft={draft} onChange={patch} projectId={draft.project_id} />
           )}
         </div>
       </Card>

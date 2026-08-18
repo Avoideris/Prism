@@ -1,7 +1,17 @@
 "use client";
 
 import { useState } from "react";
-import { Plus, Trash2, Send, Mail, MessageSquare, Loader2, CheckCircle2, XCircle } from "lucide-react";
+import {
+  Plus,
+  Trash2,
+  Send,
+  Mail,
+  MessageSquare,
+  Loader2,
+  CheckCircle2,
+  XCircle,
+  Pencil,
+} from "lucide-react";
 import {
   PageHeader,
   Button,
@@ -16,6 +26,7 @@ import {
 import {
   useNotifyConfigs,
   createNotify,
+  updateNotify,
   deleteNotify,
   testNotify,
   type NotifyItem,
@@ -25,36 +36,106 @@ const CHANNELS = [
   { value: "email", label: "邮箱 (SMTP)", icon: Mail },
   { value: "dingtalk", label: "钉钉机器人", icon: MessageSquare },
   { value: "feishu", label: "飞书机器人", icon: MessageSquare },
+  { value: "other", label: "其它方式", icon: MessageSquare },
 ];
+
+// 渠道回显名：已知渠道用 label，未知渠道（自定义 channel）直接用原值。
+function channelLabel(value: string): string {
+  return CHANNELS.find((c) => c.value === value)?.label ?? value;
+}
+
+const EMPTY_FORM = {
+  name: "",
+  host: "",
+  port: 465,
+  username: "",
+  password: "",
+  to: "",
+  webhook: "",
+  secret: "",
+};
 
 export default function NotificationsPage() {
   const { data: configs, isLoading } = useNotifyConfigs();
   const [open, setOpen] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [hasSecret, setHasSecret] = useState(false);
   const [channel, setChannel] = useState("email");
+  const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState<number | null>(null);
+  const [toggling, setToggling] = useState<number | null>(null);
   const [testMsg, setTestMsg] = useState<Record<number, { ok: boolean; msg: string }>>({});
 
-  const [form, setForm] = useState({
-    name: "",
-    host: "",
-    port: 465,
-    username: "",
-    password: "",
-    to: "",
-    webhook: "",
-    secret: "",
-  });
+  const [form, setForm] = useState(EMPTY_FORM);
+  // 「其它方式」时用户自定义的渠道标识（如 wecom / http），存入 NotifyConfig.channel
+  const [customChannel, setCustomChannel] = useState("");
 
-  async function handleCreate() {
-    if (!form.name.trim()) return;
+  function openCreate() {
+    setEditingId(null);
+    setHasSecret(false);
+    setChannel("email");
+    setCustomChannel("");
+    setForm(EMPTY_FORM);
+    setOpen(true);
+  }
+
+  function openEdit(n: NotifyItem) {
+    const cfg = n.config as Record<string, unknown>;
+    const known = CHANNELS.some((c) => c.value === n.channel && c.value !== "other");
+    setEditingId(n.id);
+    setHasSecret(Boolean(cfg.has_secret));
+    setChannel(known ? n.channel : "other");
+    setCustomChannel(known ? "" : n.channel);
+    setForm({
+      name: n.name,
+      host: (cfg.host as string) ?? "",
+      port: Number(cfg.port ?? 465) || 465,
+      username: (cfg.username as string) ?? "",
+      password: "", // 后端已脱敏，留空表示不修改
+      to: (cfg.to as string) ?? "",
+      webhook: (cfg.webhook as string) ?? "",
+      secret: "",
+    });
+    setOpen(true);
+  }
+
+  async function handleSubmit() {
+    if (!form.name.trim() || saving) return;
+    // 渠道：选「其它方式」时用用户填的自定义标识，否则用预设渠道值
+    const finalChannel = channel === "other" ? (customChannel.trim() || "other") : channel;
     const config =
       channel === "email"
         ? { host: form.host, port: form.port, username: form.username, password: form.password, to: form.to }
         : { webhook: form.webhook, secret: form.secret };
 
-    await createNotify({ name: form.name, channel, config });
-    setOpen(false);
-    setForm({ name: "", host: "", port: 465, username: "", password: "", to: "", webhook: "", secret: "" });
+    setSaving(true);
+    try {
+      if (editingId) {
+        // 密码/密钥留空时后端保留原值，不会被清空
+        await updateNotify(editingId, { name: form.name, channel: finalChannel, config });
+      } else {
+        await createNotify({ name: form.name, channel: finalChannel, config });
+      }
+      setOpen(false);
+      setEditingId(null);
+      setForm(EMPTY_FORM);
+      setCustomChannel("");
+    } catch (e) {
+      alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleToggle(n: NotifyItem) {
+    setToggling(n.id);
+    try {
+      await updateNotify(n.id, { enabled: !n.enabled });
+    } catch (e) {
+      alert("切换失败：" + (e instanceof Error ? e.message : "未知错误"));
+    } finally {
+      setToggling(null);
+    }
   }
 
   async function handleTest(id: number) {
@@ -78,7 +159,7 @@ export default function NotificationsPage() {
       title: "配置名称",
       render: (n) => {
         const ch = CHANNELS.find((c) => c.value === n.channel);
-        const Icon = ch?.icon ?? Mail;
+        const Icon = ch?.icon ?? MessageSquare;
         return (
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-md bg-muted text-foreground">
@@ -94,7 +175,7 @@ export default function NotificationsPage() {
       title: "渠道",
       render: (n) => (
         <span className="inline-flex rounded bg-muted px-2 py-0.5 text-small font-medium text-muted-foreground">
-          {CHANNELS.find((c) => c.value === n.channel)?.label ?? n.channel}
+          {channelLabel(n.channel)}
         </span>
       ),
     },
@@ -114,17 +195,24 @@ export default function NotificationsPage() {
     {
       key: "enabled",
       title: "状态",
-      width: "80px",
-      render: (n) =>
-        n.enabled ? (
-          <span className="inline-flex rounded bg-success/10 px-2 py-0.5 text-small font-medium text-success">
-            启用
-          </span>
-        ) : (
-          <span className="inline-flex rounded bg-muted px-2 py-0.5 text-small text-muted-foreground">
-            禁用
-          </span>
-        ),
+      width: "88px",
+      render: (n) => (
+        // 点击即启停（PUT /notify/{id}）
+        <button
+          onClick={() => handleToggle(n)}
+          disabled={toggling === n.id}
+          title={n.enabled ? "点击禁用" : "点击启用"}
+          className={
+            "inline-flex items-center gap-1 rounded px-2 py-0.5 text-small font-medium transition-colors disabled:opacity-50 " +
+            (n.enabled
+              ? "bg-success/10 text-success hover:bg-success/20"
+              : "bg-muted text-muted-foreground hover:bg-muted/70")
+          }
+        >
+          {toggling === n.id && <Loader2 className="h-3 w-3 animate-spin" />}
+          {n.enabled ? "启用" : "禁用"}
+        </button>
+      ),
     },
     {
       key: "testResult",
@@ -149,12 +237,16 @@ export default function NotificationsPage() {
     {
       key: "actions",
       title: "操作",
-      width: "150px",
+      width: "200px",
       render: (n) => (
         <div className="flex gap-1.5">
           <Button size="sm" variant="default" onClick={() => handleTest(n.id)} disabled={testing === n.id}>
             {testing === n.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
             测试
+          </Button>
+          <Button size="sm" variant="default" onClick={() => openEdit(n)}>
+            <Pencil className="h-3.5 w-3.5" />
+            编辑
           </Button>
           <Button size="sm" variant="ghost" onClick={() => deleteNotify(n.id)}>
             <Trash2 className="h-3.5 w-3.5 text-destructive" />
@@ -171,7 +263,7 @@ export default function NotificationsPage() {
         title="通知配置"
         description="配置测试结果通知渠道，支持邮箱、钉钉、飞书"
         actions={
-          <Button onClick={() => setOpen(true)}>
+          <Button onClick={openCreate}>
             <Plus className="h-4 w-4" /> 新建通知
           </Button>
         }
@@ -183,7 +275,7 @@ export default function NotificationsPage() {
         <EmptyState
           title="还没有通知配置"
           action={
-            <Button onClick={() => setOpen(true)}>
+            <Button onClick={openCreate}>
               <Plus className="h-4 w-4" /> 新建通知
             </Button>
           }
@@ -195,13 +287,15 @@ export default function NotificationsPage() {
       <Modal
         open={open}
         onClose={() => setOpen(false)}
-        title="新建通知配置"
+        title={editingId ? "编辑通知配置" : "新建通知配置"}
         footer={
           <>
             <Button variant="default" onClick={() => setOpen(false)}>
               取消
             </Button>
-            <Button onClick={handleCreate}>保存</Button>
+            <Button onClick={handleSubmit} disabled={saving || !form.name.trim()}>
+              {saving ? "保存中…" : "保存"}
+            </Button>
           </>
         }
       >
@@ -225,6 +319,21 @@ export default function NotificationsPage() {
               ))}
             </Select>
           </div>
+
+          {channel === "other" && (
+            <div>
+              <label className="mb-1.5 block text-small text-muted-foreground">渠道标识</label>
+              <Input
+                className="w-full"
+                value={customChannel}
+                onChange={(e) => setCustomChannel(e.target.value)}
+                placeholder="如 wecom、http、自建 webhook 类型名"
+              />
+              <p className="mt-1.5 text-caption text-faint-foreground">
+                该标识将存为渠道名。「等其它方式」按可扩展理解；后端暂未实现未知渠道的发送逻辑，配置可保存、列表可展示。
+              </p>
+            </div>
+          )}
 
           {channel === "email" ? (
             <>
@@ -263,6 +372,7 @@ export default function NotificationsPage() {
                   className="w-full"
                   value={form.password}
                   onChange={(e) => setForm({ ...form, password: e.target.value })}
+                  placeholder={editingId && hasSecret ? "留空表示保持原密码不变" : ""}
                 />
               </div>
               <div>
@@ -291,6 +401,7 @@ export default function NotificationsPage() {
                   className="w-full"
                   value={form.secret}
                   onChange={(e) => setForm({ ...form, secret: e.target.value })}
+                  placeholder={editingId && hasSecret ? "留空表示保持原密钥不变" : ""}
                 />
               </div>
             </>
