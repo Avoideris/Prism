@@ -9,6 +9,8 @@
 import asyncio
 import json
 import os
+import secrets
+from pathlib import Path
 
 from sqlalchemy import select
 
@@ -161,11 +163,56 @@ async def _bootstrap_defaults(db) -> None:
     """启动期幂等自举：默认菜单 + 默认 admin。不含示例数据。
 
     供 lifespan 调用，保证全新部署开箱即可登录 + 动态菜单生效。
-    admin 初始密码优先取 ADMIN_INIT_PASSWORD 环境变量，否则用固定默认值 admin123，
-    避免随机密码"开箱不能登录"的问题；超管首次登录后可自行改密。
+    admin 初始密码取 ADMIN_INIT_PASSWORD 环境变量；未配置则随机生成一次，
+    打到启动日志并写入 .secrets/admin_init_password（见 _seed_admin）。
+    这里**不留固定默认值**：曾经的 admin123 兜底等于给任何知道本项目的人一把超管钥匙。
     """
     await _seed_admin(db)
     await _seed_menus(db)
+
+
+def _admin_password_path() -> Path:
+    """随机初始密码的落盘位置：与 docker-entrypoint.sh 写 SECRET_KEY 的目录一致。
+
+    容器里 SECRET_KEY_FILE 默认 /app/backend/.secrets/secret_key，且该目录被 compose
+    bind mount 到宿主 backend/.secrets/ —— 密码跟着密钥放，运维只需要盯一个目录，
+    也不会因为容器重建而丢。本机直接跑时退回 <backend>/.secrets/。
+    """
+    key_file = os.getenv("SECRET_KEY_FILE", "").strip()
+    base = (
+        Path(key_file).parent
+        if key_file
+        else Path(__file__).resolve().parent.parent / ".secrets"
+    )
+    return base / "admin_init_password"
+
+
+def _announce_generated_password(pwd: str) -> None:
+    """把随机初始密码同时送到日志与密码文件；写不进只警告，不阻断建号。
+
+    两个出口都要有：只写文件的话，容器里 `docker compose up -d` 的人看不到；
+    只打日志的话，日志一轮转就永久丢失，而这时库里已经有一个谁也登不进的 admin。
+    """
+    path = _admin_password_path()
+    written = False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # 0o600：这个文件等价于一把超管钥匙，别让同机其他用户读到。
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(pwd + "\n")
+        written = True
+    except OSError as e:  # noqa: BLE001 —— 落盘失败不该让全新部署起不来
+        print(f"[warn] 初始密码写不进 {path}：{e}")
+
+    print("=" * 70)
+    print("[ok] 已创建默认超管 admin。未配置 ADMIN_INIT_PASSWORD，初始密码随机生成：")
+    print(f"         {pwd}")
+    if written:
+        print(f"     已写入 {path}（权限 600）。登录后请立即改密，然后删掉该文件。")
+    else:
+        print("     未能写入文件，上面这一行是唯一副本，现在就抄走。")
+    print("=" * 70)
 
 
 async def _seed_admin(db) -> None:
@@ -173,7 +220,12 @@ async def _seed_admin(db) -> None:
     admin = await db.scalar(select(User).where(User.username == "admin"))
     if admin:
         return
-    init_pwd = os.getenv("ADMIN_INIT_PASSWORD", "").strip() or "admin123"
+    init_pwd = os.getenv("ADMIN_INIT_PASSWORD", "").strip()
+    generated = not init_pwd
+    if generated:
+        # 不再用固定默认值兜底：admin123 是个公开值，等于把超管账号挂在网上。
+        # 随机值仍保证"零配置也能开箱登录"，代价只是取一次密码。
+        init_pwd = secrets.token_urlsafe(12)
     db.add(
         User(
             username="admin",
@@ -185,7 +237,10 @@ async def _seed_admin(db) -> None:
         )
     )
     await db.flush()
-    print("[ok] created default admin (username=admin, password from ADMIN_INIT_PASSWORD or admin123)")
+    if generated:
+        _announce_generated_password(init_pwd)
+    else:
+        print("[ok] created default admin (username=admin, password from ADMIN_INIT_PASSWORD)")
 
 
 async def _seed_demo_data(db) -> None:

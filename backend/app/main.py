@@ -144,7 +144,7 @@ async def lifespan(app: FastAPI):
         await conn.run_sync(_heal_missing_columns)
         # 补列之后紧接着回填向量来源：新列默认 NULL，NULL 会被判成"来源不明需重算"
         await conn.run_sync(_backfill_chunk_embedding_provenance)
-    # 幂等自举默认菜单 + 默认 admin（admin 密码取 ADMIN_INIT_PASSWORD 或 admin123）
+    # 幂等自举默认菜单 + 默认 admin（密码取 ADMIN_INIT_PASSWORD，留空则随机生成）
     from app.database import async_session_maker
     from app.seed import _bootstrap_defaults
 
