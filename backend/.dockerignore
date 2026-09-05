@@ -1,0 +1,44 @@
+# Prism 后端构建上下文排除表。
+# 目的有两个：镜像别塞用户数据，构建缓存别被这些天天变的目录打穿。
+
+# 虚拟环境与字节码
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 本机密钥与配置：容器里靠环境变量注入，绝不打进镜像
+.env
+.env.*
+!.env.example
+# 入口脚本自动生成的 SECRET_KEY（运行期由 compose bind mount 注入，绝不进镜像层）
+.secrets/
+
+# 数据库文件（含 WAL/SHM 副本）。切 MySQL 后不需要；仍要用 SQLite 就走卷挂载
+*.db
+*.db-wal
+*.db-shm
+
+# 用户数据与产物：compose 里用 bind mount 挂宿主目录，不进镜像
+uploads/
+reports_output/
+allure_reports/
+allure-results/
+logs/
+shots_captcha/
+
+# 死资产：全仓零引用的 40MB+ JRE 压缩包，不要打进镜像
+runtime/
+
+# 测试与工具缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+.coverage.*
+
+# 容器化自身的文件
+Dockerfile
+.dockerignore

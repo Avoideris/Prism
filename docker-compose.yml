@@ -1,0 +1,249 @@
+# Prism 单机编排：MySQL 8 + 后端 + 前端。
+#
+# ============================================================================
+#   零配置启动：不需要 cp .env、不需要填任何东西，直接一行
+#
+#       docker compose up -d
+#
+#   首次会自动构建镜像（后端约 5~15 分钟，视网络与是否装 Chromium 而定），
+#   然后打开 http://localhost:3066 ，用 admin / admin123 登录。
+# ============================================================================
+#
+# 密钥从哪来（没有把密钥写死在这个文件里）
+#   SECRET_KEY 留空时，由后端入口脚本随机生成一次并存到 backend/.secrets/secret_key，
+#   之后每次启动复用同一个。所以你不用手填，仓库里也不存在"人人可见的默认密钥"。
+#   它同时用于签发登录令牌和加密库内保存的 API Key / 被测库密码，因此：
+#     ⚠ 不要删 backend/.secrets/secret_key —— 删了等于换密钥，
+#       库里已加密的 llm_configs.api_key 和被测库密码全部解不开，只能在界面上重填一遍。
+#     ⚠ 从本机迁到容器：把 backend/.env 里现在那个 SECRET_KEY 抄进根目录 .env，
+#       否则现有加密数据同样解不开。
+#
+# ⚠ 剩下两处仍是开发用弱口令：MySQL（atp / prism_dev_atp）和 admin（admin123）。
+#   所以所有端口默认**只绑 127.0.0.1**，只有本机能连。
+#
+#   放到服务器给人访问（CentOS 等）：先在服务器上跑一次
+#       bash scripts/gen-server-env.sh
+#   它会生成强 SECRET_KEY / MySQL 口令 / admin 口令 / VNC 口令写进 .env，
+#   并打印 firewalld 只放行你自己 IP 的命令；再在 .env 里加 BIND_HOST=0.0.0.0。
+#   只有前端 3066 会跟着 BIND_HOST 对外，MySQL 3306 与后端 3088 永远只绑回环
+#   （原因写在各自的 ports 注释里）；服务器录制的 6080 默认整行注释掉。
+#
+# ⚠ 基础镜像走的是国内镜像站（实测本机直连 registry-1.docker.io 不通）
+#   IMAGE_PREFIX 默认 docker.m.daocloud.io/library/ ——它是 Docker Hub 的
+#   拉取缓存代理，不是重新打包的镜像。如果你的 Docker 能直连官方，
+#   在根目录 .env 里写一行 IMAGE_PREFIX= （留空）即可改回官方源，
+#   或者在 Docker Desktop 的 registry-mirrors 里配镜像站、这里同样留空。
+#
+# ----------------------------------------------------------------------------
+# 要 Redis 背板（只有多实例或想让 SSE 跨进程时才需要）：
+#   docker compose --profile redis up -d
+#
+# 存量 SQLite 数据搬进 MySQL：
+#   docker compose up -d mysql
+#   python scripts/sqlite_to_mysql.py --orphans-only                       # 先体检源库
+#   docker compose run --rm backend alembic upgrade head                   # 建表
+#   python scripts/sqlite_to_mysql.py --mysql "mysql+pymysql://atp:prism_dev_atp@127.0.0.1:3306/atp?charset=utf8mb4"
+#   同上加 --apply 才真写
+
+services:
+  mysql:
+    image: ${IMAGE_PREFIX-docker.m.daocloud.io/library/}mysql:8.0
+    restart: unless-stopped
+    # 字符集必须在服务端就定死 utf8mb4：DATABASE_URL 里的 ?charset=utf8mb4
+    # 只管连接层，建库/建表的默认字符集要靠这里。
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-authentication-plugin=caching_sha2_password
+    environment:
+      # 这四项只在 mysql-data 卷首次初始化时生效。改了口令要连卷一起删才认：
+      #   docker compose down -v && docker compose up -d
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-prism_dev_root}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-atp}
+      MYSQL_USER: ${MYSQL_USER:-atp}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-prism_dev_atp}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    ports:
+      # MySQL **故意不跟 BIND_HOST**：它写死 127.0.0.1，永远只给宿主机自己用
+      # （跑迁移脚本、临时 mysql 客户端排查）。数据库不该因为要开前端就跟着对外。
+      - "127.0.0.1:${MYSQL_HOST_PORT:-3306}:3306"
+    healthcheck:
+      # 故意不用 mysqladmin ping：它在认证失败时也可能回 "mysqld is alive"。
+      # 这里真跑一条查询，确认「库建好了 + 业务账号能登 + 能查」三件事同时成立，
+      # 否则后端会在 MySQL 首次初始化（建库建用户）没完成时就去连。
+      test:
+        - CMD
+        - mysql
+        - -h127.0.0.1
+        - -u${MYSQL_USER:-atp}
+        - -p${MYSQL_PASSWORD:-prism_dev_atp}
+        - -e
+        - SELECT 1
+        - ${MYSQL_DATABASE:-atp}
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  backend:
+    build:
+      context: ./backend
+      args:
+        IMAGE_PREFIX: ${IMAGE_PREFIX-docker.m.daocloud.io/library/}
+        # 实测本机直连 pypi.org 会卡死超时，清华源 1.2s 通，所以默认走清华。
+        # 在国外网络下想换回官方：根目录 .env 里写 PIP_INDEX_URL=https://pypi.org/simple
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+        # UI 用例执行需要 Chromium。构建慢或下载失败就设 WITH_CHROMIUM=false，
+        # 其它功能全都正常，只有 UI 用例会诚实报 skipped。
+        WITH_CHROMIUM: ${WITH_CHROMIUM:-true}
+        # Chromium 内核下载源。留空 = playwright 官方 CDN（实测 19.7 MB/s，够快）。
+        # 官方抽风时换镜像（已核对 1.42.0/rev1105 的文件都在）：
+        #   PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright
+        PLAYWRIGHT_DOWNLOAD_HOST: "${PLAYWRIGHT_DOWNLOAD_HOST:-}"
+        # 这三个在 Linux 上不一定有现成 wheel，代码对它们全是探测式降级，默认不装
+        WITH_OCR: ${WITH_OCR:-false}
+        WITH_QUICKJS: ${WITH_QUICKJS:-false}
+        WITH_DAMENG: ${WITH_DAMENG:-false}
+        # 【服务器录制】才需要的 Xvfb + x11vnc + noVNC + 中文字体（约几十 MB）。
+        # 默认 false：录制现在走「我的电脑」——浏览器开在用户自己机器上，脚本回传给平台，
+        # 服务器一侧不需要图形环境（见 app/services/local_recording.py）。
+        # UI 用例**执行**不受影响：那条路是 headless，靠上面的 WITH_CHROMIUM。
+        # 想要隔着网页操作服务器上的浏览器，就把这个和 ENABLE_RECORDER_VNC 一起设 true。
+        WITH_RECORDER_VNC: ${WITH_RECORDER_VNC:-false}
+    restart: unless-stopped
+    # 用 tini 当 PID 1 回收僵尸进程。这个项目确实需要：浏览器录制是
+    # `python -m playwright codegen` → node driver → chrome 三层子进程，
+    # 没有 init 的话退出的孙进程会一直挂成 <defunct> 攒在容器里。
+    init: true
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      # 留空即可：入口脚本会随机生成一次并存到 backend/.secrets/secret_key 复用。
+      # 后端对 SECRET_KEY 是 fail-fast 校验（拒弱值、要求 ≥32 字符），所以别手写短口令。
+      # 要沿用本机现有数据的加密：把 backend/.env 里那个值抄进根目录 .env。
+      SECRET_KEY: "${SECRET_KEY:-}"
+      # 主机名必须是 mysql（compose 服务名），不是 localhost
+      DATABASE_URL: mysql+aiomysql://${MYSQL_USER:-atp}:${MYSQL_PASSWORD:-prism_dev_atp}@mysql:3306/${MYSQL_DATABASE:-atp}?charset=utf8mb4
+      # 浏览器实际访问的源。类型是 list[str]，pydantic-settings 要求 JSON 数组字面量，
+      # 逗号分隔的裸串会解析失败。
+      CORS_ORIGINS: '${CORS_ORIGINS:-["http://localhost:3066","http://127.0.0.1:3066"]}'
+      # ---- 常改 ----
+      DEBUG: ${DEBUG:-false}
+      TZ: ${TZ:-Asia/Shanghai}
+      ADMIN_INIT_PASSWORD: ${ADMIN_INIT_PASSWORD:-admin123}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-20}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-1440}
+      MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-100}
+      # ---- 可选 ----
+      # 下面这些都用引号包成显式空串，不能写成裸的 ${VAR:-}：
+      # YAML 里 `KEY:` 后面什么都没有会被解析成 null，而 compose 对 null 的处理是
+      # "回去查宿主机环境变量"，等于这一项没设。对 REDIS_URL 来说差别是实的：
+      # settings 里它的默认值是 redis://localhost:6379/0，没显式置空的话后端会在容器里
+      # 反复去连一个不存在的本地 6379。显式给空串才会走进程内总线（代码显式支持空值）。
+      REDIS_URL: "${REDIS_URL:-}"
+      # 容器里没有 Windows 注册表代理，除非显式给了 HTTP_PROXY/HTTPS_PROXY，留空即可
+      PROXY_BYPASS_HOSTS: "${PROXY_BYPASS_HOSTS:-}"
+      # 平台级 LLM 兜底（界面上配的大模型配置优先）。base_url 保持与 settings 同默认值，
+      # 置空会让后端拼出不合法的地址。
+      DEFAULT_LLM_PROVIDER: "${DEFAULT_LLM_PROVIDER:-openai}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      OPENAI_BASE_URL: "${OPENAI_BASE_URL:-https://api.openai.com/v1}"
+      GITHUB_MIRROR: "${GITHUB_MIRROR:-}"
+      PRE_SCRIPT_HTTP_ALLOWLIST: "${PRE_SCRIPT_HTTP_ALLOWLIST:-}"
+      # ── 服务器录制（Xvfb + noVNC）默认关 ──────────────────────────────────
+      # 录制默认走「我的电脑」：浏览器开在用户自己机器上，客户端脚本把 codegen 产物
+      # 回传给平台，服务器不需要 X server，也没有 VNC 的延迟和输入法问题。
+      # 想改回「隔着网页操作服务器上的浏览器」：这里和构建参数 WITH_RECORDER_VNC 一起
+      # 设 true，再放开下面 ports 里 6080 那行，然后 docker compose build backend。
+      # 只开这一个不够 —— 镜像里得先有 Xvfb，否则入口脚本只会打印一句找不到。
+      ENABLE_RECORDER_VNC: "${ENABLE_RECORDER_VNC:-false}"
+      # 留空 = 首次启动随机生成 8 位并存进 backend/.secrets/vnc_password。
+      # VNC 协议只认前 8 个字符，写更长的没用。
+      VNC_PASSWORD: "${VNC_PASSWORD:-}"
+      # 虚拟屏幕分辨率。录制窗口比它大就会有一部分点不到，别设太小。
+      RECORDER_SCREEN: "${RECORDER_SCREEN:-1920x1080x24}"
+      RECORDER_VNC_PORT: "${RECORDER_VNC_PORT:-6080}"
+      # 提醒：ADMIN_INIT_PASSWORD / GITHUB_MIRROR / PRE_SCRIPT_HTTP_ALLOWLIST 这三个
+      # 是代码里直接 os.environ 读的，不走 pydantic settings。写在 backend/.env 里对它们
+      # 无效（.env 只进 settings、不进 os.environ），只有像这里这样作为真正的容器环境
+      # 变量注入才生效 —— 容器化在这一点上反而比本机 .env 更可靠。
+    volumes:
+      # 用 bind mount 而不是命名卷：宿主机上能直接看到上传的文件、装好的技能和报告，
+      # 也不用担心命名卷"首次创建才从镜像拷内容"的语义。
+      # 注意 uploads/skills 里是技能源码（产品数据），别当缓存删。
+      #
+      # 结尾的 :z 是给 CentOS / RHEL 这类 SELinux enforcing 的系统用的：
+      # 不加的话容器进程写 bind mount 会被 SELinux 拦成 Permission denied
+      # （AVC denied，dmesg 里能看到），表现是上传和报告全部写不进去。
+      # :z 让 docker 把这几个目录重打成容器可共享的标签。
+      # Windows / Docker Desktop 上这个后缀被忽略，加了无副作用。
+      - ./backend/uploads:/app/backend/uploads:z
+      - ./backend/reports_output:/app/backend/reports_output:z
+      # 自动生成的 SECRET_KEY 存在这里。必须持久化：这个目录一丢，
+      # 下次启动就会生成新密钥，库里已加密的 API Key 全部解不开。
+      - ./backend/.secrets:/app/backend/.secrets:z
+    ports:
+      # 后端 3088 **故意不跟 BIND_HOST**，永远只绑回环。两个理由：
+      #   1. /api/v1/ci/trigger 只校验 X-CI-Token 头、没有登录态保护（CI Webhook
+      #      的正常设计），单独暴露它风险最高；
+      #   2. 浏览器根本不直接连 3088 —— 前端页面里的请求全是相对路径 /api/v1，
+      #      由前端容器内的 Next.js rewrites 转发到内网 http://backend:3088。
+      #      也就是说只开 3066 就够用，开 3088 只会多一个攻击面。
+      # 真要单独调后端接口，用 ssh -L 3088:127.0.0.1:3088 隧道，别改这行。
+      - "127.0.0.1:${BACKEND_HOST_PORT:-3088}:3088"
+      # 服务器录制的 noVNC 网页。默认注释掉：录制走「我的电脑」，容器里既没有
+      # Xvfb 也没起 noVNC（WITH_RECORDER_VNC / ENABLE_RECORDER_VNC 都是 false），
+      # 映射出来只是个连不上的端口。
+      # 要用服务器录制：打开那两个开关、build backend，再放开下面这行。
+      # 放开前先想清楚 —— 它等于"任何能访问这个端口的人都能操作服务器上的一个浏览器"，
+      # 而认证只有 8 个字符的 VNC 口令，务必配合防火墙只放行自己的 IP。
+      # - "${BIND_HOST:-127.0.0.1}:${RECORDER_VNC_HOST_PORT:-6080}:${RECORDER_VNC_PORT:-6080}"
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        IMAGE_PREFIX: ${IMAGE_PREFIX-docker.m.daocloud.io/library/}
+        # 必须是 build arg：next.config.js 的 5 条 rewrites 会在构建时被烧进
+        # .next/routes-manifest.json（已实测：只在运行期注入是无效的）。
+        # 改这个地址之后要 docker compose build frontend，光 restart 没用。
+        NEXT_PUBLIC_API_URL: http://backend:3088
+        # 实测 registry.npmjs.org 直连可用（0.77s），所以默认不换源。
+        # 需要时：根目录 .env 写 NPM_REGISTRY=https://registry.npmmirror.com
+        NPM_REGISTRY: "${NPM_REGISTRY:-}"
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_started
+    environment:
+      # 与构建期保持一致；真正决定 rewrites 去向的是上面那个 build arg。
+      # 必须是服务名，写 127.0.0.1 会打到前端容器自己身上。
+      NEXT_PUBLIC_API_URL: http://backend:3088
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      # 这就是你要在浏览器里打开的地址。
+      # 本机：http://localhost:3066
+      # 服务器：在 .env 里写 BIND_HOST=0.0.0.0，然后 http://<服务器IP>:3066
+      #        —— 但先把口令改强、再用防火墙只放行自己的 IP，见 .env.docker.example。
+      - "${BIND_HOST:-127.0.0.1}:${FRONTEND_HOST_PORT:-3066}:3066"
+
+  # SSE 背板，可选。只有一个消费者（services/exec_stream.py），ping 不通就退回进程内总线。
+  # 单实例部署不需要它；要用就 docker compose --profile redis up -d，
+  # 并在根目录 .env 里设 REDIS_URL=redis://redis:6379/0
+  redis:
+    image: ${IMAGE_PREFIX-docker.m.daocloud.io/library/}redis:7-alpine
+    profiles: ["redis"]
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "no", "--save", ""]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  mysql-data:

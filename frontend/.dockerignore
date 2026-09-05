@@ -1,0 +1,37 @@
+# Prism 前端构建上下文排除表。
+
+# 依赖与构建产物：镜像里由 npm ci / npm run build 重新生成，
+# 拷宿主机的 node_modules 进去会因平台差异（Windows 编译的二进制）直接坏掉
+node_modules/
+.next/
+.next-prod/
+.next-*/
+out/
+
+# 本机环境文件：Next 会自动加载 .env.local，把它带进镜像会盖掉容器注入的地址
+.env
+.env.*
+!.env.example
+
+# 验证脚本产物（截图、报告），不参与运行。
+# frontend/scripts 有 15M，其中绝大部分是这些 shots_* 目录。
+.theme-shots/
+.visual-check/
+scripts/ui-verify/shots*/
+shots*/
+# 注意：这里刻意不写 *.png / *.jpg 这种全局排除。
+# public/ 下的 apple-touch-icon.png、icon-512.png、landing/hero-poster.jpg
+# 是产品资源，一旦被全局规则排掉，镜像里的 PWA 图标和落地页封面就会 404。
+playwright-report/
+test-results/
+
+# 缓存与日志
+.turbo/
+.eslintcache
+# 本机的 TS 增量编译缓存（122K），带进容器只会是过期噪音
+tsconfig.tsbuildinfo
+*.log
+
+# 容器化自身的文件
+Dockerfile
+.dockerignore
