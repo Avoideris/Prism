@@ -66,3 +66,36 @@ frontend/tsconfig.tsbuildinfo
 backend/runtime/
 # 后端 UPLOAD_DIR 相对 cwd，从仓库根启动时落在这里
 uploads/
+
+# ==== 数据库快照 / 备份（含加密后的 LLM API Key 与被测库口令，绝不入库）====
+# 上面的 *.db 匹配不到 atp_dev.db.bak-<时间戳> 这种以时间戳结尾的名字，
+# 也匹配不到 SQLite 的 -shm / -wal 边车文件，必须单独覆盖。
+*.db.bak*
+*.db-shm
+*.db-wal
+backend/.backup/
+
+# ==== 报告与截图产物 ====
+# 仓库根这份此前没有规则（只盖了 backend/reports_output/）
+reports_output/
+# 通用兜底：任何目录下新出现的 shots_* 取证截图目录
+shots_*/
+# _verify_ccswitch_import.mjs 把对照截图写在这里
+frontend/scripts/ui-verify/screens/
+
+# ==== 归档与一次性命令输出 ====
+# 旧版登录页立方体的归档 tar.gz，代码已由 git 历史保留，不必再存二进制
+.archive/
+.landing-out.txt
+
+# ==== 本机 AI / CLI 工具状态 ====
+# 注意：.claude/ 与 .superpowers/ 是有意入库的共享配置，不在此列。
+# 下面这些是纯本机会话态与缓存（.workflow/ 是 maestro 的索引与搜索缓存）。
+.pi/
+.reasonix/
+.cli-manager/
+.workflow/
+
+# ==== 与本项目无关的本机文件（如需共享请删掉对应行）====
+update-claude.bat
+新建文本文档*.js
