@@ -5,7 +5,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import get_current_user_dep
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import BadRequestError, NotFoundError
 from app.database import get_db
 from app.models.system import User
 from app.models.testdesign import Suite, SuiteItem, TestCase
@@ -46,9 +46,9 @@ class SuiteItemsIn(BaseModel):
 
 def _pick_rows(payload: "SuiteItemsIn") -> list[tuple[int, int]]:
     """把 payload 归一化为 (case_id, enabled) 有序列表。items 优先，回退 case_ids。"""
-    if payload.items:
+    if payload.items is not None:
         return [(it.case_id, 1 if it.enabled else 0) for it in payload.items]
-    if payload.case_ids:
+    if payload.case_ids is not None:
         return [(cid, 1) for cid in payload.case_ids]
     return []
 
@@ -188,6 +188,15 @@ async def set_suite_cases(
 
     # 归一化：优先 items（带启停），回退 case_ids（全部启用，旧版兼容）
     rows = _pick_rows(payload)
+    case_ids = {case_id for case_id, _ in rows}
+    if case_ids:
+        result = await db.execute(select(TestCase).where(TestCase.id.in_(case_ids)))
+        cases = list(result.scalars().all())
+        missing = sorted(case_ids - {case.id for case in cases})
+        if missing:
+            raise NotFoundError(f"用例不存在：{missing}")
+        if any(case.project_id != s.project_id for case in cases):
+            raise BadRequestError("套件只能包含同一项目下的用例")
 
     # 清空后重建，保证顺序、启停与选择一致
     await db.execute(delete(SuiteItem).where(SuiteItem.suite_id == suite_id))

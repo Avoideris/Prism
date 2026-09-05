@@ -2,11 +2,13 @@
 
 import { useState, useRef, useEffect } from "react";
 import { usePathname } from "next/navigation";
-import { Bell, Search, LogOut, ChevronDown, ChevronRight, UserCircle, Menu, Sun, Moon, Palette, Check, Sparkles, Cpu, Loader2 } from "lucide-react";
+import { Search, LogOut, ChevronDown, ChevronRight, UserCircle, Menu, Sun, Moon, Palette, Check, Sparkles } from "lucide-react";
 import { useAuth } from "@/lib/auth";
-import { useLLMConfigs, setDefaultLLMConfig, type MenuNode } from "@/lib/hooks";
+import { type MenuNode } from "@/lib/hooks";
 import { useTheme } from "@/lib/useTheme";
 import { cn } from "@/lib/utils";
+import { ICON_BTN, OVERLAY_PANEL } from "./shell-ui";
+import { NotificationBell } from "./NotificationBell";
 
 /** 在菜单树里找 path===pathname 的叶子，返回 [组标题, 叶标题] 或 [叶标题] 或兜底。 */
 function findCrumbs(
@@ -30,7 +32,13 @@ function useBreadcrumb(tree: MenuNode[]) {
   return findCrumbs(tree, pathname) ?? ["平台"];
 }
 
-/** 顶部栏：面包屑 + 全局搜索 + 主题切换 + 通知 + 用户菜单。响应式。 */
+/**
+ * 顶部栏：面包屑 + 全局搜索 + 主题切换 + 通知 + 用户菜单。响应式。
+ *
+ * 形状跟门面页（`/login`）那套语言（§5.38）：图标钮与用户菜单是胶囊、弹层 16px 圆角、
+ * 文字 13px `font-medium`、过渡 200ms；颜色仍全部走 token，跟着 8 套配色变。
+ * 共用的形状在 `./shell-ui`（铃铛在另一个文件里，用的是同两个常量）。
+ */
 export function Topbar({
   onOpenNav,
   tree,
@@ -43,32 +51,8 @@ export function Topbar({
   const { scheme, toggle, setScheme, setMaterial, schemes, isDark, isGlass } = useTheme();
   const [menuOpen, setMenuOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [modelOpen, setModelOpen] = useState(false);
-  const [switchingModel, setSwitchingModel] = useState<number | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const paletteRef = useRef<HTMLDivElement>(null);
-  const modelRef = useRef<HTMLDivElement>(null);
-
-  // 快速切换用的模型清单：后端已按 priority 升序返回，序号即故障转移顺序
-  const { data: llmConfigs } = useLLMConfigs();
-  const enabledModels = (llmConfigs ?? []).filter((c) => c.enabled);
-  const activeModel = enabledModels.find((c) => c.is_default) ?? null;
-
-  async function handleSwitchModel(id: number) {
-    setSwitchingModel(id);
-    try {
-      const res = await setDefaultLLMConfig(id);
-      setModelOpen(false);
-      if (res.message) {
-        // 轻量反馈：切换是全局副作用，静默会让人不确定到底生效没有
-        console.info(res.message);
-      }
-    } catch (e) {
-      alert("切换失败：" + (e instanceof Error ? e.message : "未知错误"));
-    } finally {
-      setSwitchingModel(null);
-    }
-  }
 
   useEffect(() => {
     function onClick(e: MouseEvent) {
@@ -77,9 +61,6 @@ export function Topbar({
       }
       if (paletteRef.current && !paletteRef.current.contains(e.target as Node)) {
         setPaletteOpen(false);
-      }
-      if (modelRef.current && !modelRef.current.contains(e.target as Node)) {
-        setModelOpen(false);
       }
     }
     document.addEventListener("mousedown", onClick);
@@ -98,19 +79,19 @@ export function Topbar({
       <button
         aria-label="打开导航"
         onClick={onOpenNav}
-        className="rounded-md p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground lg:hidden"
+        className={cn(ICON_BTN, "lg:hidden")}
       >
         <Menu className="h-5 w-5" />
       </button>
 
-      <div className="hidden items-center gap-2 text-body md:flex">
+      <div className="hidden items-center gap-2 text-small md:flex">
         {crumbs.map((c, i) => (
           <span key={i} className="flex items-center gap-2">
             {i > 0 && <ChevronRight className="h-3.5 w-3.5 text-faint-foreground" />}
             <span
               className={
                 i === crumbs.length - 1
-                  ? "text-foreground"
+                  ? "font-medium text-foreground"
                   : "text-muted-foreground"
               }
             >
@@ -126,93 +107,24 @@ export function Topbar({
         <input
           type="text"
           placeholder="搜索..."
-          className="h-8 w-full rounded-full border border-input bg-card pl-9 pr-3 text-body text-foreground outline-none transition-[border-color,box-shadow] duration-200 placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/15"
+          className="h-8 w-full rounded-full border border-input bg-card pl-9 pr-3 text-small text-foreground outline-none transition-[border-color,box-shadow] duration-200 placeholder:text-faint-foreground focus:border-ring focus:ring-1 focus:ring-ring/40"
         />
       </div>
 
-      {/* 当前模型快速切换（cc-switch 形态）—— 一键改默认模型，不必进配置页 */}
-      <div className="relative ml-auto shrink-0" ref={modelRef}>
-        <button
-          aria-label="切换默认大模型"
-          title={
-            activeModel
-              ? `当前默认：${activeModel.name} · ${activeModel.model}`
-              : "尚未设置默认大模型"
-          }
-          onClick={() => setModelOpen((v) => !v)}
-          className="flex items-center gap-1.5 rounded-md px-2 py-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-        >
-          <Cpu className="h-[18px] w-[18px]" />
-          <span className="hidden max-w-28 truncate text-caption xl:inline">
-            {activeModel?.name ?? "未设默认"}
-          </span>
-          <ChevronDown className="hidden h-3 w-3 xl:inline" />
-        </button>
-        {modelOpen && (
-          <div
-            data-surface="overlay"
-            className="absolute right-0 top-full z-50 mt-2 w-72 overflow-hidden rounded-md border border-border bg-popover py-1.5"
-          >
-            <div className="px-3 py-1.5 text-caption font-medium uppercase tracking-wide text-muted-foreground">
-              默认大模型
-            </div>
-            {enabledModels.length === 0 ? (
-              <div className="px-3 py-3 text-small text-muted-foreground">
-                还没有启用的模型配置，先去「Skills 市场 → 大模型配置」新增。
-              </div>
-            ) : (
-              enabledModels.map((m, index) => {
-                const active = m.is_default;
-                return (
-                  <button
-                    key={m.id}
-                    disabled={switchingModel !== null}
-                    onClick={() => void handleSwitchModel(m.id)}
-                    className={cn(
-                      "flex w-full items-center gap-2.5 px-3 py-2 text-small transition-colors hover:bg-muted disabled:opacity-50",
-                      active ? "text-foreground" : "text-muted-foreground",
-                    )}
-                  >
-                    {/* 序号即故障转移顺序，与配置页表格一致 */}
-                    <span className="w-4 shrink-0 text-caption tabular-nums text-faint-foreground">
-                      {index + 1}
-                    </span>
-                    <span className="min-w-0 flex-1 text-left">
-                      <span className="block truncate">{m.name}</span>
-                      <span className="block truncate text-caption text-faint-foreground">
-                        {m.provider} · {m.model}
-                      </span>
-                    </span>
-                    {switchingModel === m.id ? (
-                      <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-                    ) : active ? (
-                      <Check className="h-4 w-4 shrink-0 text-primary" />
-                    ) : null}
-                  </button>
-                );
-              })
-            )}
-            <div className="my-1.5 h-px bg-border" />
-            <p className="px-3 pb-1 text-caption text-faint-foreground">
-              顺序即故障转移的尝试次序，可在 Skills 市场 → 大模型配置里调整。
-            </p>
-          </div>
-        )}
-      </div>
-
       {/* 色相方案选择器 —— 运行时换色，无需重编译 */}
-      <div className="relative shrink-0" ref={paletteRef}>
+      {/* ml-auto 必须留在这儿：搜索框 md 以下是 hidden，靠它才能把右侧图标簇顶到右边 */}
+      <div className="relative ml-auto shrink-0" ref={paletteRef}>
         <button
           aria-label="选择配色方案"
           onClick={() => setPaletteOpen((v) => !v)}
-          className="rounded-md p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          className={ICON_BTN}
         >
           <Palette className="h-[18px] w-[18px]" />
         </button>
         {paletteOpen && (
           <div
             data-surface="overlay"
-            className="absolute right-0 top-full z-50 mt-2 w-56 overflow-hidden rounded-md border border-border bg-popover py-1.5"
+            className={cn(OVERLAY_PANEL, "w-56 py-1.5")}
           >
             <div className="px-3 py-1.5 text-caption font-medium uppercase tracking-wide text-muted-foreground">
               配色方案
@@ -267,37 +179,31 @@ export function Topbar({
       <button
         aria-label="切换明暗"
         onClick={toggle}
-        className="shrink-0 rounded-md p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        className={ICON_BTN}
       >
         {isDark ? <Sun className="h-[18px] w-[18px]" /> : <Moon className="h-[18px] w-[18px]" />}
       </button>
 
-      {/* 通知 */}
-      <button
-        aria-label="通知"
-        className="relative shrink-0 rounded-md p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-      >
-        <Bell className="h-[18px] w-[18px]" />
-        <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-vermilion" />
-      </button>
+      {/* 通知 —— 真收件箱，角标读未读数（此前是写死永远亮的红点） */}
+      <NotificationBell />
 
       {/* 用户菜单 */}
       <div className="relative shrink-0" ref={menuRef}>
         <button
           onClick={() => setMenuOpen((v) => !v)}
-          className="flex items-center gap-2 rounded-md p-1 pr-2 transition-colors hover:bg-muted"
+          className="flex items-center gap-2 rounded-full p-1 pr-3 transition-colors duration-200 hover:bg-muted"
         >
           <div className="flex h-7 w-7 items-center justify-center rounded-full bg-primary text-small font-medium text-primary-foreground">
             {initial}
           </div>
-          <span className="hidden text-body text-foreground sm:inline">{displayName}</span>
+          <span className="hidden text-small font-medium text-foreground sm:inline">{displayName}</span>
           <ChevronDown className="h-4 w-4 text-muted-foreground" />
         </button>
 
         {menuOpen && (
           <div
             data-surface="overlay"
-            className="absolute right-0 top-full z-50 mt-2 w-52 overflow-hidden rounded-md border border-border bg-popover py-1"
+            className={cn(OVERLAY_PANEL, "w-52 py-1")}
           >
             <div className="border-b border-border px-4 py-3">
               <div className="text-body font-medium text-foreground">{displayName}</div>

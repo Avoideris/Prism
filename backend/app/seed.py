@@ -46,6 +46,7 @@ DEFAULT_MENUS: list[tuple[str | None, str, list[tuple[str, str, str, str | None]
         ("性能测试", "/execution/performance", "execution.performance", "perf:run"),
         ("报告管理", "/execution/reports", "execution.reports", None),
         ("CI 触发", "/execution/ci", "execution.ci", None),
+        ("定时任务", "/execution/schedules", "execution.schedules", None),
         ("通知配置", "/execution/notifications", "execution.notifications", None),
     ]),
     ("Settings", "系统管理", [

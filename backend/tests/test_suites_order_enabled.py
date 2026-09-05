@@ -17,7 +17,7 @@ import pytest
 from sqlalchemy import Integer
 
 from app.api.v1.suites import SuiteItemsIn, _pick_rows, set_suite_cases
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import BadRequestError, NotFoundError
 from app.models.testdesign import Suite, SuiteItem
 from app.services.exec_engine import build_plan
 
@@ -58,6 +58,11 @@ def test_empty_payload_yields_empty():
     assert _pick_rows(_payload()) == []
 
 
+def test_explicit_empty_items_wins_over_legacy_case_ids():
+    """显式 items=[] 表示清空，不能错误回退到旧 case_ids。"""
+    assert _pick_rows(_payload(items=[], case_ids=[7, 8])) == []
+
+
 def test_enabled_column_is_non_nullable_and_defaults_to_enabled():
     """enabled 必须是非空整数列，且新建套件项默认启用。"""
     col = SuiteItem.__table__.c.enabled
@@ -85,7 +90,7 @@ async def test_build_plan_queries_only_enabled_items_in_order():
         async def get(self, model, key):
             assert model is Suite
             assert key == 7
-            return SimpleNamespace(on_failure="continue", name="smoke")
+            return SimpleNamespace(on_failure="continue", name="smoke", project_id=1)
 
         async def execute(self, statement):
             self.statements.append(statement)
@@ -107,6 +112,16 @@ async def test_build_plan_queries_only_enabled_items_in_order():
 async def test_set_suite_cases_persists_array_order_and_enabled():
     """保存接口按数组下标写入 order_no，并保留每项启停状态。"""
 
+    class ScalarResult:
+        def __init__(self, values):
+            self.values = values
+
+        def scalars(self):
+            return self
+
+        def all(self):
+            return self.values
+
     class FakeDB:
         def __init__(self):
             self.added: list[SuiteItem] = []
@@ -114,9 +129,17 @@ async def test_set_suite_cases_persists_array_order_and_enabled():
         async def get(self, model, key):
             assert model is Suite
             assert key == 9
-            return object()
+            return SimpleNamespace(project_id=1)
 
-        async def execute(self, _statement):
+        async def execute(self, statement):
+            if statement.is_select:
+                return ScalarResult(
+                    [
+                        SimpleNamespace(id=30, project_id=1),
+                        SimpleNamespace(id=10, project_id=1),
+                        SimpleNamespace(id=20, project_id=1),
+                    ]
+                )
             return None
 
         def add(self, item):
@@ -142,3 +165,32 @@ async def test_set_suite_cases_persists_array_order_and_enabled():
         (20, 2, 1),
     ]
     assert result["data"]["case_count"] == 3
+
+
+@pytest.mark.asyncio
+async def test_set_suite_cases_rejects_cross_project_cases():
+    class ScalarResult:
+        def __init__(self, values):
+            self.values = values
+
+        def scalars(self):
+            return self
+
+        def all(self):
+            return self.values
+
+    class FakeDB:
+        async def get(self, model, key):
+            return SimpleNamespace(project_id=1)
+
+        async def execute(self, statement):
+            assert statement.is_select
+            return ScalarResult([SimpleNamespace(id=2, project_id=99)])
+
+    with pytest.raises(BadRequestError, match="同一项目"):
+        await set_suite_cases(
+            9,
+            _payload(items=[{"case_id": 2, "enabled": 1}]),
+            None,
+            FakeDB(),  # type: ignore[arg-type]
+        )

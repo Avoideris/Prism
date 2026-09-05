@@ -16,6 +16,7 @@ import {
   Inbox,
   Layers,
   Upload,
+  FlaskConical,
 } from "lucide-react";
 import {
   PageHeader,
@@ -33,6 +34,7 @@ import {
   useProjects,
   useApis,
   useApiModules,
+  useApiFixtures,
   createApi,
   updateApi,
   deleteApiItem,
@@ -50,16 +52,25 @@ import {
   serializeBody,
   parsePrecondition,
   serializePrecondition,
+  parseExtractors,
+  serializeExtractors,
   type ApiEditorForm,
   type BodyModel,
   type KVRow,
   type PreconditionModel,
 } from "@/components/api-editor/model";
-import type { Assertion } from "@/components/case-editor/types";
+import type { Assertion, Extractor } from "@/components/case-editor/types";
+import { apiErrorMessage } from "@/lib/api";
 
 const loadApiEditorModal = () => import("@/components/api-editor/ApiEditorModal");
 const ApiEditorModal = dynamic(
   () => loadApiEditorModal().then((module) => module.ApiEditorModal),
+  { ssr: false }
+);
+
+const loadApiFixtureModal = () => import("@/components/api-editor/ApiFixtureModal");
+const ApiFixtureModal = dynamic(
+  () => loadApiFixtureModal().then((module) => module.ApiFixtureModal),
   { ssr: false }
 );
 
@@ -82,6 +93,23 @@ export default function ApiManagementPage() {
   const { data: apis, isLoading } = useApis(activePid, keyword || undefined, sel);
   // 全量列表仅用于树上的接口计数（SWR 缓存，切模块不会重复请求）
   const { data: allApis } = useApis(activePid);
+  // 夹具（§5.39）：这里只为在列表上标出"哪个接口是夹具体"——夹具隐式生效，
+  // 不在列表上现形的话，一个接口被夹具当 setup 用这件事在界面上无处可见。
+  const { data: fixtures } = useApiFixtures(activePid);
+
+  /** api_id → 引用它的夹具作用域集合（一个接口可能被多个夹具引用） */
+  const fixtureRoles = useMemo(() => {
+    const map = new Map<number, Set<"session" | "case">>();
+    for (const f of fixtures ?? []) {
+      for (const id of [f.setup_api_id, f.teardown_api_id]) {
+        if (!id) continue;
+        const bucket = map.get(id) ?? new Set<"session" | "case">();
+        bucket.add(f.scope);
+        map.set(id, bucket);
+      }
+    }
+    return map;
+  }, [fixtures]);
 
   const menu = useContextMenu();
 
@@ -100,6 +128,8 @@ export default function ApiManagementPage() {
   const [paramRows, setParamRows] = useState<KVRow[]>([]);
   const [bodyModel, setBodyModel] = useState<BodyModel>({ type: "none", content: "", form: [] });
   const [assertions, setAssertions] = useState<Assertion[]>([]);
+  // 响应提取器（§5.35）：提取只在接口资产上维护，用例步骤不再各配一份
+  const [extractors, setExtractors] = useState<Extractor[]>([]);
   const [precondition, setPrecondition] = useState<PreconditionModel>({
     pre_language: "python",
     pre_script: "",
@@ -115,6 +145,9 @@ export default function ApiManagementPage() {
     parent?: number | null;
   }>({});
   const [modName, setModName] = useState("");
+
+  // 接口夹具管理弹窗
+  const [fixtureOpen, setFixtureOpen] = useState(false);
 
   // 导入
   const [importOpen, setImportOpen] = useState(false);
@@ -196,7 +229,9 @@ export default function ApiManagementPage() {
     });
   }
 
-  function openApiModal(item?: ApiItem) {
+  /** 打开接口弹窗。`item` 为空即新建；`moduleId` 指定新建落在哪个模块下
+   *  （树上现点的模块 `sel` 是 setState 异步的，同一轮里读不到新值，所以显式传）。 */
+  function openApiModal(item?: ApiItem, moduleId?: number) {
     setEditApi(item ?? null);
     setForm({
       name: item?.name ?? "",
@@ -205,11 +240,13 @@ export default function ApiManagementPage() {
       module_id:
         item?.module_id != null
           ? String(item.module_id)
+          : moduleId != null
+          ? String(moduleId)
           : typeof sel === "number" && sel > 0
           ? String(sel)
           : "",
     });
-    // 加载接口资产定义：headers/params/body/默认断言/前置条件
+    // 加载接口资产定义：headers/params/body/默认断言/提取变量/前置条件
     setHeaderRows(parseKV(item?.headers));
     setParamRows(parseKV(item?.params));
     setBodyModel(parseBody(item?.body));
@@ -218,6 +255,7 @@ export default function ApiManagementPage() {
     } catch {
       setAssertions([]);
     }
+    setExtractors(parseExtractors(item?.extractors));
     setPrecondition(parsePrecondition(item ?? {}));
     setApiTab("headers");
     setOpen(true);
@@ -243,6 +281,7 @@ export default function ApiManagementPage() {
         params: serializeKV(paramRows),
         body: serializeBody(bodyModel),
         assertions: assertions.length ? JSON.stringify(assertions) : null,
+        extractors: serializeExtractors(extractors),
         ...serializePrecondition(precondition),
       };
       if (editApi) {
@@ -257,6 +296,7 @@ export default function ApiManagementPage() {
       setParamRows([]);
       setBodyModel({ type: "none", content: "", form: [] });
       setAssertions([]);
+      setExtractors([]);
       setPrecondition({
         pre_language: "python",
         pre_script: "",
@@ -273,8 +313,10 @@ export default function ApiManagementPage() {
     if (!confirm(`删除接口「${item.name}」？`)) return;
     try {
       await deleteApiItem(item.id);
-    } catch {
-      alert("删除失败");
+    } catch (e) {
+      // 被夹具/用例引用时后端返 409 并点名是谁在引用，这句话必须原样弹出来——
+      // 只说"删除失败"的话，用户没有任何线索去找那个引用方
+      alert(apiErrorMessage(e, "删除失败"));
     }
   }
 
@@ -367,6 +409,16 @@ export default function ApiManagementPage() {
     }
   }
 
+  /** 在指定模块下新建接口：树上的悬停 ＋、右键菜单、空态按钮共用这一个。
+   *
+   *  原先右键那条自己拼了一遍 `setEditApi/setForm/setOpen`，绕过了 `openApiModal`——
+   *  于是 headers/body/断言/提取器/前置这些状态**还留着上一个打开过的接口的值**，
+   *  「在此新建接口」建出来的新接口自带别人的请求体。少一个源就少一次这种事。 */
+  function newApiInModule(moduleId: number) {
+    setSel(moduleId);
+    openApiModal(undefined, moduleId);
+  }
+
   /** 模块节点右键菜单项 */
   function moduleMenu(m: ApiModuleItem) {
     return menu.open([
@@ -378,12 +430,7 @@ export default function ApiManagementPage() {
       {
         label: "在此新建接口",
         icon: <Plus className="h-3.5 w-3.5" />,
-        onSelect: () => {
-          setSel(m.id);
-          setEditApi(null);
-          setForm({ name: "", method: "GET", path: "", module_id: String(m.id) });
-          setOpen(true);
-        },
+        onSelect: () => newApiInModule(m.id),
       },
       {
         label: "重命名",
@@ -456,6 +503,22 @@ export default function ApiManagementPage() {
               <Folder className="h-4 w-4 shrink-0 text-faint-foreground" />
             )}
             <span className="flex-1 truncate">{m.name}</span>
+            {/* 悬停/聚焦才现形的「在此新建接口」：此前这件事只有右键菜单一条路，
+                而右键是学来的、不是看来的（行上那个 `group` 类原本就没人消费）。
+                键盘可达：Tab 能停在这个按钮上，focus-visible 时同样现形。 */}
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                newApiInModule(m.id);
+              }}
+              disabled={!activePid}
+              title={`在「${m.name}」下新建接口`}
+              aria-label={`在「${m.name}」下新建接口`}
+              data-new-api-in-module={m.id}
+              className="shrink-0 rounded p-0.5 text-faint-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 disabled:pointer-events-none"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
             {m.source !== "manual" && (
               <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-caption text-muted-foreground">
                 {m.source}
@@ -531,7 +594,7 @@ export default function ApiManagementPage() {
       {renderNodes(null, 0)}
       {(modules ?? []).length === 0 && (
         <div className="px-2 py-6 text-center text-caption text-faint-foreground">
-          暂无模块，右键新建
+          暂无模块，点上方 ＋ 或右键新建
         </div>
       )}
       {(modules ?? []).length > 0 && visibleModules?.size === 0 && (
@@ -572,6 +635,22 @@ export default function ApiManagementPage() {
                 className="h-9 w-52 rounded-md border border-input bg-card pl-9 pr-3 text-body text-foreground outline-none transition-colors placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
               />
             </div>
+            <Button
+              variant="default"
+              onClick={() => setFixtureOpen(true)}
+              onMouseEnter={() => void loadApiFixtureModal()}
+              onFocus={() => void loadApiFixtureModal()}
+              disabled={!activePid}
+              title="conftest 式共享前后置：装载后对范围内所有用例隐式生效"
+            >
+              <FlaskConical className="h-4 w-4" />
+              夹具
+              {(fixtures ?? []).length > 0 && (
+                <span className="ml-0.5 rounded bg-muted px-1.5 text-caption text-muted-foreground">
+                  {(fixtures ?? []).filter((f) => f.enabled !== 0).length}
+                </span>
+              )}
+            </Button>
             <Button variant="default" onClick={() => setImportOpen(true)} disabled={!activePid}>
               <Download className="h-4 w-4" />
               导入
@@ -651,7 +730,36 @@ export default function ApiManagementPage() {
               加载中…
             </div>
           ) : (apis ?? []).length === 0 ? (
-            <EmptyState title={`「${selLabel}」下暂无接口`} />
+            /* 空态是"我该往哪点"最集中的地方，此前它只有一句话：
+               新增只能去右上角工具条或者右键树。按钮带着当前选中的模块建，
+               所以在「订单」下点它建出来的接口就落在「订单」里。 */
+            <EmptyState
+              title={
+                keyword.trim()
+                  ? `「${selLabel}」下没有匹配「${keyword.trim()}」的接口`
+                  : `「${selLabel}」下暂无接口`
+              }
+              action={
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <Button
+                    onClick={() => openApiModal()}
+                    onMouseEnter={() => void loadApiEditorModal()}
+                    disabled={!activePid}
+                  >
+                    <Plus className="h-4 w-4" />
+                    新增接口
+                  </Button>
+                  <Button
+                    variant="default"
+                    onClick={() => setImportOpen(true)}
+                    disabled={!activePid}
+                  >
+                    <Download className="h-4 w-4" />
+                    导入
+                  </Button>
+                </div>
+              }
+            />
           ) : (
             <Card className="overflow-hidden p-0">
               <div className="overflow-x-auto">
@@ -690,7 +798,21 @@ export default function ApiManagementPage() {
                         <td className="px-4 py-3 font-mono text-small text-muted-foreground">
                           {a.path}
                         </td>
-                        <td className="px-4 py-3 font-medium text-foreground">{a.name}</td>
+                        <td className="px-4 py-3 font-medium text-foreground">
+                          <span className="inline-flex flex-wrap items-center gap-1.5">
+                            {a.name}
+                            {[...(fixtureRoles.get(a.id) ?? [])].map((scope) => (
+                              <span
+                                key={scope}
+                                className="inline-flex items-center gap-1 rounded bg-primary/10 px-1.5 py-0.5 text-caption font-normal text-primary"
+                                title="该接口被接口夹具当作前置/收尾使用，范围内的用例会自动执行它"
+                              >
+                                <FlaskConical className="h-3 w-3" />
+                                夹具·{scope === "session" ? "会话" : "用例"}
+                              </span>
+                            ))}
+                          </span>
+                        </td>
                         <td className="px-4 py-3 text-right">
                           <div className="flex items-center justify-end gap-3">
                             <button
@@ -741,10 +863,22 @@ export default function ApiManagementPage() {
           setBodyModel={setBodyModel}
           assertions={assertions}
           setAssertions={setAssertions}
+          extractors={extractors}
+          setExtractors={setExtractors}
           precondition={precondition}
           setPrecondition={setPrecondition}
           apiTab={apiTab}
           setApiTab={setApiTab}
+        />
+      ) : null}
+
+      {/* 接口夹具（§5.39）：入口挂这里而不是新开一级菜单——夹具体只能是接口/脚本/SQL，
+          选接口时就在同一个页面里 */}
+      {fixtureOpen ? (
+        <ApiFixtureModal
+          open={fixtureOpen}
+          onClose={() => setFixtureOpen(false)}
+          projectId={activePid}
         />
       ) : null}
 

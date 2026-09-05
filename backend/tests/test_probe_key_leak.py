@@ -1,6 +1,6 @@
 """探测端点的 Key 外发防护（同源锁 + 跳转不跨源）。
 
-背景：/ai/llm-configs/discover-models 与 /query-usage 允许只带 config_id，
+背景：/ai/llm-configs/discover-models 允许只带 config_id，
 Key 从库里取。库里的 Key 从不回显（列表只给 has_key），但探测会把它塞进请求头
 发到"调用方指定的 base_url"——不锁同源，任何登录用户都能把别人存的 Key
 探到自己的收集端点。两条防线都要有牙：
@@ -97,7 +97,7 @@ def test_stored_key_allows_its_own_origin():
 
 
 def test_omitted_base_url_falls_back_to_config_and_passes():
-    """列表页查用量只带 config_id 的老路径不能被这道锁打死。"""
+    """不填地址、只带 config_id 探自己的老路径不能被这道锁打死。"""
     cfg = _Cfg("https://api.moonshot.cn/v1")
     base_url, api_key, _, _ = _probe(LLMRemoteProbeIn(config_id=1, base_url=""), cfg)
     assert (base_url, api_key) == ("https://api.moonshot.cn/v1", "sk-stored-secret")

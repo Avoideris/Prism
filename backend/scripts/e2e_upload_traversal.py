@@ -16,10 +16,15 @@ import os
 import urllib.error
 import urllib.request
 import uuid
+from pathlib import Path
 
 BASE = "http://127.0.0.1:3088"
 API = f"{BASE}/api/v1"
-UPLOAD_DIR = os.path.abspath("./uploads")
+# Uvicorn runs with `backend/` as its working directory, so relative
+# `settings.UPLOAD_DIR` resolves there even when this script is launched from
+# the repository root. Keep assertions aligned with the service's real storage
+# root instead of accidentally checking the unrelated root-level `uploads/`.
+UPLOAD_DIR = str((Path(__file__).resolve().parents[1] / "uploads").resolve())
 MARK = f"pwned-{uuid.uuid4().hex[:6]}"
 
 failures: list[str] = []

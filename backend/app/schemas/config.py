@@ -1,11 +1,14 @@
-"""配置相关 schema（变量、数据库连接）。"""
+"""配置相关 schema（变量、参数化数据集、数据库连接）。"""
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, model_validator
 
 # 基线 §3.7：变量与参数化两类。统一词汇表为 global(全局变量) / param(参数化数据集)。
 VariableScope = Literal["global", "param"]
+
+# 参数化数据集来源：manual(手工表格/CSV·JSON 导入) / sql(执行时现连被测库取数)
+ParamSource = Literal["manual", "sql"]
 
 
 # ==================== 变量 ====================
@@ -35,6 +38,91 @@ class VariableOut(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+# ==================== 参数化数据集 ====================
+class ParamColumn(BaseModel):
+    """一列 = pytest parametrize 的一个 argname，用例里以 ${name} 引用。"""
+    name: str
+    description: str = ""
+
+
+class ParamRow(BaseModel):
+    """一行 = 一个 pytest 测试项。
+
+    id 由后端归一化补齐（用例侧靠它勾选行）；enabled/expect_fail 会编译成 pytest mark。
+    """
+    id: int | None = None
+    values: dict[str, Any] = {}
+    enabled: bool = True      # False → pytest.mark.skip
+    expect_fail: bool = False  # True  → pytest.mark.xfail(strict=False)
+    note: str = ""
+
+
+class ParamDatasetCreate(BaseModel):
+    project_id: int
+    name: str
+    description: str | None = None
+    source: ParamSource = "manual"
+    columns: list[ParamColumn] = []
+    rows: list[ParamRow] = []
+    db_conn_id: int | None = None
+    sql: str | None = None
+    max_rows: int | None = None
+
+
+class ParamDatasetUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    source: ParamSource | None = None
+    columns: list[ParamColumn] | None = None
+    rows: list[ParamRow] | None = None
+    db_conn_id: int | None = None
+    sql: str | None = None
+    max_rows: int | None = None
+
+
+class ParamDatasetOut(BaseModel):
+    """详情：columns / rows 以**对象**回（不是 JSON 字符串），前端直接渲染表格。"""
+    id: int
+    project_id: int
+    name: str
+    description: str | None = None
+    source: str
+    columns: list[ParamColumn] = []
+    rows: list[ParamRow] = []
+    db_conn_id: int | None = None
+    sql: str | None = None
+    max_rows: int | None = None
+    created_at: datetime | None = None
+
+
+class ParamDatasetListItem(BaseModel):
+    """列表项：不回 rows 全量（几百行 × N 集会把列表接口撑爆），只回列名与行数。"""
+    id: int
+    project_id: int
+    name: str
+    description: str | None = None
+    source: str
+    column_names: list[str] = []
+    row_count: int = 0
+    enabled_row_count: int = 0
+    db_conn_id: int | None = None
+    max_rows: int | None = None
+    created_at: datetime | None = None
+
+
+class ParamParseIn(BaseModel):
+    """CSV / JSON 文本解析成列+行（只预览，不落库）。"""
+    format: Literal["csv", "json"] = "csv"
+    text: str = ""
+
+
+class ParamPreviewSqlIn(BaseModel):
+    """SQL 取数预览。只允许 SELECT / WITH，守卫在 services.param_data 里。"""
+    db_conn_id: int
+    sql: str
+    limit: int | None = None
 
 
 # ==================== 数据库连接 ====================

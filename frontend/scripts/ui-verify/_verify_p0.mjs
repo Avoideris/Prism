@@ -76,14 +76,19 @@ let auth = "";
     await ctx.close();
   }
 
-  // —— UI-08：侧栏选中态 = 淡染底 + 左侧 3px 竖条（§6 v2；旧基线要求药丸胶囊，已作废） ——
+  // —— UI-08：侧栏选中态 = 胶囊 + 主色淡染底 + 主色细边（§6 v3，2026-08-22 第三十八轮）
+  //    v2 那版是「淡染底 + 左侧 3px 竖条 + 8px 圆角、非药丸」，本轮按门面页语言改成胶囊，
+  //    竖条销项。所以这里判的是「竖条**不存在**」——改口径必须连断言一起改，
+  //    只改一头就成了两个门禁互打，谁都不算基线。
   {
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     await ctx.addInitScript(auth);
     const p = await ctx.newPage();
     await p.goto(`${URL}/dashboard`, { waitUntil: "domcontentloaded", timeout: 60000 });
     await p.waitForSelector("[data-app-shell]", { timeout: 60000 });
-    const active = p.locator("aside[data-shell-deep] a.nav-item-active").first();
+    // 按取证钩子找行，不按 .nav-item-active 这个被测的类名找（改样式不该报「结构变了」）。
+    // 限定 a：分组行也带 data-nav-item-active，但它只提亮文字、刻意不上淡染底
+    const active = p.locator("aside[data-shell-deep] a[data-nav-item-active]").first();
     console.log("UI-08 侧栏选中态:");
     if (await active.count()) {
       const m = await active.evaluate((el) => {
@@ -92,23 +97,33 @@ let auth = "";
         return {
           bg: cs.backgroundColor,
           radius: parseFloat(cs.borderTopLeftRadius),
+          height: el.getBoundingClientRect().height,
           transform: cs.transform,
-          barWidth: parseFloat(bar.width),
-          barLeft: bar.left,
-          barRadius: bar.borderTopRightRadius,
+          shadow: cs.boxShadow,
+          barContent: bar.content,
+          barWidth: parseFloat(bar.width) || 0,
         };
       });
       // 淡染底：有色但半透（alpha < 1）——整条实心方块会是 alpha=1
       const alpha = /rgba?\([^)]*?,\s*([\d.]+)\)/.exec(m.bg);
       const semi = m.bg !== "rgba(0, 0, 0, 0)" && alpha && parseFloat(alpha[1]) < 1;
       semi ? ok(`淡染底 ${m.bg}`) : bad(`选中底不是淡染：${m.bg}`);
-      m.radius >= 6 && m.radius <= 12
-        ? ok(`选中项圆角 ${m.radius}px（v2 刻度，非药丸）`)
-        : bad(`选中项圆角 ${m.radius}px 超出 v2 刻度 6～12px`);
-      m.barWidth === 3 ? ok("左侧竖条 3px 在位") : bad(`左侧竖条宽度 ${m.barWidth}px`);
+      // 胶囊：圆角 ≥ 行高的一半就已经是全圆了（40px 高的行 = 20px）；这里直接判大数，
+      // 免得有人把 rounded-full 换成 rounded-[20px] 也算过
+      m.radius >= 999
+        ? ok(`胶囊圆角 ${m.radius}px（v3；高 ${Math.round(m.height)}px）`)
+        : bad(`选中项圆角 ${m.radius}px，v3 要求胶囊（≥999px）`);
+      // 细边走 inset 阴影：加真 border 会把行的内容区挤矮 2px、折叠轨的圆钮跟着错位
+      /\binset\b/.test(m.shadow)
+        ? ok(`主色细边在位（inset 阴影）${m.shadow.replace(/\s+/g, " ").slice(0, 48)}`)
+        : bad(`选中态没有 inset 细边：box-shadow=${m.shadow}`);
+      // v2 的 3px 竖条必须没了（留着就是新旧两套语言叠在一起）
+      m.barContent === "none" || m.barWidth === 0
+        ? ok("v2 的左侧 3px 竖条已销项")
+        : bad(`竖条还在：content=${m.barContent} width=${m.barWidth}px`);
       m.transform === "none" ? ok("无 transform 位移") : bad(`选中项带位移 ${m.transform}`);
     } else {
-      bad("找不到 a.nav-item-active——选中态类名或 Sidebar 结构变了");
+      bad("找不到 a[data-nav-item-active]——选中态取证钩子或 Sidebar 结构变了");
     }
     await ctx.close();
   }
@@ -200,6 +215,97 @@ let auth = "";
     m.shadow.includes("inset") ? ok("UI-05 顶部 1px 亮边在位") : bad("UI-05 缺顶光");
     m.shellShadow && m.shellShadow !== "none" ? ok("UI-05 外壳有 e1 贴地阴影") : bad("UI-05 外壳无阴影");
     m.maskBlur === "none" ? ok("UI-04 遮罩不带 blur（无双层模糊）") : bad(`遮罩带 blur: ${m.maskBlur}`);
+    await c.close();
+  }
+
+  // —— 枚举原值不许渲染到界面上：「触发」列（`triggered_by` = manual/ci/schedule）
+  //    与「状态」列（`status` = pending/running/passed/failed/error） ——
+  //    这一条钉的是**接线**而不是译法：译法由 `src/lib/utils.ts` 与
+  //    `status-badge.test.ts` 的单测钉，这里钉的是「两个页面真的走了那层翻译」。
+  //    触发列两处各自裸渲染过一次，改一处漏一处正是这种列的常见死法。
+  {
+    const c = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    await c.addInitScript(auth);
+    const p = await c.newPage();
+    console.log("\n枚举列中文化（原值不外泄）");
+
+    // 先问后端有没有数据：库是空的时候表里一行都没有，断言会「因为没得可查」而全绿
+    let recordCount = 0;
+    try {
+      const res = await fetch(`${API}/execution/records?limit=5`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const body = await res.json();
+        const rows = body.items ?? body.data ?? body;
+        recordCount = Array.isArray(rows) ? rows.length : 0;
+      }
+    } catch {
+      /* 后端没起：下面按「跳过」处理，不冒充通过 */
+    }
+
+    /** 读出某页里表头为 `head` 的那一列的所有单元格文本（找不到该列给 null）。 */
+    const readColumn = async (head) =>
+      p.evaluate((want) => {
+        for (const table of document.querySelectorAll("table")) {
+          const heads = [...table.querySelectorAll("thead th")];
+          const idx = heads.findIndex((th) => (th.textContent || "").trim() === want);
+          if (idx < 0) continue;
+          return [...table.querySelectorAll("tbody tr")]
+            .map((tr) => (tr.children[idx]?.textContent || "").trim())
+            .filter((t) => t.length > 0);
+        }
+        return null;
+      }, head);
+
+    // 大小写敏感：触发的标签里「CI」是大写，状态没有同形歧义
+    const COLUMNS = [
+      {
+        head: "触发",
+        raw: ["manual", "ci", "schedule"],
+        zh: new Set(["手动", "CI", "定时"]),
+        source: "TRIGGER_LABEL",
+      },
+      {
+        head: "状态",
+        raw: ["pending", "running", "passed", "failed", "error"],
+        zh: new Set(["待完成", "运行中", "通过", "失败", "错误"]),
+        source: "StatusBadge 的 labels",
+      },
+    ];
+
+    for (const path of ["/execution/records", "/dashboard"]) {
+      await p.goto(`${URL}${path}`, { waitUntil: "domcontentloaded", timeout: 60000 });
+      await p.waitForSelector("[data-app-shell]", { timeout: 60000 });
+      await p.waitForTimeout(1200); // 等 SWR 把行填进来
+      for (const col of COLUMNS) {
+        const cells = await readColumn(col.head);
+        if (cells === null) {
+          bad(`${path} 找不到表头为「${col.head}」的列（列名改了？断言就失效了）`);
+          continue;
+        }
+        if (cells.length === 0) {
+          if (recordCount > 0) {
+            bad(`${path} 后端有 ${recordCount} 条执行记录，表里却一行都没渲染出来`);
+          } else {
+            // 不冒充通过：库里没数据这条就是没验，明写出来
+            console.log(`  ⚠ ${path}「${col.head}」列无样本（本机无执行记录，未验，不计入通过）`);
+          }
+          continue;
+        }
+        const leaked = cells.filter((t) => col.raw.includes(t));
+        leaked.length === 0
+          ? ok(`${path} ${cells.length} 行「${col.head}」列无英文枚举原值`)
+          : bad(`${path}「${col.head}」列露出枚举原值：${[...new Set(leaked)].join(" / ")}`);
+        const unknown = cells.filter((t) => !col.zh.has(t));
+        unknown.length === 0
+          ? ok(`${path}「${col.head}」列全在中文译名表内（${[...new Set(cells)].join(" / ")}）`)
+          : console.log(
+              `  ⚠ ${path}「${col.head}」列出现未收录的值：${[...new Set(unknown)].join(" / ")}` +
+                `（原样透出是刻意的，但该去 ${col.source} 补一行）`,
+            );
+      }
+    }
     await c.close();
   }
 

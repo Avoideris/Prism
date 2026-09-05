@@ -2,6 +2,7 @@
 
 import { Wand2 } from "lucide-react";
 import { Button } from "@/components/ui";
+import { BuiltinsButton } from "@/components/builtins/BuiltinsButton";
 import { ApiParamsEditor } from "./ApiParamsEditor";
 import type { BodyModel, BodyType } from "./model";
 
@@ -19,9 +20,12 @@ const BODY_TYPES: { key: BodyType; label: string }[] = [
 export function ApiBodyEditor({
   value,
   onChange,
+  projectId,
 }: {
   value: BodyModel;
   onChange: (v: BodyModel) => void;
+  /** 给得出来就在工具条上挂 fx 清单按钮（请求体里塞 ${字段名} 是参数化最常见的用法） */
+  projectId?: number | null;
 }) {
   function formatJson() {
     try {
@@ -36,6 +40,7 @@ export function ApiBodyEditor({
       <div className="flex items-center justify-between">
         <span className="text-small font-medium text-foreground">请求体</span>
         <div className="flex items-center gap-1">
+          {projectId !== undefined && <BuiltinsButton projectId={projectId} label="变量/函数" />}
           {value.type === "json" && (
             <Button variant="ghost" size="sm" onClick={formatJson} title="格式化 JSON">
               <Wand2 className="h-3.5 w-3.5" /> 格式化

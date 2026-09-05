@@ -7,19 +7,16 @@
  */
 import { chromium } from "playwright-core";
 import { mkdirSync } from "node:fs";
+import { realToken, seedScript } from "./_auth.mjs";
 
 const URL = "http://localhost:3066";
 const OUT = "./shots_glass";
 
+let TOKEN = null;
+
+// 登录态走 _auth.mjs：假 token 遇上在跑的后端会 401 跳回 `/login`，拍到的是登录页。
 function seed({ theme, material, scheme }) {
-  return `(function(){try{
-    localStorage.setItem('atp_token','fake-dev-token');
-    localStorage.setItem('atp_user',JSON.stringify({id:1,username:'admin',nickname:'Admin',roles:[],permissions:['*']}));
-    localStorage.setItem('theme','${theme}');
-    localStorage.setItem('material','${material}');
-    localStorage.setItem('material-touched','1');
-    ${scheme ? `localStorage.setItem('color-scheme','${scheme}');` : ""}
-  }catch(e){}})();`;
+  return seedScript({ token: TOKEN, theme, material, scheme });
 }
 
 async function shoot(ctx, name, path, { route, hoverSelector } = {}) {

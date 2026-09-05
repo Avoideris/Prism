@@ -8,6 +8,7 @@ import { Plus, Search, Loader2, Trash2, FlaskConical, FileCode, Video } from "lu
 import { mutate } from "swr";
 import { PageHeader, Button, Card, Modal, Input, Select, EmptyState } from "@/components/ui";
 import { useProjects, useCases, createCase, type TestCaseItem } from "@/lib/hooks";
+import { formatDateTime } from "@/lib/utils";
 import api from "@/lib/api";
 import { BrowserRecorderModal } from "@/components/case-editor/BrowserRecorderModal";
 
@@ -25,7 +26,10 @@ function getStepCount(item: TestCaseItem): number {
     const steps = JSON.parse(raw) as Array<{ api_id?: number; api_ids?: number[] }>;
     if (!Array.isArray(steps)) return 0;
     return item.case_type === "api"
-      ? steps.reduce((count, step) => count + (step.api_ids?.length || (step.api_id ? 1 : 1)), 0)
+      ? steps.reduce(
+          (count, step) => count + (step.api_ids?.length ?? (step.api_id ? 1 : 0)),
+          0
+        )
       : steps.length;
   } catch {
     return 0;
@@ -172,7 +176,7 @@ export default function CasesPage() {
                     </td>
                     <td className="px-4 py-3 tnum text-muted-foreground">{getStepCount(c)}</td>
                     <td className="px-4 py-3 text-small text-muted-foreground">
-                      {c.created_at ? new Date(c.created_at).toLocaleString("zh-CN") : "—"}
+                      {formatDateTime(c.created_at)}
                     </td>
                     <td className="px-4 py-3 text-right">
                       <button

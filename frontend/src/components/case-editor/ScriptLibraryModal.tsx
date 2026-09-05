@@ -1,16 +1,21 @@
 "use client";
 
 import { useState } from "react";
-import { Plus, Trash2, FileCode, Loader2 } from "lucide-react";
+import { Plus, Trash2, FileCode, Loader2, Play } from "lucide-react";
 import { Button, Modal, Input, Select, Card, EmptyState } from "@/components/ui";
 import {
   useTestScripts,
   createTestScript,
   updateTestScript,
   deleteTestScript,
+  debugTestScript,
+  type ScriptDebugResult,
   type TestScriptItem,
 } from "@/lib/hooks";
+import { apiErrorMessage } from "@/lib/api";
 import { CodeEditor } from "./CodeEditor";
+import { ScriptDebugPanel } from "./ScriptDebugPanel";
+import { JsSandboxNote } from "./JsSandboxNote";
 
 function depsToString(deps: string | null): string {
   // 后端 dependencies 存 JSON 数组字符串（如 '["requests","pytest"]'），编辑态转成逗号分隔易读。
@@ -39,6 +44,8 @@ function stringToDeps(s: string): string | null {
 
  * 从用例管理页打开；PreconditionTab 的「脚本列表」只读引用由此维护的数据。
  * 引入到用例（复制 content 进 pre_script）仍在 PreconditionTab 内完成，本组件只管库 CRUD。
+ * 编辑态带「调试」：把编辑器里的当前内容送去 `/design/scripts/debug` 跑一遍（不落库），
+ * 沙箱是执行期同一份实现，所以调试通了能代表正式跑也通。
  */
 export function ScriptLibraryModal({
   open,
@@ -58,10 +65,23 @@ export function ScriptLibraryModal({
     content: "",
     dependencies: "",
   });
+  const [debugging, setDebugging] = useState(false);
+  const [debugResult, setDebugResult] = useState<ScriptDebugResult | null>(null);
+  /** CRUD 的失败出口：留在弹窗里，不用 alert（关掉就没了下文，也读不到后端原话）。 */
+  const [err, setErr] = useState("");
+  /** 上次调试跑的到底是哪一版内容：用它判断面板里的结果是不是已经过期。 */
+  const [debugSig, setDebugSig] = useState("");
+
+  // 签名用 JSON.stringify，不挑分隔符：拼串就得找一个"正文里不会出现"的字符，
+  // 而原来挑的是裸 NUL —— 那个字节让 git 把整个文件判成二进制（diff 只剩一句
+  // Binary files differ，grep 也跳过它），改动从此没法评审。
+  const sig = JSON.stringify([form.language, form.content]);
 
   function startNew() {
     setEditing("new");
     setForm({ name: "", language: "python", content: "", dependencies: "" });
+    setDebugResult(null);
+    setErr("");
   }
 
   function startEdit(s: TestScriptItem) {
@@ -72,11 +92,43 @@ export function ScriptLibraryModal({
       content: s.content,
       dependencies: depsToString(s.dependencies),
     });
+    // 换脚本必须清结果：上一个脚本的诊断留在新脚本下面，是最容易照着改错东西的地方。
+    setDebugResult(null);
+    setErr("");
+  }
+
+  async function handleDebug() {
+    if (!form.content.trim()) return;
+    setDebugging(true);
+    try {
+      const res = await debugTestScript({
+        language: form.language,
+        content: form.content,
+        project_id: projectId,
+      });
+      setDebugResult(res);
+      setDebugSig(sig);
+    } catch (e) {
+      // 请求本身没成（沙箱都没跑起来）：也按结果面板显示，别弹一个 alert 就没了下文
+      setDebugResult({
+        ok: false,
+        skipped: false,
+        error: apiErrorMessage(e, "调试请求失败"),
+        output: "",
+        elapsed_ms: 0,
+        available: [],
+        set_vars: [],
+      });
+      setDebugSig(sig);
+    } finally {
+      setDebugging(false);
+    }
   }
 
   async function handleSave() {
     if (!projectId || !form.name.trim()) return;
     setSaving(true);
+    setErr("");
     try {
       const payload = {
         name: form.name.trim(),
@@ -91,7 +143,11 @@ export function ScriptLibraryModal({
       }
       setEditing(null);
     } catch (e) {
-      alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
+      // 这里原来是 `alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"))`：
+      // 拦截器 reject 的是**后端响应体**（普通对象，不是 Error），所以永远走 "未知错误"
+      // 那一支——重名、字段超长这类后端说得清楚的原因全被吃掉。且 alert 关掉就没了下文，
+      // 本仓的约定是留在页面上的提示。
+      setErr(apiErrorMessage(e, "保存失败"));
     } finally {
       setSaving(false);
     }
@@ -99,10 +155,11 @@ export function ScriptLibraryModal({
 
   async function handleDelete(s: TestScriptItem) {
     if (!confirm(`删除脚本模板「${s.name}」？已引入到用例的副本不受影响。`)) return;
+    setErr("");
     try {
       await deleteTestScript(s.id);
-    } catch {
-      alert("删除失败");
+    } catch (e) {
+      setErr(apiErrorMessage(e, `删除「${s.name}」失败`));
     }
   }
 
@@ -111,15 +168,27 @@ export function ScriptLibraryModal({
       open={open}
       onClose={() => {
         setEditing(null);
+        setDebugResult(null);
+        setErr("");
         onClose();
       }}
+      // 编辑态里有代码编辑器 + 调试面板（变量名/值/print 输出都是等宽字体的长串），
+      // max-w-lg 的 512px 下每行都在折。
+      width="max-w-3xl"
       title={editing ? (editing === "new" ? "新建脚本模板" : "编辑脚本模板") : "前置脚本库"}
       footer={
         editing ? (
           <>
             <Button
               variant="default"
-              onClick={() => setEditing(null)}
+              onClick={() => {
+                setEditing(null);
+                setDebugResult(null);
+                // 「取消」也要清错误条：改成常驻提示后，保存失败那句话会跟着退回列表页，
+                // 变成"我只是看看列表，它却说脚本不存在"。alert 时代不存在这个问题——
+                // 它自己就没了下文，这是换成常驻提示带来的新账。
+                setErr("");
+              }}
             >
               取消
             </Button>
@@ -134,6 +203,14 @@ export function ScriptLibraryModal({
         )
       }
     >
+      {err && (
+        <p
+          data-script-lib-error
+          className="mb-3 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-small text-destructive"
+        >
+          {err}
+        </p>
+      )}
       {!projectId ? (
         <p className="py-6 text-center text-small text-muted-foreground">请先选择项目</p>
       ) : editing ? (
@@ -170,7 +247,28 @@ export function ScriptLibraryModal({
             </div>
           </div>
           <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">脚本内容</label>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <label className="text-small text-muted-foreground">脚本内容</label>
+              {/* 调试跑的是编辑器里的当前内容，不是库里存的那份——所以"存了才能试"这一步不需要 */}
+              <Button
+                size="sm"
+                variant="default"
+                data-script-debug
+                onClick={handleDebug}
+                disabled={debugging || !form.content.trim()}
+                title="在执行期同一个沙箱里跑一遍：不落库、不写变量表、不产生执行记录"
+              >
+                {debugging ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" /> 调试中…
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-3.5 w-3.5" /> 调试
+                  </>
+                )}
+              </Button>
+            </div>
             <CodeEditor
               value={form.content}
               onChange={(content) => setForm({ ...form, content })}
@@ -178,11 +276,8 @@ export function ScriptLibraryModal({
               height="320px"
             />
           </div>
-          {form.language !== "python" && (
-            <p className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-small text-warning">
-              JS 脚本可保存，但执行引擎暂不支持，运行时会跳过。
-            </p>
-          )}
+          {debugResult && <ScriptDebugPanel result={debugResult} stale={debugSig !== sig} language={form.language} />}
+          {form.language !== "python" && <JsSandboxNote kind="前置" />}
         </div>
       ) : isLoading ? (
         <div className="flex items-center justify-center py-10 text-muted-foreground">

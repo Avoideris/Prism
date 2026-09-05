@@ -1,7 +1,8 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { Plus, Trash2, Play, Gauge, Loader2, Activity } from "lucide-react";
+import { mutate } from "swr";
+import { Plus, Trash2, Play, Gauge, Loader2, Activity, BarChart3 } from "lucide-react";
 import {
   PageHeader,
   Button,
@@ -20,15 +21,19 @@ import {
   usePerfResults,
   useApis,
   useEnvironments,
+  useDefaultEnv,
   createPerfPlan,
   deletePerfPlan,
   updatePerfPlanMetricsUrl,
   createPerfGroup,
   deletePerfGroup,
   runPerf,
+  generatePerfReport,
   type PerfPlanItem,
   type PerfMetrics,
 } from "@/lib/hooks";
+import { formatDateTime } from "@/lib/utils";
+import { apiErrorMessage } from "@/lib/api";
 
 export default function PerformancePage() {
   const { data: projects } = useProjects();
@@ -47,7 +52,9 @@ export default function PerformancePage() {
   const [planOpen, setPlanOpen] = useState(false);
   const [groupOpen, setGroupOpen] = useState(false);
   const [running, setRunning] = useState<number | null>(null);
-  const [envId, setEnvId] = useState<number | null>(null);
+  const [reporting, setReporting] = useState<number | null>(null);
+  // 默认选第一个环境：默认「不指定环境」时没有 base_url，接口的相对路径拼不出完整地址。
+  const [envId, setEnvId] = useDefaultEnv(activeProject, envs);
   const [liveMetrics, setLiveMetrics] = useState<PerfMetrics | null>(null);
 
   const [planForm, setPlanForm] = useState({ name: "", description: "", metrics_url: "" });
@@ -91,7 +98,7 @@ export default function PerformancePage() {
     try {
       await updatePerfPlanMetricsUrl(activePlan.id, metricsDraft.trim() || null);
     } catch (e) {
-      alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
+      alert("保存失败：" + apiErrorMessage(e));
     } finally {
       setMetricsSaving(false);
     }
@@ -104,34 +111,58 @@ export default function PerformancePage() {
     setGroupForm({ name: "", users: 10, spawn_rate: 1, duration_sec: 30, api_ids: [] });
   }
 
-  async function handleRun(groupId: number) {
-    setRunning(groupId);
+  async function handleRun(group: { id: number; duration_sec: number }) {
+    setRunning(group.id);
     setLiveMetrics(null);
     try {
-      const res = await runPerf(groupId, envId ?? undefined);
+      // 把本次时长传下去：压测是阻塞请求，超时要按时长放宽（见 hooks.runPerf）
+      const res = await runPerf(group.id, envId ?? undefined, group.duration_sec);
       setLiveMetrics(res.metrics);
     } catch (e) {
-      alert("压测失败：" + (e instanceof Error ? e.message : "未知错误"));
+      // 万一还是超时了：后端很可能已经跑完并存了结果，刷一下历史，别让人以为白压了
+      if (activePlan) await mutate(`/perf/plans/${activePlan.id}/results`);
+      alert("压测失败：" + apiErrorMessage(e) + "\n（若是超时，结果可能已存入下方「压测历史」）");
     } finally {
       setRunning(null);
+    }
+  }
+
+  async function handleReport(resultId: number) {
+    // 报告随时可重画（后端读存好的 metrics JSON 现画），生成后新标签打开
+    setReporting(resultId);
+    try {
+      const { report_url } = await generatePerfReport(resultId);
+      window.open(report_url, "_blank", "noopener");
+    } catch (e) {
+      alert("生成报告失败：" + apiErrorMessage(e));
+    } finally {
+      setReporting(null);
     }
   }
 
   const fmt = (v: number | null | undefined, digits = 0) =>
     v == null || Number.isNaN(v) ? "—" : digits ? v.toFixed(digits) : String(Math.round(v));
 
+  // 展示精度只立一处：指标卡与下方「压测历史」渲染的是同一次压测的同一个字段，
+  // 两边各写一个位数就会在同一屏上出现 8.5 和 8.52 两个数（真机门禁抓到过）。
+  const D = 2;
+
+  // 加压时长：users/spawn_rate。比持续时间还长就说明这次到不了配置的并发（后端同口径 clamp）
+  const rampSec =
+    Math.round((groupForm.users / Math.max(1, Math.min(groupForm.spawn_rate || 1, groupForm.users))) * 10) / 10;
+
   const metrics = liveMetrics
     ? [
         { label: "总请求", value: fmt(liveMetrics.total), unit: "次" },
         {
           label: "事务处理速度",
-          value: fmt(liveMetrics.tps, 2),
+          value: fmt(liveMetrics.tps, D),
           unit: "req/s",
         },
         { label: "并发量", value: fmt(liveMetrics.concurrency), unit: "并发" },
-        { label: "平均响应", value: fmt(liveMetrics.avg_rt_ms), unit: "ms" },
-        { label: "P95 响应", value: fmt(liveMetrics.p95_ms), unit: "ms" },
-        { label: "错误率", value: fmt(liveMetrics.error_rate, 2), unit: "%" },
+        { label: "平均响应", value: fmt(liveMetrics.avg_rt_ms, D), unit: "ms" },
+        { label: "P95 响应", value: fmt(liveMetrics.p95_ms, D), unit: "ms" },
+        { label: "错误率", value: fmt(liveMetrics.error_rate, D), unit: "%" },
         {
           label: "服务器 CPU",
           value: fmt(liveMetrics.cpu_used, 1),
@@ -158,6 +189,7 @@ export default function PerformancePage() {
               onChange={(e) => {
                 setProjectId(Number(e.target.value));
                 setActivePlanId(null);
+                setEnvId(null);
               }}
             >
               {projects?.map((p) => (
@@ -188,6 +220,21 @@ export default function PerformancePage() {
                 </span>
               </div>
             ))}
+          </div>
+          {/* 这一行是「这组数是怎么压出来的」：引擎、加压是否跑完、有没有降级。
+              「并发量」报的是真起来的并发，所以没到满并发时必须在这里说清楚。 */}
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pb-5 text-caption text-muted-foreground">
+            <span>引擎 {liveMetrics.engine ?? "—"}</span>
+            <span>
+              持续 {fmt(liveMetrics.elapsed_sec, 1)}s · 加压 {fmt(liveMetrics.ramp_sec, 1)}s
+              （每秒启动 {fmt(liveMetrics.spawn_rate)}）
+            </span>
+            {liveMetrics.ramp_incomplete && (
+              <span className="text-warning">
+                加压未跑完，未达配置的 {fmt(liveMetrics.configured_users)} 并发
+              </span>
+            )}
+            {liveMetrics.engine_note && <span className="text-warning">{liveMetrics.engine_note}</span>}
           </div>
         </div>
       )}
@@ -302,11 +349,12 @@ export default function PerformancePage() {
                           <div className="flex-1">
                             <div className="text-body font-medium text-foreground">{g.name}</div>
                             <div className="text-small text-muted-foreground tnum">
-                              {g.users} 并发 · {g.duration_sec}s · {g.api_ids.length} 个接口
+                              {g.users} 并发 · 每秒启动 {g.spawn_rate} · {g.duration_sec}s ·{" "}
+                              {g.api_ids.length} 个接口
                             </div>
                           </div>
                           <div className="flex items-center gap-2">
-                            <Button size="sm" onClick={() => handleRun(g.id)} disabled={running !== null}>
+                            <Button size="sm" onClick={() => handleRun(g)} disabled={running !== null}>
                               {running === g.id ? (
                                 <>
                                   <Loader2 className="h-3.5 w-3.5 animate-spin" /> 压测中
@@ -344,13 +392,28 @@ export default function PerformancePage() {
                       className="flex flex-wrap items-center gap-x-6 gap-y-1 rounded-md bg-muted/40 px-3 py-2 text-small tnum"
                     >
                       <span className="text-muted-foreground">
-                        {r.created_at ? new Date(r.created_at).toLocaleString("zh-CN") : "—"}
+                        {formatDateTime(r.created_at)}
                       </span>
-                      <span className="text-foreground">TPS {r.tps}</span>
-                      <span className="text-foreground">平均 {r.avg_rt_ms}ms</span>
+                      <span className="text-foreground">TPS {fmt(r.tps, D)}</span>
+                      <span className="text-foreground">平均 {fmt(r.avg_rt_ms, D)}ms</span>
                       <span className={r.error_rate > 0 ? "text-destructive" : "text-success"}>
-                        错误率 {r.error_rate}%
+                        错误率 {fmt(r.error_rate, D)}%
                       </span>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="ml-auto"
+                        data-perf-report
+                        onClick={() => handleReport(r.id)}
+                        disabled={reporting !== null}
+                      >
+                        {reporting === r.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <BarChart3 className="h-3.5 w-3.5" />
+                        )}
+                        查看报告
+                      </Button>
                     </div>
                   ))}
                 </div>
@@ -437,9 +500,9 @@ export default function PerformancePage() {
           </div>
           <div className="space-y-4">
             <Slider
-              label="并发数（≤50）"
+              label="并发数（≤100）"
               min={1}
-              max={50}
+              max={100}
               step={1}
               value={groupForm.users}
               onChange={(users) => setGroupForm({ ...groupForm, users })}
@@ -450,14 +513,22 @@ export default function PerformancePage() {
                 <label className="mb-1.5 block text-small text-muted-foreground">每秒启动</label>
                 <Input
                   type="number"
+                  min={1}
+                  max={groupForm.users}
                   className="w-full"
                   value={groupForm.spawn_rate}
-                  onChange={(e) => setGroupForm({ ...groupForm, spawn_rate: Number(e.target.value) })}
+                  onChange={(e) =>
+                    setGroupForm({
+                      ...groupForm,
+                      // 后端也会 clamp 到 1..users，这里同口径，避免界面上填了 0/999 却按别的值跑
+                      spawn_rate: Math.max(1, Math.min(Number(e.target.value) || 1, groupForm.users)),
+                    })
+                  }
                 />
               </div>
               <Slider
                 label="持续时间（≤30s，本地安全上限）"
-                min={30}
+                min={5}
                 max={30}
                 step={5}
                 value={groupForm.duration_sec}
@@ -465,6 +536,12 @@ export default function PerformancePage() {
                 suffix="s"
               />
             </div>
+            {rampSec > groupForm.duration_sec && (
+              <p className="text-caption text-warning">
+                按每秒启动 {groupForm.spawn_rate} 算，加压到 {groupForm.users} 并发需要 {rampSec}s，
+                比持续时间 {groupForm.duration_sec}s 还长——这次压不到满并发。
+              </p>
+            )}
           </div>
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">

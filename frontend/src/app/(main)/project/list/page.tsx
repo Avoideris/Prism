@@ -1,14 +1,26 @@
 "use client";
 
 import { useState } from "react";
-import { Plus, Search, FolderOpen, Pencil, Trash2, Loader2 } from "lucide-react";
+import {
+  Plus,
+  Search,
+  FolderOpen,
+  Pencil,
+  Trash2,
+  Loader2,
+  AlertTriangle,
+  X,
+} from "lucide-react";
 import { PageHeader, Button, EmptyState, Modal, Input, Textarea } from "@/components/ui";
+import { apiErrorMessage } from "@/lib/api";
 import {
   useProjects,
   createProject,
   updateProject,
   deleteProject,
+  fetchProjectDeleteImpact,
   type Project,
+  type ProjectDeleteImpact,
 } from "@/lib/hooks";
 
 /** 项目管理列表页 —— 对接后端真实 CRUD。 */
@@ -19,6 +31,12 @@ export default function ProjectListPage() {
   const [editing, setEditing] = useState<Project | null>(null);
   const [form, setForm] = useState({ name: "", description: "" });
   const [saving, setSaving] = useState(false);
+  // 删除确认：impact 是后端查出来的"会被一起删掉什么"，null 表示还在统计
+  const [pendingDelete, setPendingDelete] = useState<Project | null>(null);
+  const [impact, setImpact] = useState<ProjectDeleteImpact | null>(null);
+  const [impactError, setImpactError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deletedTip, setDeletedTip] = useState<string | null>(null);
 
   const filtered = (projects ?? []).filter((p) =>
     p.name.toLowerCase().includes(keyword.toLowerCase())
@@ -47,18 +65,50 @@ export default function ProjectListPage() {
       }
       setOpen(false);
     } catch (e) {
-      alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
+      alert("保存失败：" + apiErrorMessage(e));
     } finally {
       setSaving(false);
     }
   }
 
-  async function handleDelete(p: Project) {
-    if (!confirm(`确定删除项目「${p.name}」？此操作不可恢复。`)) return;
+  /** 点删除先查影响面：清单是查出来的事实，不是"将删除相关数据"这种没信息量的话。 */
+  async function askDelete(p: Project) {
+    setPendingDelete(p);
+    setImpact(null);
+    setImpactError(null);
+    setDeletedTip(null);
     try {
-      await deleteProject(p.id);
+      setImpact(await fetchProjectDeleteImpact(p.id));
     } catch (e) {
-      alert("删除失败：" + (e instanceof Error ? e.message : "未知错误"));
+      setImpactError(apiErrorMessage(e, "无法统计关联数据"));
+    }
+  }
+
+  function closeDelete() {
+    if (deleting) return;
+    setPendingDelete(null);
+    setImpact(null);
+    setImpactError(null);
+  }
+
+  async function confirmDelete() {
+    if (!pendingDelete) return;
+    setDeleting(true);
+    try {
+      const result = await deleteProject(pendingDelete.id);
+      setDeletedTip(
+        result.total > 0
+          ? `已删除项目「${result.project_name}」及其 ${result.total} 项关联数据（${result.items
+              .map((i) => `${i.label} ${i.count}`)
+              .join("、")}）`
+          : `已删除项目「${result.project_name}」（名下没有关联数据）`
+      );
+      setPendingDelete(null);
+      setImpact(null);
+    } catch (e) {
+      alert("删除失败：" + apiErrorMessage(e));
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -88,6 +138,20 @@ export default function ProjectListPage() {
         }
       />
 
+      {/* 删除结果提示：删了什么、删了多少，删完仍留在页面上（不是一闪而过的 toast） */}
+      {deletedTip && (
+        <div className="flex items-start gap-3 rounded-lg border border-border bg-muted/40 px-4 py-3 text-small text-foreground">
+          <span className="flex-1">{deletedTip}</span>
+          <button
+            onClick={() => setDeletedTip(null)}
+            className="text-muted-foreground transition-colors hover:text-foreground"
+            aria-label="关闭提示"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
       {/* Loading 态 */}
       {isLoading ? (
         <div className="flex items-center justify-center py-20 text-muted-foreground">
@@ -96,7 +160,10 @@ export default function ProjectListPage() {
         </div>
       ) : error ? (
         <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-6 text-center text-body text-destructive">
-          加载失败，请确认后端服务已启动（http://127.0.0.1:3088）
+          {/* 别在这里写死后端地址：容器部署时后端在 compose 内网（backend:3088），
+              浏览器根本不直连它，写 127.0.0.1:3088 会把人指错方向。
+              拦截器已把"后端没起 / 超时 / 5xx"翻成指得到层的人话，直接显示那句。 */}
+          {apiErrorMessage(error, "加载失败：请确认后端服务已启动")}
         </div>
       ) : filtered.length === 0 ? (
         <EmptyState
@@ -127,7 +194,7 @@ export default function ProjectListPage() {
                     <Pencil className="h-4 w-4" />
                   </button>
                   <button
-                    onClick={() => handleDelete(p)}
+                    onClick={() => askDelete(p)}
                     className="rounded p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-destructive"
                   >
                     <Trash2 className="h-4 w-4" />
@@ -146,6 +213,66 @@ export default function ProjectListPage() {
           ))}
         </div>
       )}
+
+      {/* 删除确认弹窗：先把"会一起删掉什么"摊开给用户看 */}
+      <Modal
+        open={!!pendingDelete}
+        onClose={closeDelete}
+        title="删除项目"
+        footer={
+          <>
+            <Button variant="default" onClick={closeDelete} disabled={deleting}>
+              取消
+            </Button>
+            <Button variant="danger" onClick={confirmDelete} disabled={deleting || !impact}>
+              {deleting ? "删除中…" : "确认删除"}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <div className="flex gap-3 rounded-md border border-destructive/30 bg-destructive/5 p-3">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
+            <p className="text-small text-foreground">
+              即将永久删除项目
+              <span className="font-semibold">「{pendingDelete?.name}」</span>
+              及其名下的全部数据，<span className="font-semibold text-destructive">删除后无法恢复</span>
+              （包含磁盘上的报告文件与截图）。
+            </p>
+          </div>
+
+          {impactError ? (
+            <p className="text-small text-destructive">统计关联数据失败：{impactError}</p>
+          ) : !impact ? (
+            <div className="flex items-center gap-2 text-small text-muted-foreground">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              正在统计关联数据…
+            </div>
+          ) : impact.total === 0 ? (
+            <p className="text-small text-muted-foreground">该项目名下暂无关联数据。</p>
+          ) : (
+            <div>
+              <div className="mb-2 flex items-baseline justify-between">
+                <span className="text-small text-muted-foreground">将一并删除</span>
+                <span className="tnum text-small font-semibold text-foreground">
+                  合计 {impact.total} 项
+                </span>
+              </div>
+              <ul className="divide-y divide-border/60 rounded-md border border-border">
+                {impact.items.map((it) => (
+                  <li
+                    key={it.key}
+                    className="flex items-center justify-between px-3 py-2 text-small"
+                  >
+                    <span className="text-muted-foreground">{it.label}</span>
+                    <span className="tnum font-medium text-foreground">{it.count}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      </Modal>
 
       {/* 新建/编辑弹窗 */}
       <Modal

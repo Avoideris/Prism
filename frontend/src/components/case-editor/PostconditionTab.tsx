@@ -4,6 +4,7 @@ import { Trash2, Plus, FileCode, Database } from "lucide-react";
 import { Button, Input, Select, Card } from "@/components/ui";
 import { useTestScripts, useDBConnections } from "@/lib/hooks";
 import { CodeEditor } from "./CodeEditor";
+import { JsSandboxNote } from "./JsSandboxNote";
 import type { CaseDraft, Dependency } from "./types";
 
 /**
@@ -107,11 +108,7 @@ export function PostconditionTab({
           </p>
         )}
 
-        {!isSql && draft.post_language === "javascript" && (
-          <p className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-small text-warning">
-            JS 后置脚本可保存，但执行引擎暂不支持，运行时会跳过。
-          </p>
-        )}
+        {!isSql && draft.post_language === "javascript" && <JsSandboxNote kind="后置" />}
       </div>
 
       {/* 右侧栏：脚本模式才显示脚本列表 + 依赖（SQL 模式不需要）。 */}

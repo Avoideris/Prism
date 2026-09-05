@@ -14,6 +14,7 @@ import {
   ResponsiveContainer,
 } from "recharts";
 import { useDashboardStats, useRecentExecutions, useDashboardTrend } from "@/lib/hooks";
+import { triggerLabel } from "@/lib/utils";
 import {
   PageHeader,
   StatusBadge,
@@ -246,7 +247,7 @@ export default function DashboardPage() {
                     <td className="py-3.5 pr-4 tnum text-muted-foreground">
                       {r.passed} / {r.total}
                     </td>
-                    <td className="py-3.5 pr-4 text-muted-foreground">{r.triggered_by}</td>
+                    <td className="py-3.5 pr-4 text-muted-foreground">{triggerLabel(r.triggered_by)}</td>
                   </tr>
                 ))
               )}

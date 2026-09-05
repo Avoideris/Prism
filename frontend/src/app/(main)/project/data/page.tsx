@@ -5,10 +5,12 @@ import { Plus, Trash2, Pencil } from "lucide-react";
 import {
   PageHeader,
   Button,
+  Card,
   Select,
   Input,
   Textarea,
   Table,
+  Tabs,
   Modal,
   EmptyState,
   type Column,
@@ -21,13 +23,29 @@ import {
   deleteVariable,
   type Variable,
 } from "@/lib/hooks";
+import { ParamDatasetPanel } from "@/components/param-data/ParamDatasetPanel";
+import { BuiltinsPanel } from "@/components/builtins/BuiltinsPanel";
 
+/**
+ * 数据管理（§3.7）——三个页签：
+ *
+ * - 全局变量：单值变量，用例里以 ${名} 引用。
+ * - 参数化数据：列 + 行的数据集，用例显式绑定后一行 = 一个 pytest 测试项。
+ * - 内置函数：`${$uuid}` 这类动态值的速查清单（§5.32）。清单来自后端注册表，
+ *   放在这一页是因为「我能写什么」的两半（变量与函数）应当在同一屏里看全。
+ *
+ * 历史上参数化寄生在 scope="param" 的变量里（值是一个 JSON 文本框）。那条隐式
+ * 路径仍然有效（用例里出现 ${键} 即被驱动），但**不再作为新建入口**：新建变量
+ * 只给「全局变量」，参数化一律去右边页签建数据集。已存在的 param 变量仍可编辑，
+ * 免得老项目改不动自己的数据。
+ */
 export default function DataManagementPage() {
   const { data: projects } = useProjects();
   const [projectId, setProjectId] = useState<number | null>(null);
   const activeProject = projectId ?? projects?.[0]?.id ?? null;
   const { data: variables, isLoading } = useVariables(activeProject);
 
+  const [tab, setTab] = useState("variables");
   const [modalOpen, setModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editing, setEditing] = useState<Variable | null>(null);
@@ -99,8 +117,13 @@ export default function DataManagementPage() {
               ? "inline-flex rounded bg-accent/10 px-2 py-0.5 text-small font-medium text-accent"
               : "inline-flex rounded bg-muted px-2 py-0.5 text-small font-medium text-muted-foreground"
           }
+          title={
+            r.scope === "param"
+              ? "旧式参数化（值是 JSON 文本）。执行时仍按 ${键} 隐式驱动；新数据建议改用「参数化数据」页签"
+              : undefined
+          }
         >
-          {r.scope === "param" ? "参数化" : "全局变量"}
+          {r.scope === "param" ? "参数化（旧式）" : "全局变量"}
         </span>
       ),
     },
@@ -139,17 +162,21 @@ export default function DataManagementPage() {
     },
   ];
 
+  const isLegacyParam = form.scope === "param";
+
   return (
     <div className="space-y-8">
       <PageHeader
         eyebrow="03 / 项目"
         title="数据管理"
-        description="按项目维护全局变量与参数化数据集（数据集被用例 ${变量名} 引用时按行驱动多次执行）"
+        description="按项目维护全局变量与参数化数据集（数据集被用例绑定后，一行数据 = 一个 pytest 测试项）"
         actions={
-          <Button onClick={openCreate} disabled={!activeProject}>
-            <Plus className="h-4 w-4" />
-            新建变量
-          </Button>
+          tab === "variables" ? (
+            <Button onClick={openCreate} disabled={!activeProject}>
+              <Plus className="h-4 w-4" />
+              新建变量
+            </Button>
+          ) : undefined
         }
       />
 
@@ -170,13 +197,30 @@ export default function DataManagementPage() {
         </div>
       </div>
 
-      {isLoading ? (
-        <div className="py-12 text-center text-small text-muted-foreground">加载中…</div>
-      ) : !variables || variables.length === 0 ? (
-        <EmptyState title="暂无变量，点击右上角新建全局变量或参数化数据集" />
-      ) : (
-        <Table columns={columns} data={variables} />
-      )}
+      <Card className="p-4">
+        <Tabs
+          tabs={[
+            { key: "variables", label: "全局变量" },
+            { key: "datasets", label: "参数化数据" },
+            { key: "builtins", label: "内置函数" },
+          ]}
+          active={tab}
+          onChange={setTab}
+        />
+        <div className="pt-5">
+          {tab === "variables" &&
+            (isLoading ? (
+              <div className="py-12 text-center text-small text-muted-foreground">加载中…</div>
+            ) : !variables || variables.length === 0 ? (
+              <EmptyState title="暂无变量，点击右上角新建全局变量" />
+            ) : (
+              <Table columns={columns} data={variables} />
+            ))}
+          {tab === "datasets" && <ParamDatasetPanel projectId={activeProject} />}
+          {/* 常驻的那份速查清单：变量就在同一页，参数化与内置函数同源同页（§5.32） */}
+          {tab === "builtins" && <BuiltinsPanel projectId={activeProject} />}
+        </div>
+      </Card>
 
       <Modal
         open={modalOpen}
@@ -203,17 +247,21 @@ export default function DataManagementPage() {
               placeholder="如 base_token"
             />
           </div>
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">类型</label>
-            <Select
-              className="w-full"
-              value={form.scope}
-              onChange={(e) => setForm({ ...form, scope: e.target.value })}
-            >
-              <option value="global">全局变量</option>
-              <option value="param">参数化数据集</option>
-            </Select>
-          </div>
+          {/* 类型下拉只在编辑旧式 param 变量时出现：新建一律是全局变量，
+              参数化去「参数化数据」页签建结构化数据集。 */}
+          {isLegacyParam && (
+            <div>
+              <label className="mb-1.5 block text-small text-muted-foreground">类型</label>
+              <Select
+                className="w-full"
+                value={form.scope}
+                onChange={(e) => setForm({ ...form, scope: e.target.value })}
+              >
+                <option value="param">参数化数据集（旧式 JSON）</option>
+                <option value="global">全局变量</option>
+              </Select>
+            </div>
+          )}
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">值</label>
             <Textarea
@@ -221,14 +269,14 @@ export default function DataManagementPage() {
               value={form.value}
               onChange={(e) => setForm({ ...form, value: e.target.value })}
               placeholder={
-                form.scope === "param"
+                isLegacyParam
                   ? '对象数组：[{"username":"a","pwd":"1"},{"username":"b","pwd":"2"}]\n标量数组：["a","b"]'
                   : "变量值"
               }
-              rows={form.scope === "param" ? 5 : 3}
+              rows={isLegacyParam ? 5 : 3}
             />
-            {form.scope === "param" && (
-              /* 参数化数据集的执行语义（§3.7）——不写在这儿用户无从得知何时会被展开 */
+            {isLegacyParam && (
+              /* 旧式参数化的执行语义（§3.7 隐式兜底）——不写在这儿用户无从得知何时会被展开 */
               <div className="mt-2 space-y-1 rounded-lg border border-border bg-muted/30 p-3 text-caption text-muted-foreground">
                 <p>
                   <span className="font-medium text-foreground">对象数组</span>
@@ -244,6 +292,10 @@ export default function DataManagementPage() {
                   即被该数据集驱动：执行时按数据行展开成多次执行，未引用的用例不受影响。
                 </p>
                 <p>单个数据集最多驱动 200 行，超出部分会在执行结果里提示并截断。</p>
+                <p className="text-warning">
+                  这是旧式隐式路径，仍然有效但不再新增入口。新数据请到「参数化数据」页签建数据集：
+                  能勾选行、能标注不启用与预期失败，并直接落成 pytest 参数化。
+                </p>
               </div>
             )}
           </div>

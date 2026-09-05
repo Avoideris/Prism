@@ -74,7 +74,16 @@ export default function DatabasesPage() {
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState<number | null>(null);
   const [testResult, setTestResult] = useState<
-    Record<number, { reachable: boolean; message: string; driver?: string | null; stage?: string | null }>
+    Record<
+      number,
+      {
+        reachable: boolean;
+        message: string;
+        driver?: string | null;
+        stage?: string | null;
+        note?: string | null;
+      }
+    >
   >({});
   const [form, setForm] = useState({
     name: "",
@@ -160,6 +169,7 @@ export default function DatabasesPage() {
           message: res.message,
           driver: res.data.driver,
           stage: res.data.stage,
+          note: res.data.note,
         },
       }));
     } catch (error) {
@@ -207,9 +217,19 @@ export default function DatabasesPage() {
             <span className="inline-flex items-center gap-1 font-medium">
               <CheckCircle2 className="h-3.5 w-3.5" /> 可连接
             </span>
-            <p className="mt-0.5 line-clamp-2 text-caption text-muted-foreground">
+            {/* 与失败分支同为 3 行。量过：库名留空那条结论（末尾是「请填写实际库名后再测一次」）
+                在实测 316px 列宽下正好占 2 行，clamp-2 也剪不到它——这一行是余量，不是修 Bug。
+                留余量的理由是**被剪掉的恰好是末尾那句祈使句**：列再窄一点、文案再长半句就没了。
+                （clamp 在这页是真会裁的：同款 clamp-2 把下面那条 note 从 108px 裁到 36px。） */}
+            <p className="mt-0.5 line-clamp-3 text-caption text-muted-foreground">
               {testResult[r.id].message}
             </p>
+            {/* note 讲的是验证范围或本机环境，不是结论本身，弱化一档展示 */}
+            {testResult[r.id].note ? (
+              <p className="mt-0.5 line-clamp-2 text-caption text-muted-foreground/70">
+                {testResult[r.id].note}
+              </p>
+            ) : null}
           </div>
         ) : (
           <div className="max-w-md text-small text-destructive" title={testResult[r.id].message}>
@@ -219,6 +239,12 @@ export default function DatabasesPage() {
             <p className="mt-0.5 line-clamp-3 text-caption text-destructive/90">
               {testResult[r.id].message}
             </p>
+            {/* 环境提示不能和失败原因同权并列，否则会把排查引向驱动 */}
+            {testResult[r.id].note ? (
+              <p className="mt-0.5 line-clamp-2 text-caption text-muted-foreground/70">
+                {testResult[r.id].note}
+              </p>
+            ) : null}
           </div>
         ),
     },
@@ -375,11 +401,14 @@ export default function DatabasesPage() {
             </div>
           </div>
           <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">数据库名</label>
+            <label className="mb-1.5 block text-small text-muted-foreground">
+              数据库名 <span className="text-muted-foreground/60">（选填）</span>
+            </label>
             <Input
               className="w-full"
               value={form.database}
               onChange={(e) => setForm({ ...form, database: e.target.value })}
+              placeholder="留空则测连默认库，仅验证主机/端口/账号"
             />
           </div>
         </div>

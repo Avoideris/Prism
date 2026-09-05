@@ -63,7 +63,14 @@ export const useAuth = create<AuthState>((set) => ({
     if (typeof window === "undefined") return;
     const token = localStorage.getItem(TOKEN_KEY);
     const userRaw = localStorage.getItem(USER_KEY);
-    const user = userRaw ? (JSON.parse(userRaw) as AuthUser) : null;
+    let user: AuthUser | null = null;
+    if (userRaw) {
+      try {
+        user = JSON.parse(userRaw) as AuthUser;
+      } catch {
+        localStorage.removeItem(USER_KEY);
+      }
+    }
     if (user && !user.permissions) user.permissions = flattenPermissions(user.roles);
     set({ token, user, ready: true });
   },

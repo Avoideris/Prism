@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Trash2, Plus, Code2, Table2, Wand2 } from "lucide-react";
 import { Button, Input } from "@/components/ui";
+import { BuiltinsButton } from "@/components/builtins/BuiltinsButton";
 import type { KVRow } from "./model";
 
 export { parseKV, serializeKV } from "./model";
@@ -107,12 +108,14 @@ export function ApiParamsDual({
   label,
   rows,
   onChange,
+  projectId,
 }: {
   label: string;
   rows: KVRow[];
   onChange: (v: KVRow[]) => void;
+  projectId?: number | null;
 }) {
-  return <DualView label={label} rows={rows} onChange={onChange} />;
+  return <DualView label={label} rows={rows} onChange={onChange} projectId={projectId} />;
 }
 
 /** 双视图通用壳：表格 ↔ JSON，含格式化。 */
@@ -120,10 +123,13 @@ export function DualView({
   label,
   rows,
   onChange,
+  projectId,
 }: {
   label: string;
   rows: KVRow[];
   onChange: (v: KVRow[]) => void;
+  /** 给得出来就在工具条上挂 fx 清单按钮（Headers / Params / 表单字段共用这一处） */
+  projectId?: number | null;
 }) {
   const [view, setView] = useState<"table" | "json">("table");
   const [jsonText, setJsonText] = useState("");
@@ -166,6 +172,7 @@ export function DualView({
       <div className="flex items-center justify-between">
         <span className="text-small font-medium text-foreground">{label}</span>
         <div className="flex items-center gap-1">
+          {projectId !== undefined && <BuiltinsButton projectId={projectId} label="变量/函数" />}
           {view === "json" && (
             <Button variant="ghost" size="sm" onClick={formatJson} title="格式化 JSON">
               <Wand2 className="h-3.5 w-3.5" /> 格式化

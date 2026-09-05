@@ -1,7 +1,8 @@
-"""测试设计相关 schemas：接口 Api + 用例 TestCase。"""
+"""测试设计相关 schemas：接口 Api + 接口夹具 ApiFixture + 用例 TestCase。"""
+import json
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 
 # ==================== 接口 Api ====================
@@ -15,6 +16,7 @@ class ApiCreate(BaseModel):
     params: str | None = None
     body: str | None = None
     assertions: str | None = None
+    extractors: str | None = None
     pre_language: str = "python"
     pre_script: str | None = None
     pre_dependencies: str | None = None
@@ -29,6 +31,7 @@ class ApiUpdate(BaseModel):
     params: str | None = None
     body: str | None = None
     assertions: str | None = None
+    extractors: str | None = None
     pre_language: str | None = None
     pre_script: str | None = None
     pre_dependencies: str | None = None
@@ -45,6 +48,7 @@ class ApiOut(BaseModel):
     params: str | None
     body: str | None
     assertions: str | None
+    extractors: str | None
     pre_language: str
     pre_script: str | None
     pre_dependencies: str | None
@@ -54,7 +58,94 @@ class ApiOut(BaseModel):
         from_attributes = True
 
 
+# ==================== 接口夹具 ApiFixture ====================
+# 与本文件其它 schema 的一处刻意差异：`suite_ids` 用 `list[int]` 而不是 JSON 字符串。
+# headers/body/assertions 那些是**用户任意 JSON**，pydantic 帮不上忙才存原文；
+# suite_ids 是纯 int 数组，能在边界上校验就别留到计划期在线程池里炸。
+class ApiFixtureCreate(BaseModel):
+    project_id: int
+    name: str
+    description: str | None = None
+    scope: str = "session"
+    setup_kind: str = "api"
+    setup_api_id: int | None = None
+    setup_language: str = "python"
+    setup_script: str | None = None
+    teardown_kind: str = "none"
+    teardown_api_id: int | None = None
+    teardown_language: str = "python"
+    teardown_script: str | None = None
+    teardown_db_conn_id: int | None = None
+    apply_to: str = "project"
+    suite_ids: list[int] | None = None
+    order_no: int = 0
+    enabled: int = 1
+
+
+class ApiFixtureUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    scope: str | None = None
+    setup_kind: str | None = None
+    setup_api_id: int | None = None
+    setup_language: str | None = None
+    setup_script: str | None = None
+    teardown_kind: str | None = None
+    teardown_api_id: int | None = None
+    teardown_language: str | None = None
+    teardown_script: str | None = None
+    teardown_db_conn_id: int | None = None
+    apply_to: str | None = None
+    suite_ids: list[int] | None = None
+    order_no: int | None = None
+    enabled: int | None = None
+
+
+class ApiFixtureOut(BaseModel):
+    id: int
+    project_id: int
+    name: str
+    description: str | None
+    scope: str
+    setup_kind: str
+    setup_api_id: int | None
+    setup_language: str
+    setup_script: str | None
+    teardown_kind: str
+    teardown_api_id: int | None
+    teardown_language: str
+    teardown_script: str | None
+    teardown_db_conn_id: int | None
+    apply_to: str
+    suite_ids: list[int] | None = None
+    order_no: int
+    enabled: int
+    created_at: datetime | None = None
+
+    # 库里存的是 JSON 文本，出参给前端 int 数组。脏值（历史手工改库、非数组 JSON）
+    # 一律降级成 None 而不是抛 500——读列表不该因为一行坏数据整页打不开。
+    @field_validator("suite_ids", mode="before")
+    @classmethod
+    def _parse_suite_ids(cls, v):
+        if v is None or isinstance(v, list):
+            return v
+        if isinstance(v, str):
+            if not v.strip():
+                return None
+            try:
+                parsed = json.loads(v)
+            except (ValueError, TypeError):
+                return None
+            if isinstance(parsed, list):
+                return [int(x) for x in parsed if isinstance(x, (int, str)) and str(x).lstrip("-").isdigit()]
+        return None
+
+    class Config:
+        from_attributes = True
+
+
 # ==================== 用例 TestCase ====================
+# 提取器（extractors）**不在用例 schema 里**：只在接口资产上维护（§5.35 单源）。
 class CaseCreate(BaseModel):
     project_id: int
     name: str
@@ -64,7 +155,6 @@ class CaseCreate(BaseModel):
     api_id: int | None = None
     request: str | None = None
     assertions: str | None = None
-    extractors: str | None = None
     ui_steps: str | None = None
     script_source: str | None = None
     api_steps: str | None = None
@@ -77,6 +167,9 @@ class CaseCreate(BaseModel):
     post_dependencies: str | None = None
     post_db_conn_id: int | None = None
     db_conn_id: int | None = None
+    # 参数化数据（§3.7）：绑定的数据集 + 勾选的行 id（JSON int 数组，空=全部行）
+    param_dataset_id: int | None = None
+    param_row_ids: str | None = None
 
 
 class CaseUpdate(BaseModel):
@@ -87,7 +180,6 @@ class CaseUpdate(BaseModel):
     api_id: int | None = None
     request: str | None = None
     assertions: str | None = None
-    extractors: str | None = None
     ui_steps: str | None = None
     script_source: str | None = None
     api_steps: str | None = None
@@ -100,6 +192,8 @@ class CaseUpdate(BaseModel):
     post_dependencies: str | None = None
     post_db_conn_id: int | None = None
     db_conn_id: int | None = None
+    param_dataset_id: int | None = None
+    param_row_ids: str | None = None
 
 
 class CaseOut(BaseModel):
@@ -112,7 +206,6 @@ class CaseOut(BaseModel):
     api_id: int | None
     request: str | None
     assertions: str | None
-    extractors: str | None
     ui_steps: str | None
     script_source: str | None = None
     api_steps: str | None = None
@@ -125,6 +218,8 @@ class CaseOut(BaseModel):
     post_dependencies: str | None = None
     post_db_conn_id: int | None = None
     db_conn_id: int | None = None
+    param_dataset_id: int | None = None
+    param_row_ids: str | None = None
     created_at: datetime | None = None
 
     class Config:

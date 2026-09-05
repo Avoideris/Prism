@@ -35,6 +35,7 @@ export const PAGE_REGISTRY: PageRegistryEntry[] = [
   { key: "execution.performance", label: "性能测试", load: () => import("@/app/(main)/execution/performance/page") },
   { key: "execution.reports", label: "报告管理", load: () => import("@/app/(main)/execution/reports/page") },
   { key: "execution.ci", label: "CI 触发", load: () => import("@/app/(main)/execution/ci/page") },
+  { key: "execution.schedules", label: "定时任务", load: () => import("@/app/(main)/execution/schedules/page") },
   { key: "execution.notifications", label: "通知配置", load: () => import("@/app/(main)/execution/notifications/page") },
   { key: "system.users", label: "用户管理", load: () => import("@/app/(main)/system/users/page") },
   { key: "system.roles", label: "角色管理", load: () => import("@/app/(main)/system/roles/page") },

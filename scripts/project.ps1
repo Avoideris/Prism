@@ -10,7 +10,7 @@ param(
     #   frontend - next build output served by next start; every route is
     #              prebuilt, so switching menus no longer waits for on-demand
     #              compilation (dev pays 1-3s the first time each route opens).
-    #   backend  - uvicorn without --reload, and DEBUG=false.
+    #   backend  - a bare uvicorn with no file watcher, and DEBUG=false.
     # The frontend bundle goes to frontend\.next-prod (via NEXT_DIST_DIR, see
     # next.config.js) so it never overwrites the dev .next cache; switching
     # modes back and forth does not invalidate the other one's cache.
@@ -121,7 +121,7 @@ function Get-ServiceRunningMode {
       Decide whether the service listening on a port runs in dev or prod mode.
       This reads the process chain command lines instead of the state file, so
       processes left over from an earlier session are still classified right.
-        backend  - "--reload" on the command line means dev.
+        backend  - dev is supervised by watchfiles; prod is a bare uvicorn.
         frontend - in dev the listener is start-server.js whose parent is
                    "next dev"; in prod the listener itself is "next start".
                    One of the two always shows up somewhere in the chain.
@@ -139,7 +139,10 @@ function Get-ServiceRunningMode {
     }
 
     if ($Service -eq "backend") {
-        if ($lines -match "--reload") {
+        # dev is supervised by watchfiles (see the backend launch in Start-Prism).
+        # "--reload" still counts as dev so a backend left running from before
+        # that change is classified right instead of being adopted as prod.
+        if (($lines -match "watchfiles") -or ($lines -match "--reload")) {
             return "dev"
         }
         return "prod"
@@ -221,6 +224,40 @@ function Stop-ProcessTree {
     return $LASTEXITCODE -eq 0
 }
 
+function Stop-StrayServiceProcesses {
+    <#
+      Kill service processes that neither the state file nor the port lookup can
+      see. In dev the backend is watchfiles plus a uvicorn child, so a supervisor
+      whose child died holds no port and is recorded nowhere -- yet it still
+      watches app\ and will spawn a server that fights for the port on the next
+      edit. Two of those supervisors were found running side by side during the
+      switch away from "uvicorn --reload", which is what this sweep prevents.
+      Matching goes through Test-ProjectServiceProcess, which for the backend
+      demands the project path plus uvicorn, app.main:app and the port, so it
+      cannot reach an unrelated process. Callers pass -SweepStrays for the backend
+      only: the frontend has no supervisor topology, and its looser marker (the
+      frontend directory plus "npm") would also match an unrelated npm command.
+    #>
+    param(
+        [ValidateSet("backend", "frontend")]
+        [string]$Service
+    )
+
+    $stopped = $false
+    $strays = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { Test-ProjectServiceProcess -Process $_ -Service $Service })
+    foreach ($stray in $strays) {
+        $strayId = [int]$stray.ProcessId
+        # Killing one tree root can already have taken this entry with it.
+        if ($null -eq (Get-Process -Id $strayId -ErrorAction SilentlyContinue)) {
+            continue
+        }
+        Write-Status "Stopping stray $Service process tree (PID $strayId) ..."
+        $stopped = (Stop-ProcessTree -ProcessId $strayId) -or $stopped
+    }
+    return $stopped
+}
+
 function Confirm-StateProcess {
     param($State)
 
@@ -253,7 +290,10 @@ function Start-PrismService {
         # code. Dev keeps adopting on purpose: it hot-reloads anyway, and
         # restarting would throw away the in-memory webpack cache that makes
         # already-visited routes fast.
-        [switch]$ForceRestart
+        [switch]$ForceRestart,
+        # Sweep leftover processes that hold no port before launching. Backend
+        # only -- see Stop-StrayServiceProcesses for why.
+        [switch]$SweepStrays
     )
 
     $listenerProcessId = Get-ListenerProcessId -Port $Port
@@ -290,6 +330,14 @@ function Start-PrismService {
 
     $stdoutLog = Join-Path $LogDirectory "$Service.log"
     $stderrLog = Join-Path $LogDirectory "$Service.error.log"
+    if ($SweepStrays) {
+        # The port is free by now: an owner would either have been adopted (early
+        # return above) or stopped. So anything still matching the service markers
+        # is a leftover with no port, and letting it live would put two file
+        # watchers on app\ -- the next edit would then start two servers racing
+        # for the port, one of which dies with nothing but a bind error.
+        Stop-StrayServiceProcesses -Service $Service | Out-Null
+    }
     Write-Status "Starting $Service on port $Port ($Mode mode) ..."
     $process = Start-Process -FilePath $Executable `
         -ArgumentList $Arguments `
@@ -424,18 +472,78 @@ function Start-Prism {
         Write-Warning "-Rebuild only applies to -Prod; ignoring it in dev mode."
     }
 
-    # Backend: dev keeps --reload and the DEBUG value from .env; prod drops
-    # --reload and forces DEBUG=false through an environment variable --
+    # Backend: dev hot-reloads and keeps the DEBUG value from .env; prod runs a
+    # plain server and forces DEBUG=false through an environment variable --
     # pydantic-settings ranks environment variables above .env, so there is no
     # need to edit backend\.env.
     # Keep a single worker in both modes: exec_stream's event bus (_buses) is an
     # in-process dict and Redis is only an optional backplane, so multiple
     # workers would break SSE execution logs whenever Redis is not running.
-    $backendArguments = @("-m", "uvicorn", "app.main:app")
-    if (-not $Prod) {
-        $backendArguments += "--reload"
+    if ($Prod) {
+        $backendArguments = @("-m", "uvicorn", "app.main:app")
     }
-    $backendArguments += @("--host", "0.0.0.0", "--port", [string]$BackendPort)
+    else {
+        # Hot reload is supervised by watchfiles instead of "uvicorn --reload",
+        # because --reload deadlocks on Windows. Measured on this machine: the
+        # log prints "Reloading..." and never prints "Started server process"
+        # again, the old child keeps serving stale code with /health still at
+        # 200, and a second edit does not even produce a second "Reloading..."
+        # line (observed stuck for 5.5 hours). Cause is in uvicorn itself --
+        # supervisors/basereload.py restart() notifies the child with
+        # os.kill(pid, CTRL_C_EVENT) and then calls self.process.join() with no
+        # timeout. Under Start-Process with redirected output there is no usable
+        # console, the child never receives the event (it never even logs
+        # "Shutting down"), and the reloader blocks forever. --timeout-graceful-
+        # shutdown does not help: that only caps the wait *inside* a shutdown
+        # that never begins.
+        # watchfiles stops the child with os.kill(pid, signal.SIGINT), which on
+        # Windows is TerminateProcess -- no console and no cooperation from the
+        # child needed. It is not a new dependency: watchfiles ships with
+        # uvicorn[standard] (requirements.txt) and is what --reload uses anyway.
+        # Watch only app\: the default is the whole cwd, which here also walks
+        # uploads\, allure_reports\, reports_output\ and .pytest_cache\, and
+        # editing tests\ or alembic\ would bounce the server for nothing.
+        # .env is not watched (it never was -- reload only tracks *.py), so
+        # changing it still needs stop.bat + start.bat.
+        # The inner command spells out the venv interpreter by absolute path. A
+        # bare "python" was tried first and silently ran the WRONG one: watchfiles
+        # starts the command from a multiprocessing spawn child whose own image is
+        # sys._base_executable (the base interpreter, not the venv copy), and
+        # CreateProcess resolves a bare program name against the calling image's
+        # directory BEFORE PATH -- so the server came up on the system Python with
+        # system site-packages, ignoring the venv, while /health still answered
+        # 200. Prepending the venv to PATH does not change that search order.
+        # watchfiles splits this command with shlex.split(posix=$false), which
+        # cannot express a quoted path (the quotes survive into the token), so a
+        # space in the interpreter path is refused outright instead of silently
+        # falling back to the wrong interpreter.
+        if ($python -match "\s") {
+            throw "Dev mode needs a space-free virtualenv path for the file watcher, but got '$python'. Move the project somewhere without spaces, or use start.bat -Prod."
+        }
+        # The inner command must arrive as ONE argv element, but Start-Process
+        # joins -ArgumentList with plain spaces and does not quote elements that
+        # contain them, so the quotes are written here by hand -- without them
+        # watchfiles takes the interpreter as its target and the rest as watch
+        # paths.
+        $backendArguments = @(
+            "-m", "watchfiles",
+            "--filter", "python",
+            "--sigint-timeout", "2",
+            # Do NOT switch this to the venv's uvicorn.exe: this venv was created at
+            # F:\new_ai\venv (see venv\pyvenv.cfg "command") and later moved here, and a
+            # console script bakes the creating interpreter's absolute path into the .exe --
+            # every *.exe in venv\Scripts now points at a path that no longer exists and
+            # exits silently with no output (measured 2026-08-27: `uvicorn.exe --version`
+            # printed nothing, and the watcher's child died instantly while the script only
+            # reported "backend did not become ready"). python.exe -m <module> is immune:
+            # it finds the venv through pyvenv.cfg sitting next to it.
+            ('"{0} -m uvicorn app.main:app --host 0.0.0.0 --port {1}"' -f $python, $BackendPort),
+            "app"
+        )
+    }
+    if ($Prod) {
+        $backendArguments += @("--host", "0.0.0.0", "--port", [string]$BackendPort)
+    }
 
     if ($Prod) {
         $env:DEBUG = "false"
@@ -452,7 +560,8 @@ function Start-Prism {
         -WorkingDirectory $BackendDirectory `
         -ReadyUrl "http://127.0.0.1:$BackendPort/health" `
         -ReadyTimeout 45 `
-        -ForceRestart:$Prod
+        -ForceRestart:$Prod `
+        -SweepStrays
 
     # Frontend: dev runs "next dev" against .next; prod runs "next start"
     # against .next-prod.
@@ -507,7 +616,10 @@ function Stop-PrismService {
     param(
         [ValidateSet("backend", "frontend")]
         [string]$Service,
-        [int]$Port
+        [int]$Port,
+        # Also kill leftovers that hold no port. Backend only -- see
+        # Stop-StrayServiceProcesses for why.
+        [switch]$SweepStrays
     )
 
     $stopped = $false
@@ -541,6 +653,11 @@ function Stop-PrismService {
 
     $remainingProcessId = Get-ListenerProcessId -Port $Port
     if ($null -eq $remainingProcessId) {
+        # Do this after the port is confirmed free, so a supervisor left holding
+        # no port is reported as stopped instead of surviving stop.bat.
+        if ($SweepStrays) {
+            $stopped = (Stop-StrayServiceProcesses -Service $Service) -or $stopped
+        }
         Remove-Item $statePath -Force -ErrorAction SilentlyContinue
         if ($stopped) {
             Write-Status "$Service stopped."
@@ -558,7 +675,7 @@ function Stop-PrismService {
 function Stop-Prism {
     New-Item -ItemType Directory -Force -Path $RuntimeDirectory | Out-Null
     $frontendStopped = Stop-PrismService -Service "frontend" -Port $FrontendPort
-    $backendStopped = Stop-PrismService -Service "backend" -Port $BackendPort
+    $backendStopped = Stop-PrismService -Service "backend" -Port $BackendPort -SweepStrays
 
     if (-not $frontendStopped -or -not $backendStopped) {
         throw "One or more services could not be stopped."

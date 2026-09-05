@@ -540,302 +540,6 @@ html[data-reduce-transparency="1"][data-material="glass"] main {
 
 
 
-/* ============================================================
-   登录页 3D 几何体 —— 纯 CSS 3D，无外部依赖
-   原则：全部走主题 token（primary/accent/vermilion/primary-foreground），
-   换配色/明暗即变色；不写死任何颜色。
-   约束规避：几何体沉淀在 .login-stage 内独立子树，其 transform 不会
-   影响 .login-card（玻璃面）的祖先合成层——两区物理隔离。
-   ============================================================ */
-@layer utilities {
-  .login-perspective {
-    /* 640px 而非 1400px：透视距离越短，近大远小越夸张，立体感主要来自这一项。
-       1400px 接近长焦，六个面几乎等大，立方体看着像贴纸。 */
-    perspective: 640px;
-    perspective-origin: 50% 42%;
-  }
-}
-
-/* —— 3D 浮场舞台：旋转/微倾，鼠标视差由内联 style 细调 —— */
-.login-stage {
-  transform-style: preserve-3d;
-  will-change: transform;
-  /* 视差幅度调大后，鼠标一动就是十几度的跳变；给一段短过渡把它抹成跟随感。
-     只能短（120ms），再长就变成"甩尾"、跟不上手。 */
-  transition: transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-/* —— 单体容器：负责独立轨道的 3D 位置、尺寸、自传速度 —— */
-.login-orb {
-  position: absolute;
-  transform-style: preserve-3d;
-  will-change: transform;
-}
-
-/* —— 公共面：主题色渐变 + 主题描边 + 玻璃半透明 ——
-   材质浓度按"要看得出是个实体"来给：先前整体压低一档，结果六个面糊成一团雾，
-   既看不出体积也读不到面上的关键字。现在把描边/底色/高光都提上来，靠
-   「亮描边 + 斜向渐变 + 底边暗接缝」三件套把每个面单独交代清楚——相邻面能区分，
-   立方体才成立。约束不变：只用主题 token，换配色/明暗自动跟随。 */
-.login-face {
-  position: absolute;
-  inset: 0;
-  border: 1px solid hsl(var(--primary) / 0.72);
-  background:
-    linear-gradient(
-      135deg,
-      hsl(var(--primary) / 0.34),
-      hsl(var(--accent) / 0.16)
-    );
-  /* 顶光 + 底边暗接缝：同一面上下不等亮，才有厚度感；外发光让它离开背景 */
-  box-shadow:
-    inset 0 1px 0 hsl(var(--primary) / 0.55),
-    inset 0 -1px 0 hsl(var(--primary) / 0.28),
-    0 0 34px -4px hsl(var(--primary) / 0.50);
-  backface-visibility: hidden;
-}
-
-/* —— 面上的 pytest 记号：等宽小字，压在几何体表面随之旋转 ——
-   写的都是真能用的东西（assert / fixture / parametrize / conftest / -n auto / allure），
-   而不是装饰性字符——立方体本身就是"保留 pytest 用法"这句话的图示。 */
-.login-face__label {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.8125rem;
-  letter-spacing: 0.06em;
-  /* 字色用 --foreground 而不是面的同色系：面底色提浓后，同色相的字和自己的底
-     只差透明度，等于没对比（accent 面上的 parametrize 几乎读不出来）。
-     foreground 在明暗两套里天然是背景的反色，压在任何一种面色上都清楚。 */
-  color: hsl(var(--foreground) / 0.88);
-  font-weight: 500;
-  text-shadow:
-    0 1px 0 hsl(var(--background) / 0.75),
-    0 0 8px hsl(var(--background) / 0.45);
-  pointer-events: none;
-  user-select: none;
-}
-
-.login-face--accent {
-  /* 比 primary 面更浓一档：左右面与前后面必须一眼分得开，否则转到 45° 时两面糊成一片 */
-  background:
-    linear-gradient(
-      135deg,
-      hsl(var(--accent) / 0.50),
-      hsl(var(--primary) / 0.22)
-    );
-  box-shadow:
-    inset 0 1px 0 hsl(var(--accent) / 0.55),
-    inset 0 -1px 0 hsl(var(--accent) / 0.28),
-    0 0 34px -4px hsl(var(--accent) / 0.50);
-  border-color: hsl(var(--accent) / 0.75);
-}
-
-/* 注：不再按面色覆写 .login-face__label 的颜色——同色相字压同色相面等于没对比。
-   六个面统一用 --foreground 系的字色，面靠底色/描边/打光区分，字只负责被读到。 */
-
-.login-face--vermilion {
-  background:
-    linear-gradient(
-      135deg,
-      hsl(var(--vermilion) / 0.36),
-      hsl(var(--primary) / 0.14)
-    );
-  box-shadow:
-    inset 0 1px 0 hsl(var(--vermilion) / 0.56),
-    inset 0 -1px 0 hsl(var(--vermilion) / 0.28),
-    0 0 32px -4px hsl(var(--vermilion) / 0.50);
-  border-color: hsl(var(--vermilion) / 0.75);
-}
-
-.login-face--vermilion .login-face__label {
-  /* 顶面被打光提亮过，字要更实一点才压得住 */
-  color: hsl(var(--foreground) / 0.92);
-}
-
-/* —— 定向打光：各几何体的 X 轴倾角恒为负（= 俯视，实测负 rotateX 露顶面），
-   顶面永远朝上、底面永远朝下，所以"顶面提亮 / 底面压暗"符合朝向，不会随自转露馅。
-   相邻面亮度不同是立方体成立的关键——六面一样亮就只是个色块。
-   两个必须记住的坑：
-   1. filter 会连带作用到子元素——带 login-face__label 的面上打光会一起改字色。所以只给
-      无字的面（顶/底/小立方体侧面）挂，中心立方体的左右面改用 accent 配色来区分。
-   2. 这一段必须排在 --accent/--vermilion 之后：同为单类选择器、优先级相同，靠源码顺序
-      定胜负，写在前面的话下面这些 border-color 会被配色变体覆盖掉。 —— */
-.login-face--up {
-  /* 提亮只给到 1.16、差额用饱和度补：浅色模式下面色本就淡，再乘 1.35 就是白压白——
-     实测浮岛 A 的 accent 顶面直接从画面上消失了。加饱和在明暗两套里都是"更显眼"，
-     乘亮度只在深色里成立。 */
-  filter: brightness(1.16) saturate(1.45);
-  /* 描边兜底：填充万一还是糊了，轮廓也得把顶面交代清楚。用 --foreground 是因为它在
-     明暗两套里天然是背景的反色，不像面色那样会跟背景同归于尽。 */
-  border-color: hsl(var(--foreground) / 0.3);
-}
-.login-face--down {
-  filter: brightness(0.62) saturate(0.9);
-}
-/* 侧面压暗一档：小立方体六个面同色（中心立方体靠 accent 区分左右，小的没这待遇），
-   于是转到任何角度都是"正面 + 侧面"两块同亮度色块拼在一起，读起来是折起来的卡片
-   而不是实体。给侧面单独降一档，正面/侧面/顶面三个亮度层次齐了才立得住。 */
-.login-face--side {
-  filter: brightness(0.78) saturate(1.02);
-}
-
-/* 关键帧：各几何体一条独立轨道，相位错开避免同步 */
-/* 关键帧：各几何体一条独立轨道，相位错开避免同步。
-   rotateX 一律取负——正号是仰视，露出的是被压暗的底面（见 login-spin-y 处的取证记录）。
-   浮岛 B 本来就是负的，所以之前只有它一个读起来是实体，A/C 是"折起来的卡片"。 */
-@keyframes login-float-a {
-  /* rotateY 从 0/180 偏到 35/215：0 和 180 是正对观察者的姿态，侧面收成一条线，
-     浮岛就成了对折的卡片（浮岛 B 一直读得像实体，就因为它的 40/220 天然避开了这两个角度）。
-     中心立方体靠 -30° 俯角把顶面撑开，浮岛只有 -12~-20° 又小，撑不住，只能靠偏轴解决。 */
-  0%, 100% {
-    transform: translate3d(0, 0, 0) rotateX(-12deg) rotateY(35deg) rotateZ(0deg);
-  }
-  50% {
-    transform: translate3d(0, -28px, 0) rotateX(-20deg) rotateY(215deg) rotateZ(15deg);
-  }
-}
-@keyframes login-float-b {
-  0%, 100% {
-    transform: translate3d(0, -10px, 0) rotateX(-18deg) rotateY(40deg) rotateZ(-10deg);
-  }
-  50% {
-    transform: translate3d(0, 22px, 0) rotateX(-8deg) rotateY(220deg) rotateZ(8deg);
-  }
-}
-@keyframes login-float-c {
-  0%, 100% {
-    transform: translate3d(0, 8px, 0) rotateX(-30deg) rotateY(-20deg) rotateZ(6deg);
-  }
-  50% {
-    transform: translate3d(0, -18px, 0) rotateX(-15deg) rotateY(160deg) rotateZ(-12deg);
-  }
-}
-/* 底层大型柔环慢转，给纵深感 */
-@keyframes login-ring-spin {
-  from { transform: rotateX(70deg) rotateZ(0deg); }
-  to   { transform: rotateX(70deg) rotateZ(360deg); }
-}
-/* 表单卡入场：轻微上浮淡入（无位移外的 transform，玻璃安全） */
-@keyframes login-card-in {
-  from { opacity: 0; transform: translateY(10px); }
-  to   { opacity: 1; transform: translateY(0); }
-}
-
-.login-anim-a { animation: login-float-a 14s ease-in-out infinite; }
-.login-anim-b { animation: login-float-b 18s ease-in-out infinite; }
-.login-anim-c { animation: login-float-c 11s ease-in-out infinite; }
-.login-anim-ring { animation: login-ring-spin 40s linear infinite; }
-.login-card-in { animation: login-card-in 0.5s cubic-bezier(0.22, 1, 0.36, 1); }
-
-/* 登录输入框：使用 3D 舞台同源 token，避免实体白底割裂背景。 */
-.login-input {
-  background:
-    linear-gradient(135deg, hsl(var(--primary) / 0.08), hsl(var(--accent) / 0.05)),
-    hsl(var(--muted) / 0.78);
-  border-color: hsl(var(--primary) / 0.24);
-  box-shadow: inset 0 1px 0 hsl(var(--foreground) / 0.06), 0 0 0 1px hsl(var(--primary) / 0.04);
-}
-
-.login-input:hover {
-  border-color: hsl(var(--primary) / 0.42);
-}
-
-.login-input:focus {
-  background:
-    linear-gradient(135deg, hsl(var(--primary) / 0.12), hsl(var(--accent) / 0.07)),
-    hsl(var(--muted) / 0.88);
-  border-color: hsl(var(--ring));
-  box-shadow: inset 0 1px 0 hsl(var(--foreground) / 0.08), 0 0 0 3px hsl(var(--ring) / 0.18);
-}
-
-/* 玻璃材质保留背后的光晕层；输入框自身不再使用 backdrop-filter，避免嵌套玻璃失真。 */
-[data-material="glass"] .login-input {
-  background:
-    linear-gradient(135deg, hsl(var(--primary) / 0.11), hsl(var(--accent) / 0.07)),
-    hsl(var(--background) / 0.42);
-  border-color: hsl(var(--primary) / 0.28);
-}
-
-.dark .login-input {
-  background:
-    linear-gradient(135deg, hsl(var(--primary) / 0.12), hsl(var(--accent) / 0.08)),
-    hsl(var(--background) / 0.62);
-}
-
-/* Chrome/Edge autofill otherwise paints a fixed white fill over the theme. */
-.login-input:-webkit-autofill,
-.login-input:-webkit-autofill:hover,
-.login-input:-webkit-autofill:focus {
-  -webkit-text-fill-color: hsl(var(--foreground));
-  caret-color: hsl(var(--foreground));
-  -webkit-box-shadow: 0 0 0 1000px hsl(var(--muted) / 0.82) inset, inset 0 1px 0 hsl(var(--foreground) / 0.06);
-  transition: background-color 9999s ease-in-out 0s;
-}
-
-[data-material="glass"] .login-input:-webkit-autofill,
-[data-material="glass"] .login-input:-webkit-autofill:hover,
-[data-material="glass"] .login-input:-webkit-autofill:focus {
-  -webkit-box-shadow: 0 0 0 1000px hsl(var(--background) / 0.42) inset, inset 0 1px 0 hsl(var(--foreground) / 0.06);
-}
-
-/* 整体连续旋转：给中心立方体自转，靠子面翻面显立体。
-   三条硬约束（都是冻结姿态放大取证量出来的，别按"看着差不多"改）：
-   1. rotateX 取负号才是俯视。CSS 里正 rotateX 把上边缘推向远处，露出来的是**底面**
-      （实测正 30° 时可见的是 --alluredir 那一面，被 brightness(0.62) 压暗的恰好是
-      唯一看得见的面）。改负号后看的是顶面，跟"顶光"的打光方向对上，也更像实物摆在桌上。
-   2. rotateY 是 90° 整数倍时立方体正对观察者，侧面收成一条线——那一瞬间它就是一张纸片
-      （实测正对时正面投影高 211px，另一面只剩 48px）。所以 rotateX 必须在这四个角度上
-      给到最大（30°）把顶面撑开。
-   3. rotateY 落在 45° 对角线时本来就同时露两个侧面，不需要靠俯角救，rotateX 收到 16°，
-      顺便让整圈的俯角有起伏——恒定俯角看着像贴纸转圈。
-   于是按 45° 一档采样（每档 12.5% × 20s = 2.5s，linear 下自转仍匀速），
-   任何一帧至少能读到两个面。 */
-@keyframes login-spin-y {
-  0%     { transform: rotateX(-30deg) rotateY(0deg)   rotateZ(-4deg); }
-  12.5%  { transform: rotateX(-16deg) rotateY(45deg)  rotateZ(-2deg); }
-  25%    { transform: rotateX(-30deg) rotateY(90deg)  rotateZ(0deg); }
-  37.5%  { transform: rotateX(-16deg) rotateY(135deg) rotateZ(2deg); }
-  50%    { transform: rotateX(-30deg) rotateY(180deg) rotateZ(4deg); }
-  62.5%  { transform: rotateX(-16deg) rotateY(225deg) rotateZ(2deg); }
-  75%    { transform: rotateX(-30deg) rotateY(270deg) rotateZ(0deg); }
-  87.5%  { transform: rotateX(-16deg) rotateY(315deg) rotateZ(-2deg); }
-  100%   { transform: rotateX(-30deg) rotateY(360deg) rotateZ(-4deg); }
-}
-.login-anim-spin { animation: login-spin-y 20s linear infinite; }
-
-/* 背景光晕：与 [data-app-shell]::before 同款主题色相，作为登录页独立背景 */
-.login-aurora::before,
-.login-aurora::after {
-  content: "";
-  position: absolute;
-  inset: -20%;
-  pointer-events: none;
-  z-index: 0;
-}
-.login-aurora::before {
-  background-image:
-    radial-gradient(48% 42% at 18% 22%, hsl(var(--primary) / 0.30), transparent 66%),
-    radial-gradient(44% 38% at 82% 80%, hsl(var(--accent) / 0.24), transparent 66%);
-  filter: blur(40px);
-}
-.login-aurora::after {
-  background-image:
-    radial-gradient(38% 32% at 70% 18%, hsl(var(--vermilion) / 0.16), transparent 70%);
-  filter: blur(60px);
-}
-.dark .login-aurora::before {
-  background-image:
-    radial-gradient(54% 46% at 16% 18%, hsl(var(--primary) / 0.42), transparent 68%),
-    radial-gradient(50% 42% at 84% 84%, hsl(var(--accent) / 0.36), transparent 68%);
-}
-.dark .login-aurora::after {
-  background-image:
-    radial-gradient(40% 34% at 72% 20%, hsl(var(--vermilion) / 0.24), transparent 72%);
-}
 
 /* C10 Slider — native range, 20px thumb, no transform (glass-safe) */
 .slider-input::-webkit-slider-runnable-track {
@@ -950,47 +654,72 @@ html[data-reduce-transparency="1"][data-material="glass"] main {
 [data-shell-deep] .sidebar-deep-muted { color: hsl(var(--shell-muted)); }
 [data-shell-deep] .sidebar-deep-faint { color: hsl(var(--shell-faint)); }
 
-/* —— Art Design Pro 选中态：左侧 3px 主色竖条 + 主色淡底 + 主色文字 ——
-   配合 Sidebar 的 .nav-item-active（relative + overflow-visible 容器）。
-   竖条用 ::before 绝对定位（左侧 -1px 外溢到边），3px 宽，主色实心，圆角右侧收尾。
-   不用 transform，不破坏玻璃。 */
-.nav-item-active {
-  position: relative;
-  background-color: hsl(var(--shell-primary) / 0.14);
-  color: hsl(var(--shell-primary));
+/* —— 导航项：胶囊（§5.38，跟门面页 /login 同一套语言） ——
+   圆角写在 CSS 而不是只靠组件的 rounded-full：hover 底与选中底都由这里上，
+   形状和上底色是同一件事，分两处写迟早有一处漏（折叠轨那档就漏过）。 */
+[data-shell-deep] .nav-item,
+[data-shell-deep] .nav-item-active {
+  border-radius: 9999px;
+  /* 「门面那套一律 medium」这一条得写在带 [data-shell-deep] 的选择器上（0,2,0），
+     光靠组件里的 `font-medium` 不成：tailwind.config.ts 的 fontSize 三档
+     （body/small/caption）都在元组里带了 fontWeight: "400"，而子项在 xl 档用的是
+     `xl:text-caption` —— 响应式变体排在所有基础 utility 之后，两边同为 (0,1,0) 时后写的赢，
+     于是 xl 档（也就是侧栏展开时）的子项被静默压回 400。组件里那句 font-medium 留着写意图，
+     这一句负责真的赢下来，两句都别删。§5.38 门禁 ② 就是这么抓出来的（命中子项量到 weight 400）。 */
   font-weight: 500;
 }
-.nav-item-active::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 3px;
-  height: 60%;
-  border-radius: 0 9999px 9999px 0;
-  background-color: hsl(var(--shell-primary));
-}
-/* 折叠态：竖条不作位置外溢，改贴左侧全高，更适配窄轨 */
-.nav-item-active.is-collapsed::before {
-  top: 20%;
-  height: 60%;
-}
 
-/* hover 仅改色无位移 */
+/* hover：中性淡底胶囊（门面那颗 #EDEDED pill 的位置），仅改色无位移 */
 [data-shell-deep] .nav-item:hover {
   background-color: hsl(var(--shell-hover));
   color: hsl(var(--shell-fg));
 }
 
-/* —— 分组小标题：Art Design Pro 角标 eyebrow 风，展开态显示 ——  */
-.nav-group-label {
-  display: block;
-  padding: 0.75rem 0.75rem 0.25rem 0.75rem;
-  font-size: 0.6875rem;
-  line-height: 1;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: hsl(var(--shell-faint));
-  font-weight: 600;
+/* —— 选中态：主色淡染底 + 主色细边 + 主色文字（浅色档压深、暗色档提亮各一档）——
+   §5.38 定夺前是「淡染底 + 左侧 3px 竖条 + 8px 圆角」（第十五轮 UI-08 v2），
+   竖条连同那条只存在于 CSS 里的 `.is-collapsed` 变体一并删除。
+
+   三个讲究：
+
+   1. **细边走 inset 阴影，不走 border**。加真 border 会把 40px 高的行挤成 38px 内容区，
+      折叠轨里的圆钮还会跟着错位半像素；inset 阴影不参与布局。
+
+   2. **浅色档的字色必须压深，不能直接用 --shell-primary**，而且要按**最差的那套配色**定压多少。
+      门面页那轮在真实像素上量过：blue-600（= art-design 的 --primary）压 #f0f0ee 只有 4.53:1，
+      余量 0.03，所以那边的字落在 blue-700。这里字压的是主色 0.12 淡底，比纯底色更亮，
+      直接用主色会掉到 4.5 以下 —— 13px/12px 的导航字没有大字号豁免。
+      `_verify_shell_landing.mjs` ⑤ 把 8 套配色 × 明暗逐套量了一遍，压深 20%（原来那版）时：
+        emerald / light  rgb(13,146,102)  = **3.49:1** ✗（8 套里最差的一套）
+        coral   / light  rgb(189,56,122)  = **4.53:1**（过线只剩 0.03，与门面徽标条同一手）
+        art-design/light rgb(29,79,188)   = 6.13:1
+      **不能按 art-design 一套定值**：默认档过线不等于另外 7 套过线，这正是「颜色跟着配色走」
+      必须付的代价。压深 38% 之后 emerald 到 5.3:1 一带、coral 6.8:1，8 套全部有真余量。
+      写两遍 `color` 是真的在吃解析期兜底：不认 color-mix 的浏览器丢掉后一条、留住前一条。
+      这一招只能写在真属性上 —— 自定义属性不做解析期校验，塞进 --shell-active-fg 会在
+      取值时整条 unset，反而更糟。
+
+   3. **暗色档要往浅调，方向跟浅色档相反，而且这一档不许直接用 --shell-primary**。
+      这里原来写的是「暗底上主色本来就够亮（量出来 5.9:1 一带），压深只会更差」——
+      后半句对，前半句是量错了背景：主色文字压的不是面板底色，是**面板底色再叠 0.12 主色淡染**
+      的那一层，比面板本身亮。`_verify_contrast.mjs` 在真实像素上重量了四档：
+        dark / solid  rgb(60,131,246) on rgb(19,31,53) = **4.52:1**（过线只剩 0.02）
+        dark / glass  同色       on rgb(19,39,70) = **4.10:1** ✗（dashboard，13px）
+                                 on rgb(18,32,55) = **4.48:1** ✗（执行记录，12px）
+                                 on rgb(18,34,60) = **4.37:1** ✗（接口管理，12px）
+      玻璃档的面板更透，页面那层蓝调渐变透上来把底子又抬亮一截，于是 solid 那 0.02 的余量
+      直接被吃掉。**solid 过线只是运气，不是达标**——本仓在门面页徽标条上刚栽过同一手
+      （4.53:1，余量 0.03），结论一样：余量薄到两位小数就得换色号，不是调背景。
+      往白调 28% 之后同一组背景上量到 6.1:1 一带；且「往白调」对 8 套配色都是单调升亮，
+      不会有某一套反而更差。写两遍 `color` 的理由同上（解析期兜底）。 */
+.nav-item-active {
+  position: relative;
+  background-color: hsl(var(--shell-primary) / 0.12);
+  box-shadow: inset 0 0 0 1px hsl(var(--shell-primary) / 0.45);
+  color: hsl(var(--shell-primary));
+  color: color-mix(in srgb, hsl(var(--shell-primary)) 62%, black);
+  font-weight: 500;
+}
+.dark .nav-item-active {
+  color: hsl(var(--shell-primary));
+  color: color-mix(in srgb, hsl(var(--shell-primary)) 72%, white);
 }

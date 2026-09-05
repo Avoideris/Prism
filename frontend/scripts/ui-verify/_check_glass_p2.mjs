@@ -1,27 +1,26 @@
 /**
  * P2 acceptance probes (UI-11 / UI-13 / UI-16).
  * Prereq: npm run dev on :3066 then: node _check_glass_p2.mjs
+ *
+ * 登录态走 `_auth.mjs`：假 token 遇上在跑的后端会被 401 拦截器踢回 `/login`，
+ * 而登录页同样带 `data-app-shell`，于是 `[data-surface="panel"]` 取空、UI-11 判假失败。
  */
 import { chromium } from "playwright-core";
 import { writeFileSync, mkdirSync } from "node:fs";
+import { realToken, seedScript } from "./_auth.mjs";
 
 const URL = "http://localhost:3066";
 const OUT = "./shots_glass";
 
+let TOKEN = null;
+
 function seed(opts) {
-  const theme = opts.theme || "dark";
-  const material = opts.material || "glass";
-  const scheme = opts.scheme || "frost";
-  return (
-    "(function(){try{" +
-    "localStorage.setItem('atp_token','fake-dev-token');" +
-    "localStorage.setItem('atp_user',JSON.stringify({id:1,username:'admin',nickname:'Admin',roles:[],permissions:['*']}));" +
-    "localStorage.setItem('theme','" + theme + "');" +
-    "localStorage.setItem('material','" + material + "');" +
-    "localStorage.setItem('material-touched','1');" +
-    "localStorage.setItem('color-scheme','" + scheme + "');" +
-    "}catch(e){}})();"
-  );
+  return seedScript({
+    token: TOKEN,
+    theme: opts.theme || "dark",
+    material: opts.material || "glass",
+    scheme: opts.scheme || "frost",
+  });
 }
 
 async function openDash(browser, opts) {
@@ -59,6 +58,7 @@ async function countBlur(page) {
 
 async function main() {
   mkdirSync(OUT, { recursive: true });
+  TOKEN = await realToken();
   const browser = await chromium.launch();
   const report = { ok: true, checks: [] };
 
@@ -147,7 +147,10 @@ async function main() {
     const page = await ctx.newPage();
     await page.goto(URL + "/dashboard", { waitUntil: "domcontentloaded", timeout: 60000 });
     await page.waitForSelector("[data-app-shell]", { timeout: 60000 });
-    await page.waitForTimeout(800);
+    // 这里量的是**稳态**滚动开销，所以必须等总览页安顿：4 个 recharts 图表的入场动画
+    // 约 1.5s，动画期间主线程被占满，量出来只有 ~27fps —— 那是首屏成本不是滚动成本。
+    // （原先 800ms 够用，是因为假 token 把页面 401 踢去了登录页，压根没有图表要跑。）
+    await page.waitForTimeout(2500);
 
     const fpsInfo = await page.evaluate(async () => {
       const host = document.createElement("div");

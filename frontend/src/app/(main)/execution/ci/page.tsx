@@ -1,7 +1,7 @@
 "use client";
 
-import { useState } from "react";
-import { Copy, KeyRound, Plus, Trash2, Webhook } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Copy, KeyRound, Plus, Terminal, Trash2, Webhook } from "lucide-react";
 import {
   Button,
   Card,
@@ -14,6 +14,7 @@ import {
   Switch,
   Table,
 } from "@/components/ui";
+import { apiErrorMessage } from "@/lib/api";
 import {
   CiTriggerItem,
   createCiTrigger,
@@ -41,8 +42,32 @@ export default function CiPage() {
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState("");
   const [copied, setCopied] = useState<number | null>(null);
+  const [copiedCurl, setCopiedCurl] = useState<number | null>(null);
+  // 服务端渲染时没有 window，地址只能挂载后再补。这一列显示的是**能直接粘去
+  // curl 的完整地址**，所以要带上 origin，不能只显示后端给的路径。
+  const [origin, setOrigin] = useState("");
+  useEffect(() => setOrigin(window.location.origin), []);
 
   const targetOptions = form.target_type === "suite" ? suites ?? [] : cases ?? [];
+
+  /** 行内操作统一的失败出口：写不进去必须在页面上说话，不能只留一个 rejected promise。 */
+  function fail(what: string, e: unknown) {
+    setErr(`${what}失败：${apiErrorMessage(e)}`);
+  }
+
+  function fullUrl(t: CiTriggerItem) {
+    return `${origin}${t.webhook_url ?? ""}`;
+  }
+
+  /** 一条能直接跑的调用命令：token 走请求头，body 至少是 `{}`（缺 body 会 422）。 */
+  function curlFor(t: CiTriggerItem) {
+    return [
+      `curl -X POST "${fullUrl(t)}"`,
+      `  -H "X-CI-Token: ${t.token}"`,
+      `  -H "Content-Type: application/json"`,
+      `  -d '{}'`,
+    ].join(" \\\n");
+  }
 
   async function handleCreate() {
     if (!activeProject || !form.name.trim() || !form.target_id) return;
@@ -58,18 +83,29 @@ export default function CiPage() {
       setOpen(false);
       setForm({ name: "", target_type: "case", target_id: 0 });
     } catch (e) {
-      setErr((e as { detail?: string })?.detail ?? "创建失败");
+      // 这里以前取的是 `(e as {detail}).detail`——拦截器早就把传输层错误归一成
+      // `Error(人话)` 了，`detail` 一律 undefined，于是后端说什么都显示「创建失败」。
+      setErr(apiErrorMessage(e, "创建失败"));
     } finally {
       setSaving(false);
     }
   }
 
   async function copyUrl(t: CiTriggerItem) {
-    const url = `${window.location.origin}${t.webhook_url}`;
     try {
-      await navigator.clipboard.writeText(url);
+      await navigator.clipboard.writeText(fullUrl(t));
       setCopied(t.id);
       setTimeout(() => setCopied(null), 1500);
+    } catch {
+      setErr("复制失败，请手动复制");
+    }
+  }
+
+  async function copyCurl(t: CiTriggerItem) {
+    try {
+      await navigator.clipboard.writeText(curlFor(t));
+      setCopiedCurl(t.id);
+      setTimeout(() => setCopiedCurl(null), 1500);
     } catch {
       setErr("复制失败，请手动复制");
     }
@@ -101,8 +137,11 @@ export default function CiPage() {
       title: "Webhook 地址",
       render: (r) => (
         <div className="flex items-center gap-2.5">
-          <code className="truncate rounded bg-muted px-1.5 py-0.5 font-mono text-small text-muted-foreground">
-            {r.webhook_url}
+          <code
+            data-ci-url
+            className="truncate rounded bg-muted px-1.5 py-0.5 font-mono text-small text-muted-foreground"
+          >
+            {fullUrl(r) || r.webhook_url}
           </code>
           <button
             onClick={() => copyUrl(r)}
@@ -122,15 +161,26 @@ export default function CiPage() {
       key: "enabled",
       title: "状态",
       render: (r) => (
-        <Switch
-          label={r.enabled ? "已启用" : "已停用"}
-          checked={!!r.enabled}
-          onChange={async (v) => {
-            if (activeProject) {
-              await updateCiTrigger(activeProject, r.id, { enabled: v });
-            }
-          }}
-        />
+        <div className="flex items-center gap-2.5">
+          <Switch
+            label={r.enabled ? "已启用" : "已停用"}
+            checked={!!r.enabled}
+            onChange={async (v) => {
+              if (!activeProject) return;
+              setErr("");
+              try {
+                await updateCiTrigger(activeProject, r.id, { enabled: v });
+              } catch (e) {
+                // 这条以前是裸 await：后端没有 PUT 路由，405 的 rejection 没人接，
+                // 开关弹回原位、页面上一个字都没有（§5.47）。
+                fail(v ? "启用" : "停用", e);
+              }
+            }}
+          />
+          <span data-ci-state className="text-small text-muted-foreground">
+            {r.enabled ? "已启用" : "已停用"}
+          </span>
+        </div>
       ),
     },
     {
@@ -139,12 +189,29 @@ export default function CiPage() {
       render: (r) => (
         <div className="flex items-center gap-3">
           <button
+            onClick={() => copyCurl(r)}
+            className="shrink-0 text-muted-foreground transition-colors hover:text-foreground"
+            aria-label="复制调用命令"
+            title="复制调用命令（含 X-CI-Token 请求头）"
+          >
+            {copiedCurl === r.id ? (
+              <span className="text-small text-success">已复制</span>
+            ) : (
+              <Terminal className="h-4 w-4" />
+            )}
+          </button>
+          <button
             onClick={async () => {
               if (
                 activeProject &&
                 confirm("重置 Token 后旧的 Webhook 地址将失效，确认？")
               ) {
-                await regenerateCiToken(activeProject, r.id);
+                setErr("");
+                try {
+                  await regenerateCiToken(activeProject, r.id);
+                } catch (e) {
+                  fail("重置 Token", e);
+                }
               }
             }}
             className="text-muted-foreground transition-colors hover:text-warning"
@@ -156,7 +223,12 @@ export default function CiPage() {
           <button
             onClick={async () => {
               if (activeProject && confirm(`删除触发器「${r.name}」？`)) {
-                await deleteCiTrigger(activeProject, r.id);
+                setErr("");
+                try {
+                  await deleteCiTrigger(activeProject, r.id);
+                } catch (e) {
+                  fail("删除", e);
+                }
               }
             }}
             className="text-muted-foreground transition-colors hover:text-destructive"
@@ -212,18 +284,36 @@ export default function CiPage() {
           </div>
           <div className="text-body text-muted-foreground">
             <p className="mb-1.5 font-medium text-foreground">调用方式</p>
-            <code className="block rounded bg-muted px-2 py-1.5 font-mono text-small text-foreground">
-              curl -X POST "http://your-host/api/v1/ci/trigger?token=YOUR_TOKEN"
+            {/* 这段以前印的是 `?token=YOUR_TOKEN`，而端点要的是 X-CI-Token 请求头——
+                照抄必得 422（真机验过）。每行操作里的「复制调用命令」直接给这一份、
+                并带上该触发器自己的 token。 */}
+            <code
+              data-ci-howto
+              className="block whitespace-pre rounded bg-muted px-2 py-1.5 font-mono text-small text-foreground"
+            >
+              {`curl -X POST "${origin || "http://your-host"}/api/v1/ci/trigger" \\
+  -H "X-CI-Token: <触发器 token>" \\
+  -H "Content-Type: application/json" \\
+  -d '{}'`}
             </code>
             <p className="mt-2 text-caption text-muted-foreground">
-              无需登录认证，凭 token 触发。可选参数：<code className="text-foreground">env_id</code> 指定执行环境。
+              无需登录认证，凭 token 触发；token 走
+              <code className="text-foreground"> X-CI-Token </code>
+              请求头，不是 query 参数。请求体可给
+              <code className="text-foreground"> env_id </code>
+              指定执行环境（不给则不指定环境，接口步骤可能因缺 base_url 拼不出完整 URL）；
+              没有请求体会被判成参数缺失，最少也要发
+              <code className="text-foreground"> {"{}"} </code>。
             </p>
           </div>
         </div>
       </Card>
 
       {err && (
-        <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-small text-destructive">
+        <div
+          data-ci-error
+          className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-small text-destructive"
+        >
           {err}
         </div>
       )}

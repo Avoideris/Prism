@@ -16,6 +16,7 @@ import {
   Table,
   useContextMenu,
 } from "@/components/ui";
+import { BuiltinsButton } from "@/components/builtins/BuiltinsButton";
 import {
   createElement,
   createElementPage,
@@ -29,8 +30,28 @@ import {
   useElements,
   useProjects,
 } from "@/lib/hooks";
+import { apiErrorMessage } from "@/lib/api";
 
-const LOCATOR_TYPES = ["xpath", "css", "id", "name", "text", "placeholder"];
+/**
+ * 定位方式。value 必须与后端 runner/ui_runner.py::_build_locator 的分支逐字对应，
+ * 且必须**覆盖全部类型** —— 浏览器录制会生成 role / playwright 等类型
+ * （见 services/codegen_parser.py），下拉里缺哪个，编辑那类元素时下拉就会落空，
+ * 用户一保存类型就被静默改掉。
+ */
+const LOCATOR_TYPES = [
+  { value: "xpath", label: "xpath" },
+  { value: "css", label: "css" },
+  { value: "id", label: "id" },
+  { value: "name", label: "name（name 属性）" },
+  { value: "text", label: "text（文本包含）" },
+  { value: "placeholder", label: "placeholder（占位符）" },
+  { value: "role", label: "role（无障碍角色，如 button[name=\"登录\"i]）" },
+  { value: "label", label: "label（关联标签文本）" },
+  { value: "test_id", label: "test_id（data-testid）" },
+  { value: "title", label: "title（title 属性）" },
+  { value: "alt", label: "alt（图片替代文本）" },
+  { value: "playwright", label: "playwright（完整选择器串，可用 >> 链式）" },
+];
 
 /** 元素管理:按「页面 → 元素」维护 UI 定位器。<lg 侧树折为 Select,lg+ 双栏。 */
 export default function ElementsPage() {
@@ -112,7 +133,7 @@ export default function ElementsPage() {
       setPageName("");
       setEditPage(null);
     } catch (e) {
-      setErr((e as { detail?: string })?.detail ?? (editPage ? "重命名失败" : "创建失败"));
+      setErr(apiErrorMessage(e, (editPage ? "重命名失败" : "创建失败")));
     } finally {
       setSaving(false);
     }
@@ -151,7 +172,7 @@ export default function ElementsPage() {
       setEditEl(null);
       setForm({ name: "", locator_type: "xpath", locator_value: "", description: "" });
     } catch (e) {
-      setErr((e as { detail?: string })?.detail ?? (editEl ? "保存失败" : "创建失败"));
+      setErr(apiErrorMessage(e, (editEl ? "保存失败" : "创建失败")));
     } finally {
       setSaving(false);
     }
@@ -480,14 +501,17 @@ export default function ElementsPage() {
               onChange={(e) => setForm({ ...form, locator_type: e.target.value })}
             >
               {LOCATOR_TYPES.map((t) => (
-                <option key={t} value={t}>
-                  {t}
+                <option key={t.value} value={t.value}>
+                  {t.label}
                 </option>
               ))}
             </Select>
           </div>
           <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">定位表达式</label>
+            <div className="mb-1.5 flex items-center justify-between">
+              <label className="block text-small text-muted-foreground">定位表达式</label>
+              <BuiltinsButton projectId={activeProject} label="变量/函数" />
+            </div>
             <Input
               className="w-full font-mono text-small"
               value={form.locator_value}
@@ -500,6 +524,12 @@ export default function ElementsPage() {
                   : "定位值"
               }
             />
+            <p className="mt-1.5 text-caption text-faint-foreground">
+              可以写 <code className="font-mono">{"${字段名}"}</code> 引用项目变量、
+              <code className="font-mono">{"${$函数名}"}</code> 调用内置函数，执行时在服务端替换。
+              例如 <code className="font-mono">{'//tr[@data-id="${uid}"]'}</code>。
+              名字写错时该步骤直接判失败，不会拿字面量去找元素。
+            </p>
           </div>
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">说明(可选)</label>

@@ -6,20 +6,37 @@ import { usePathname } from "next/navigation";
 import { ChevronDown } from "lucide-react";
 import type { MenuNode } from "@/lib/hooks";
 import { IconByName } from "@/config/icons";
+import { Mark } from "@/components/brand/Mark";
 import { cn } from "@/lib/utils";
 
 /**
  * 左侧导航栏。
  * responsive 模式只渲染一棵菜单树，在 lg-xl 显示图标轨，xl+ 显示完整文案。
  * 移动端 drawer 使用非 responsive 模式显示完整文案。
+ *
+ * ## 形状按门面页（`/login`）那套语言（§5.38）
+ * 胶囊（`rounded-full`）+ 13px/12px 的 `font-medium` + 200ms 过渡 + 主色淡染的选中态。
+ * **颜色一律走 token**（`--shell-*` / `--primary`），不搬门面那些写死的色号 ——
+ * 默认档 art-design 的 `--primary` 本来就是 blue-600，与门面同一个蓝，
+ * 而换到另外 7 套配色时侧栏得跟着换，写死就换不动了。
+ *
+ * 选中/hover 的**底色与圆角都在 `globals.css`**（`.nav-item` / `.nav-item-active`），
+ * 这里只管尺寸与字号：上底色和定形状是同一件事，拆到两处写迟早漏一处。
+ *
+ * 每一行都带 `data-nav-item`（leaf / group / child）与命中时的 `data-nav-item-active`：
+ * 门禁按这两个钩子取样（`_verify_shell_landing.mjs`、`_verify_contrast.mjs`），
+ * 不再靠 `.nav-item-active` 这个类名当选择器 —— 那是被测的值，改样式就会误报「结构变了」。
  */
 const S = {
   logoFg: "sidebar-deep-fg",
-  item: "sidebar-deep-muted nav-item hover:bg-transparent hover:text-[hsl(var(--shell-fg))]",
+  item: "sidebar-deep-muted nav-item",
   itemActive: "nav-item-active",
   groupActive: "sidebar-deep-fg",
   footer: "sidebar-deep-faint",
 };
+
+/** 一行导航的共同几何：高度不动（40px，移动抽屉用同一棵树，再压就贴触控下限了）。 */
+const ROW = "flex items-center text-small font-medium transition-colors duration-200";
 
 function SidebarInner({
   tree,
@@ -73,14 +90,14 @@ function SidebarInner({
             : "gap-2.5 px-4"
         )}
       >
-        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary text-sm font-bold text-primary-foreground">
-          A
+        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-muted">
+          <Mark className="text-[hsl(var(--shell-fg))]" size={16} />
         </div>
         <div className={cn("truncate leading-tight", responsive && "hidden xl:block")}>
-          <div className={cn("text-[15px] font-semibold", S.logoFg)}>
+          <div className={cn("text-small font-medium", S.logoFg)}>
             ATP 测试平台
           </div>
-          <div className={cn("text-xs", S.footer)}>AutoTest Platform</div>
+          <div className={cn("text-[11.5px]", S.footer)}>AutoTest Platform</div>
         </div>
       </div>
 
@@ -100,7 +117,7 @@ function SidebarInner({
 
       <div
         className={cn(
-          "px-4 py-3 text-xs",
+          "px-4 py-3 text-[11.5px]",
           S.footer,
           responsive && "hidden xl:block"
         )}
@@ -134,12 +151,15 @@ const NavGroup = memo(function NavGroup({
         prefetch
         title={responsive ? item.title : undefined}
         onClick={onNavigate}
+        data-nav-item="leaf"
+        data-nav-item-active={active ? "" : undefined}
         className={cn(
-          "group mb-0.5 flex items-center text-sm transition-colors",
+          "group mb-0.5",
+          ROW,
           responsive
-            ? "mx-auto h-10 w-10 justify-center rounded-md xl:mx-0 xl:w-full xl:justify-start xl:gap-2.5 xl:px-3"
-            : "h-10 gap-2.5 rounded-md px-3",
-          active ? cn("font-medium", S.itemActive) : S.item
+            ? "mx-auto h-10 w-10 justify-center xl:mx-0 xl:w-full xl:justify-start xl:gap-2.5 xl:px-3"
+            : "h-10 gap-2.5 px-3",
+          active ? S.itemActive : S.item
         )}
       >
         <IconByName name={item.icon} className="h-4 w-4 shrink-0" />
@@ -157,12 +177,17 @@ const NavGroup = memo(function NavGroup({
         type="button"
         title={responsive ? item.title : undefined}
         onClick={() => onToggle(item.title)}
+        data-nav-item="group"
+        data-nav-item-active={groupActive ? "" : undefined}
         className={cn(
-          "flex items-center text-sm transition-colors",
+          ROW,
           responsive
-            ? "mx-auto h-10 w-10 justify-center rounded-md xl:mx-0 xl:w-full xl:justify-start xl:gap-2.5 xl:px-3"
-            : "h-10 w-full gap-2.5 rounded-md px-3",
-          groupActive ? S.groupActive : S.item
+            ? "mx-auto h-10 w-10 justify-center xl:mx-0 xl:w-full xl:justify-start xl:gap-2.5 xl:px-3"
+            : "h-10 w-full gap-2.5 px-3",
+          // 分组行命中时只提亮文字、不上淡染底（底色留给真正落地的那一页），
+          // 但 nav-item 要一直挂着：hover 的胶囊淡底两种状态都该有
+          "nav-item",
+          groupActive ? S.groupActive : "sidebar-deep-muted"
         )}
       >
         <IconByName name={item.icon} className="h-4 w-4 shrink-0" />
@@ -212,11 +237,14 @@ const NavChild = memo(function NavChild({
       prefetch
       title={responsive ? child.title : undefined}
       onClick={onNavigate}
+      data-nav-item="child"
+      data-nav-item-active={active ? "" : undefined}
       className={cn(
+        "flex items-center font-medium transition-colors duration-200",
         responsive
-          ? "mx-auto flex h-9 w-9 items-center justify-center rounded-md text-xs font-medium xl:mx-0 xl:w-full xl:justify-start xl:px-3 xl:text-[13px]"
-          : "flex h-9 items-center rounded-md px-3 text-[13px]",
-        active ? cn("font-medium", S.itemActive) : S.item
+          ? "mx-auto h-9 w-9 justify-center text-[11.5px] xl:mx-0 xl:w-full xl:justify-start xl:px-3 xl:text-caption"
+          : "h-9 px-3 text-caption",
+        active ? S.itemActive : S.item
       )}
     >
       {responsive ? (

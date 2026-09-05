@@ -82,6 +82,14 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str = ""
     OPENAI_BASE_URL: str = "https://api.openai.com/v1"
 
+    # 出网代理白名单：列出的主机一律直连，不读系统代理（httpx trust_env=False）。
+    # 逗号分隔，条目可写裸主机名、完整地址或带端口，归一化见 core/httpclient.py。
+    # 为什么需要这个开关：系统代理（Clash 之类）把某个**公网**网关分流到了不通的
+    # 节点时，目标自己是好的、代理也没坏，错误文本却只有一句 TLS/连接层报错
+    # （实测 api.fengwind.com 走代理必现 TLSV1_ALERT_PROTOCOL_VERSION 或连接被掐，
+    # 同一请求直连 3/3 返回 200），没有任何线索指向"代理"这个真因。
+    PROXY_BYPASS_HOSTS: str = ""
+
     model_config = SettingsConfigDict(
         env_file=".env", case_sensitive=True, extra="ignore"
     )

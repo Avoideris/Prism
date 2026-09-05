@@ -79,5 +79,3 @@ export function IconByName({
   const Icon = BY_NAME[name] ?? Settings;
   return <Icon className={className} />;
 }
-
-export const LUCIDE_ICON_NAMES = LUCIDE_ICONS.map((i) => i.name);

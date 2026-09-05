@@ -1,7 +1,7 @@
 "use client";
 
-import { useState } from "react";
-import { Play, Trash2, Loader2, CheckCircle2, XCircle, Eye, ZoomIn } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Play, Trash2, Loader2, CheckCircle2, XCircle, MinusCircle, Eye, ZoomIn, FileText, FileWarning } from "lucide-react";
 import {
   PageHeader,
   Button,
@@ -20,19 +20,29 @@ import {
   useProjects,
   useCases,
   useEnvironments,
+  useDefaultEnv,
   useSuites,
-  runTests,
+  runTestsAsync,
+  streamExecRecord,
+  type ExecStreamEvent,
   deleteExecRecord,
   getExecRecord,
   type ExecRecord,
   type SuiteItem,
 } from "@/lib/hooks";
+import { mutate } from "swr";
+import { useDeepLinkParam } from "@/lib/deep-link";
+import { formatDateTime, triggerLabel } from "@/lib/utils";
 
 interface StepResult {
   name: string;
   status: string;
   duration_ms: number;
   error?: string;
+  /** 后端 pytest_driver 一直在落这三个字段，前端此前只用了 name/status/error。 */
+  action?: string;
+  locator?: string;
+  value?: string;
   artifacts?: Array<{ type: string; name: string; url: string }>;
 }
 interface CaseResult {
@@ -42,6 +52,14 @@ interface CaseResult {
   duration_ms: number;
   steps: StepResult[];
   error?: string;
+  // 参数化行的 xfail 记账（§3.7）：标了「预期失败」的行实际失败时按 skipped 记，
+  // error 里写的是解释而非故障；实际通过时用 param_note 提示标记该撤了（XPASS）。
+  param_xfail?: boolean;
+  param_xpass?: boolean;
+  param_note?: string;
+  // 用例级前置被跳过（§5.52）：未知语言 / 未装 quickjs。用例状态仍是 passed，
+  // 不透出这句的话，界面上就是「脚本写在那儿、用例绿了、脚本一行没跑」。
+  pre_skipped?: string;
 }
 
 function resolveArtifactUrl(url: string): string {
@@ -69,10 +87,32 @@ export default function ExecutionRecordsPage() {
   const [selectedSuite, setSelectedSuite] = useState<number | null>(null);
   // 选用例时的二级类型过滤：接口用例 / UI 用例（需求 §3.13 分类选择器）
   const [caseFilter, setCaseFilter] = useState<"api" | "ui">("api");
-  const [envId, setEnvId] = useState<number | null>(null);
+  // 环境默认选第一个（口径与用例套件、性能计划共用一个 hook）：默认「不指定」时没有
+  // base_url，接口资产的相对路径拼不出完整地址，人第一次执行必然红在一句 missing protocol 上。
+  const [envId, setEnvId] = useDefaultEnv(activeProject, envs);
   const [runName, setRunName] = useState("");
   const [workers, setWorkers] = useState(1);
   const [running, setRunning] = useState(false);
+
+  // 实时执行面板。live 为 null 表示没有正在跟的执行。
+  const [live, setLive] = useState<{
+    recordId: number;
+    total: number;
+    done: number;
+    passed: number;
+    failed: number;
+    skipped: number;
+    /** 逐条到达的用例结果，倒序展示（最新在上） */
+    cases: { name: string; status: string; error?: string; duration_ms?: number }[];
+    notes: string[];
+    finished: boolean;
+    error?: string;
+  } | null>(null);
+  // 关窗/卸载要能掐断 fetch 流，否则后端总线上挂着没人读的队列
+  const liveAbort = useRef<AbortController | null>(null);
+
+  useEffect(() => () => liveAbort.current?.abort(), []);
+
 
   const [resultOpen, setResultOpen] = useState(false);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
@@ -81,9 +121,14 @@ export default function ExecutionRecordsPage() {
     total: number;
     passed: number;
     failed: number;
+    // 参数化后跳过是常态（行未启用 / 预期失败 / 空数据集），不显出来会让 通过+失败≠总数
+    skipped?: number;
     results: CaseResult[];
     // 参数化数据集展开/截断提示（§3.7）；历史记录回看时后端不返回，故可选
     notes?: string[];
+    // HTML 报告（§3.14）：URL + 来源（xhtml=真 pytest-xhtml / builtin=平台自绘）
+    report_html?: string | null;
+    report_html_kind?: string | null;
   } | null>(null);
 
   function toggleCase(id: number) {
@@ -92,24 +137,99 @@ export default function ExecutionRecordsPage() {
     );
   }
 
+  /** SSE 帧 → 面板状态。放在组件外层是为了让 handleRun 与将来的"跟随已有执行"共用。 */
+  function applyLiveEvent(evt: ExecStreamEvent) {
+    setLive((prev) => {
+      if (!prev) return prev;
+      if (evt.event === "started" || evt.event === "accepted") {
+        return {
+          ...prev,
+          total: evt.total ?? prev.total,
+          notes: evt.notes?.length ? evt.notes : prev.notes,
+        };
+      }
+      if (evt.event === "step") {
+        const c = evt.case ?? {};
+        return {
+          ...prev,
+          // 计数一律用后端下发的累计值，不在前端自增：断线重连会重放历史帧，自增会翻倍
+          done: evt.index ?? prev.done,
+          total: evt.total ?? prev.total,
+          passed: evt.passed ?? prev.passed,
+          failed: evt.failed ?? prev.failed,
+          skipped: evt.skipped ?? prev.skipped,
+          cases: [
+            {
+              name: c.name ?? "(未命名)",
+              status: c.status ?? "unknown",
+              error: c.error,
+              duration_ms: c.duration_ms,
+            },
+            ...prev.cases,
+          ],
+        };
+      }
+      if (evt.event === "done") {
+        return {
+          ...prev,
+          finished: true,
+          total: evt.total ?? prev.total,
+          passed: evt.passed ?? prev.passed,
+          failed: evt.failed ?? prev.failed,
+          skipped: evt.skipped ?? prev.skipped,
+          error: evt.error,
+        };
+      }
+      return prev;
+    });
+  }
+
   async function handleRun() {
     if (runMode === "suite" ? !selectedSuite : selectedCases.length === 0) return;
     setRunning(true);
     try {
-      const res = await runTests({
+      // 走异步端点：先拿 record_id 再连流。同步的 runTests 要等整场跑完才返回，
+      // 那时连上来只剩一帧 done —— 这正是实时日志此前被判定"无效"的原因。
+      const started = await runTestsAsync({
         name: runName || undefined,
         case_ids: runMode === "case" ? selectedCases : undefined,
         suite_id: runMode === "suite" ? selectedSuite ?? undefined : undefined,
         env_id: envId ?? undefined,
         workers,
       });
-      setLastResult(res as never);
+
+      setLive({
+        recordId: started.record_id,
+        total: started.total,
+        done: 0,
+        passed: 0,
+        failed: 0,
+        skipped: 0,
+        cases: [],
+        notes: [],
+        finished: false,
+      });
       setRunOpen(false);
       setSelectedCases([]);
       setSelectedSuite(null);
       setRunName("");
-      // 接口返回的就是最终执行结果，直接展示，不再打开会无限等待的 SSE 日志。
-      setResultOpen(true);
+
+      liveAbort.current?.abort();
+      const ac = new AbortController();
+      liveAbort.current = ac;
+
+      // 不 await：让弹窗先渲染出来，流在后台喂事件
+      streamExecRecord(started.record_id, applyLiveEvent, ac.signal)
+        .catch((e) => {
+          if (ac.signal.aborted) return; // 用户自己关的，不算错误
+          setLive((prev) =>
+            prev ? { ...prev, finished: true, error: e instanceof Error ? e.message : "实时日志中断" } : prev
+          );
+        })
+        .finally(() => {
+          // 无论是正常收尾还是流断了，记录列表都该刷新到最新状态
+          void mutate("/execution/records");
+        });
     } catch (e) {
       alert("执行失败：" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
@@ -126,6 +246,19 @@ export default function ExecutionRecordsPage() {
       alert("读取执行结果失败：" + (error instanceof Error ? error.message : "未知错误"));
     }
   }
+
+  // 深链：铃铛里点一条执行通知就带着 ?record=<id> 进来，直接展开那次结果。
+  // 用 ref 记已处理过的值，免得 openResult 里的 setState 重跑 effect 把弹窗反复重开。
+  const deepRecord = useDeepLinkParam("record");
+  const handledRecordRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!deepRecord || handledRecordRef.current === deepRecord) return;
+    handledRecordRef.current = deepRecord;
+    const id = Number(deepRecord);
+    if (Number.isFinite(id) && id > 0) void openResult(id);
+    // openResult 是组件内的稳定闭包，只依赖参数值变化触发
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deepRecord]);
 
   const columns: Column<ExecRecord>[] = [
     {
@@ -162,13 +295,49 @@ export default function ExecutionRecordsPage() {
       width: "90px",
       render: (r) => <span className="tnum text-muted-foreground">{(r.duration_ms / 1000).toFixed(2)}s</span>,
     },
-    { key: "triggered_by", title: "触发", width: "80px" },
+    {
+      key: "triggered_by",
+      title: "触发",
+      width: "80px",
+      render: (r) => <span className="text-muted-foreground">{triggerLabel(r.triggered_by)}</span>,
+    },
+    {
+      key: "created_at",
+      title: "执行时间",
+      width: "160px",
+      render: (r) => (
+        <span className="tnum text-caption text-muted-foreground">{formatDateTime(r.created_at)}</span>
+      ),
+    },
     {
       key: "actions",
       title: "操作",
-      width: "120px",
+      width: "150px",
       render: (r) => (
         <div className="flex items-center gap-1">
+          {/* HTML 报告（§3.14）。只在真有文件时才出现：pytest-xhtml 是执行期插件，
+              本轮之前的老记录压根没有报告，画个死链比不画更糟。
+              builtin 的图标换成 FileWarning，一眼能区分「平台自绘」和「pytest 真报告」。 */}
+          {r.report_html && (
+            <a
+              href={r.report_html}
+              target="_blank"
+              rel="noreferrer"
+              title={
+                r.report_html_kind === "builtin"
+                  ? "平台自绘报告（本次执行未走 pytest，非 pytest-xhtml 产物）"
+                  : "打开 pytest-xhtml 报告"
+              }
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
+              aria-label={r.report_html_kind === "builtin" ? "打开平台自绘报告" : "打开 pytest-xhtml 报告"}
+            >
+              {r.report_html_kind === "builtin" ? (
+                <FileWarning className="h-3.5 w-3.5 text-warning" />
+              ) : (
+                <FileText className="h-3.5 w-3.5" />
+              )}
+            </a>
+          )}
           <Button size="sm" variant="ghost" title="查看结果" onClick={() => openResult(r.id)}>
             <Eye className="h-3.5 w-3.5 text-muted-foreground" />
           </Button>
@@ -261,6 +430,7 @@ export default function ExecutionRecordsPage() {
                   setProjectId(Number(e.target.value));
                   setSelectedCases([]);
                   setSelectedSuite(null);
+                  setEnvId(null);
                 }}
               >
                 {projects?.map((p) => (
@@ -284,6 +454,11 @@ export default function ExecutionRecordsPage() {
                   </option>
                 ))}
               </Select>
+              {envId === null && (
+                <p className="mt-1 text-caption text-faint-foreground">
+                  不指定环境时没有 base_url，接口的相对路径拼不出完整地址。
+                </p>
+              )}
             </div>
           </div>
           <div>
@@ -402,6 +577,126 @@ export default function ExecutionRecordsPage() {
         </div>
       </Modal>
 
+      {/* 实时执行日志。执行一开始就弹出来，逐条追加，done 后原地变成汇总 */}
+      <Modal
+        open={live !== null}
+        onClose={() => {
+          // 关掉面板就掐断流：后端总线的历史缓存还在，回头点记录能看到完整结果
+          liveAbort.current?.abort();
+          setLive(null);
+        }}
+        title={live?.finished ? "执行完成" : "正在执行"}
+        width="max-w-2xl"
+        footer={
+          <div className="flex items-center gap-2">
+            {live?.finished && (
+              <Button
+                variant="primary"
+                onClick={() => {
+                  const id = live.recordId;
+                  setLive(null);
+                  void openResult(id);
+                }}
+              >
+                查看完整结果
+              </Button>
+            )}
+            <Button
+              onClick={() => {
+                liveAbort.current?.abort();
+                setLive(null);
+              }}
+            >
+              {live?.finished ? "关闭" : "后台继续执行"}
+            </Button>
+          </div>
+        }
+      >
+        {live && (
+          <div className="space-y-3">
+            <div className="flex items-center gap-2 text-small">
+              {live.finished ? (
+                live.failed > 0 || live.error ? (
+                  <XCircle className="h-4 w-4 text-destructive" />
+                ) : (
+                  <CheckCircle2 className="h-4 w-4 text-success" />
+                )
+              ) : (
+                <Loader2 className="h-4 w-4 animate-spin text-accent" />
+              )}
+              <span className="font-mono">
+                {live.done} / {live.total}
+              </span>
+              <span className="text-success">通过 {live.passed}</span>
+              <span className="text-destructive">失败 {live.failed}</span>
+              {live.skipped > 0 && <span className="text-faint-foreground">跳过 {live.skipped}</span>}
+              <span className="ml-auto text-caption text-faint-foreground">记录 #{live.recordId}</span>
+            </div>
+
+            {/* 进度条：总数为 0 时不画，免得出现一条永远满的假进度 */}
+            {live.total > 0 && (
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-faint">
+                <div
+                  className="h-full rounded-full bg-accent transition-all duration-300"
+                  style={{ width: `${Math.min(100, (live.done / live.total) * 100)}%` }}
+                />
+              </div>
+            )}
+
+            {live.error && (
+              <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-2 text-caption text-destructive">
+                {live.error}
+              </div>
+            )}
+
+            {live.notes.length > 0 && (
+              <ul className="space-y-1 text-caption text-muted-foreground">
+                {live.notes.map((n, i) => (
+                  <li key={i}>· {n}</li>
+                ))}
+              </ul>
+            )}
+
+            <div className="max-h-80 space-y-1 overflow-y-auto">
+              {live.cases.length === 0 ? (
+                <p className="py-4 text-center text-caption text-faint-foreground">
+                  {live.finished ? "本次执行没有产生用例结果" : "等待第一条用例结果…"}
+                </p>
+              ) : (
+                live.cases.map((c, i) => (
+                  <div
+                    key={`${live.cases.length - i}-${c.name}`}
+                    className="flex items-start gap-2 rounded-lg px-2 py-1.5 text-small odd:bg-faint/40"
+                  >
+                    {c.status === "passed" ? (
+                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-success" />
+                    ) : c.status === "skipped" ? (
+                      <MinusCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-faint-foreground" />
+                    ) : (
+                      <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-destructive" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-baseline gap-2">
+                        <span className="truncate">{c.name}</span>
+                        {typeof c.duration_ms === "number" && (
+                          <span className="shrink-0 text-caption text-faint-foreground">
+                            {c.duration_ms}ms
+                          </span>
+                        )}
+                      </div>
+                      {c.error && (
+                        <p className="break-all text-caption text-destructive">{c.error}</p>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+      </Modal>
+
+
       {/* 结果详情 */}
       <Modal
         open={resultOpen}
@@ -416,15 +711,44 @@ export default function ExecutionRecordsPage() {
               <StatusBadge status={lastResult.status} />
               <span className="tnum text-success">{lastResult.passed} 通过</span>
               <span className="tnum text-destructive">{lastResult.failed} 失败</span>
+              {!!lastResult.skipped && (
+                <span className="tnum text-muted-foreground">{lastResult.skipped} 跳过</span>
+              )}
               <span className="tnum text-muted-foreground">共 {lastResult.total}</span>
             </div>
-            {/* 参数化数据驱动提示：展开条数 / 数据集截断，不静默 */}
+            {/* 计划期提示：参数化展开条数 / 数据集截断 / 装载了几个接口夹具，都不静默。
+                这些提示随记录落库（execution_records.notes），所以事后点开历史记录、
+                或从铃铛深链进来，同样看得到。 */}
             {lastResult.notes && lastResult.notes.length > 0 && (
               <ul className="space-y-1 rounded-lg border border-border bg-muted/30 p-3 text-small text-muted-foreground">
                 {lastResult.notes.map((n, i) => (
                   <li key={i}>· {n}</li>
                 ))}
               </ul>
+            )}
+            {/* HTML 报告入口（§3.14）。来源必须写在脸上：pytest-xhtml 只在
+                workers=1 且装了插件时产出，其余路径是平台自绘，字段与样式都不一样。 */}
+            {lastResult.report_html && (
+              <div className="flex flex-wrap items-center gap-2.5 rounded-lg border border-border bg-muted/30 p-3 text-small">
+                <a
+                  href={lastResult.report_html}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1 text-foreground transition-colors hover:bg-muted/50"
+                >
+                  {lastResult.report_html_kind === "builtin" ? (
+                    <FileWarning className="h-3.5 w-3.5 text-warning" />
+                  ) : (
+                    <FileText className="h-3.5 w-3.5" />
+                  )}
+                  打开 HTML 报告
+                </a>
+                <span className="text-muted-foreground">
+                  {lastResult.report_html_kind === "builtin"
+                    ? "平台自绘（本次执行未走 pytest，非 pytest-xhtml 产物）"
+                    : "pytest-xhtml 执行期产出"}
+                </span>
+              </div>
             )}
             <div className="max-h-72 space-y-2 overflow-y-auto">
               {lastResult.results.map((r, ri) => (
@@ -433,19 +757,74 @@ export default function ExecutionRecordsPage() {
                   <div className="flex items-center gap-2">
                     {r.status === "passed" ? (
                       <CheckCircle2 className="h-4 w-4 text-success" />
+                    ) : r.status === "skipped" ? (
+                      // 跳过不是失败：行未启用、预期失败、绑定了空数据集都会走到这里，
+                      // 再画个红叉会让人以为用例炸了。
+                      <MinusCircle className="h-4 w-4 text-muted-foreground" />
                     ) : (
                       <XCircle className="h-4 w-4 text-destructive" />
                     )}
                     <span className="font-medium text-foreground">{r.name}</span>
+                    {r.param_xpass && (
+                      <span
+                        className="inline-flex shrink-0 rounded bg-warning/15 px-1.5 py-0.5 text-caption text-warning"
+                        title="标了预期失败却通过了"
+                      >
+                        XPASS
+                      </span>
+                    )}
                     <span className="ml-auto tnum text-caption text-muted-foreground">
                       {(r.duration_ms / 1000).toFixed(2)}s
                     </span>
                   </div>
-                  {r.error && <div className="mt-1.5 text-small text-destructive">{r.error}</div>}
+                  {r.error && (
+                    <div
+                      className={
+                        r.status === "skipped"
+                          ? "mt-1.5 whitespace-pre-line text-small text-muted-foreground"
+                          : "mt-1.5 whitespace-pre-line text-small text-destructive"
+                      }
+                    >
+                      {r.error}
+                    </div>
+                  )}
+                  {r.param_note && (
+                    <div className="mt-1.5 whitespace-pre-line text-small text-warning">
+                      {r.param_note}
+                    </div>
+                  )}
+                  {/* 前置被跳过：挂在步骤之前（前置跑在用例本体之前，位置跟时序走）。
+                      用琥珀而不是红——用例是真通过了，画成红的会让人以为炸了。 */}
+                  {r.pre_skipped && (
+                    <div className="mt-1.5 whitespace-pre-line text-small text-warning">
+                      前置脚本被跳过：{r.pre_skipped}
+                    </div>
+                  )}
                   {r.steps?.map((s, i) => (
                     <div key={i} className="mt-1 pl-6 text-small text-muted-foreground">
-                      {s.status === "passed" ? "✓" : "✗"} {s.name}
-                      {s.error && <span className="text-destructive"> — {s.error}</span>}
+                      {s.status === "passed" ? "✓" : s.status === "skipped" ? "○" : "✗"} {s.name}
+                      {typeof s.duration_ms === "number" && s.duration_ms > 0 && (
+                        <span className="ml-1.5 text-muted-foreground/60">{s.duration_ms}ms</span>
+                      )}
+                      {/* 定位器与入参：步骤名只能告诉你「点了登录按钮」，但排查时真正要看的是
+                          **用的哪个表达式**、**填进去的什么值**——xpath 写错与变量没取到值这两类
+                          毛病只能从这两行看出来。后端一直在落库（pytest_driver 的 locator/value），
+                          只是之前前端没渲染，于是成了一份取不出来的日志。
+                          只在展开的日志区里显示，成功步骤也显示：「上次能跑通的定位器长什么样」
+                          本身就是对照组。 */}
+                      {(s.locator || s.value) && (
+                        <span className="mt-0.5 block pl-4 font-mono text-[11px] leading-relaxed text-muted-foreground/70">
+                          {s.locator && <span className="block break-all">定位器: {s.locator}</span>}
+                          {s.value && <span className="block break-all">值: {s.value}</span>}
+                        </span>
+                      )}
+                      {/* UI 步骤的失败原因是多行的（超时 + 定位器 + 现场诊断），
+                          挤成一行会把「为什么失败」埋掉，所以按原样换行显示。 */}
+                      {s.error && (
+                        <span className="mt-0.5 block whitespace-pre-line pl-4 text-destructive">
+                          {s.error}
+                        </span>
+                      )}
                       {s.artifacts?.filter((artifact) => artifact.type === "screenshot").map((artifact) => (
                         <button
                           key={artifact.url}

@@ -3,6 +3,8 @@
 .env.local
 .env.*.local
 !.env.example
+# Docker 入口脚本自动生成并持久化的 SECRET_KEY
+backend/.secrets/
 
 # ==== Python ====
 venv/
@@ -36,8 +38,13 @@ next-env.d.ts
 
 # 截图取证产物：由 frontend/scripts/ui-verify/_shoot_*.mjs 现场生成，不入库
 frontend/_shots_glass/
-frontend/shots_glass/
+# 门禁脚本把截图写在**运行目录**下（多数从 frontend/ 起，少数从 scripts/ui-verify/ 起），
+# 所以两处都要盖：shots_glass / shots_landing / shots_kb_embedding … 都归这两条。
+frontend/shots_*/
 frontend/scripts/ui-verify/shots_*/
+# 验证码探针（backend/scripts/probe_captcha_ocr.py）默认写仓库根的 shots_captcha/：
+# 里面是靶站真验证码图，既是本机取证产物也属于外部系统内容，不入库。
+shots_captcha/
 
 # ==== 编辑器 / 系统 ====
 .vscode/

@@ -104,6 +104,42 @@ async def send_webhook(channel: str, cfg: dict, content: str) -> str:
 
 
 # ==================== 执行摘要文案 ====================
+#: 触发方式枚举 → 中文。键是 `execution_records.triggered_by` 存的原值
+#: （`manual` / `ci` / `schedule`，见 `app/models/execution.py`）。
+#:
+#: 这几段文案对外是**中文**的（邮件正文、钉钉/飞书机器人、站内铃铛），把枚举原值直接
+#: 插进去就成了「触发方式：manual」。前端 `src/lib/utils.ts` 的 `TRIGGER_LABEL` 是同一份
+#: 口径——跨语言没法共用一份常量，两处字面量必须一起改。
+#:
+#: 认不出的值原样透出（而不是「未知」）：新增枚举时露出原值才有人来补一行。
+TRIGGER_LABEL = {"manual": "手动", "ci": "CI", "schedule": "定时"}
+
+#: 执行状态枚举 → 中文。键是 `execution_records.status` 存的原值
+#: （`pending` / `running` / `passed` / `failed` / `error`，见 `app/models/execution.py`）。
+#: 与前端 `StatusBadge` 的 `labels` 同一套字面量（`error` 是"跑挂了"，与断言失败分开）。
+STATUS_LABEL = {
+    "pending": "待执行",
+    "running": "运行中",
+    "passed": "通过",
+    "failed": "失败",
+    "error": "错误",
+}
+
+
+def trigger_label(value: str | None) -> str:
+    """展示用：触发方式中文名。文案里一律走这里，别各自写 dict 取值。"""
+    if not value:
+        return "—"
+    return TRIGGER_LABEL.get(value, value)
+
+
+def status_label(value: str | None) -> str:
+    """展示用：执行状态中文名。认不出的值原样透出（同 :func:`trigger_label`）。"""
+    if not value:
+        return "—"
+    return STATUS_LABEL.get(value, value)
+
+
 def build_exec_message(record: ExecutionRecord) -> str:
     """根据执行记录生成中文通知文案（邮箱正文 / 机器人文本）。"""
     status_emoji = {"passed": "✅", "failed": "❌", "error": "⚠️"}.get(record.status, "•")
@@ -113,14 +149,35 @@ def build_exec_message(record: ExecutionRecord) -> str:
     lines = [
         f"【ATP 自动化测试平台】{status_emoji} 执行完成",
         f"执行记录：{record.name}",
-        f"触发方式：{record.triggered_by}",
-        f"状态：{record.status}",
+        f"触发方式：{trigger_label(record.triggered_by)}",
+        f"状态：{status_label(record.status)}",
         f"用例总数：{record.total}",
         f"通过：{record.passed}  失败：{record.failed}",
         f"通过率：{pass_rate}%",
         f"耗时：{record.duration_ms} ms",
     ]
     return "\n".join(lines)
+
+
+def build_exec_inapp(record: ExecutionRecord) -> tuple[str, str]:
+    """同一次执行的**站内**文案：(标题, 正文)。
+
+    与 :func:`build_exec_message` 挨着放是刻意的：字段口径（状态图标、通过/失败、
+    通过率、耗时）必须与站外邮件/机器人一致，分开写迟早各自漂移。区别只在形态——
+    站外是多行正文，站内要塞进铃铛的一行标题 + 两行正文，所以压成单行。
+    """
+    status_emoji = {"passed": "✅", "failed": "❌", "error": "⚠️"}.get(record.status, "•")
+    pass_rate = round(record.passed / record.total * 100, 1) if record.total else 0.0
+    # 标题里的状态词走 status_label：原先是 `'通过' if passed else '失败'`，
+    # 把 error（跑挂了，图标已经是 ⚠️）也说成「失败」，标题和图标自己打架。
+    title = f"{status_emoji} 执行{status_label(record.status)}：{record.name}"
+    body = (
+        f"共 {record.total} 例 · 通过 {record.passed} · 失败 {record.failed}"
+        f"{f' · 跳过 {record.skipped}' if record.skipped else ''}"
+        f" · 通过率 {pass_rate}% · 耗时 {record.duration_ms} ms"
+        f" · 触发方式 {trigger_label(record.triggered_by)}"
+    )
+    return title, body
 
 
 # ==================== 按项目批量通知 ====================
@@ -135,7 +192,9 @@ async def notify_for_execution(
     from starlette.concurrency import run_in_threadpool
 
     content = build_exec_message(record)
-    subject = f"【ATP】执行{record.status} - {record.name}"
+    # 标题同样走 status_label：邮件主题是最容易漏译的插值点（正文早就译了，主题
+    # 还在发「执行passed」）。收件箱列表里只看得到主题，漏在这儿等于全漏。
+    subject = f"【ATP】执行{status_label(record.status)} - {record.name}"
 
     results: list[dict[str, Any]] = []
     for n in configs:

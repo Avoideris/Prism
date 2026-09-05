@@ -1,7 +1,17 @@
 "use client";
 
 import { useState } from "react";
-import { FileBarChart, Plus, Trash2, Eye, ExternalLink, CheckCircle2, AlertCircle } from "lucide-react";
+import {
+  FileBarChart,
+  Plus,
+  Trash2,
+  Eye,
+  ExternalLink,
+  Download,
+  Package,
+  CheckCircle2,
+  AlertCircle,
+} from "lucide-react";
 import {
   Button,
   Card,
@@ -16,6 +26,7 @@ import {
 import {
   ReportItem,
   deleteReport,
+  downloadReport,
   generateAllure,
   type AllureInfo,
   generateReport,
@@ -23,6 +34,8 @@ import {
   useExecRecords,
   useReports,
 } from "@/lib/hooks";
+import { apiErrorMessage } from "@/lib/api";
+import { formatDateTime } from "@/lib/utils";
 
 interface FailedCase {
   case_id?: number;
@@ -40,6 +53,9 @@ export default function ReportsPage() {
   const [recordId, setRecordId] = useState<number>(0);
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState("");
+  // 下载回执单独一个位：它不是错误，不能跟 err 共用那个红框（错误框里写「已下载」是两回事）
+  const [notice, setNotice] = useState("");
+  const [downloadingId, setDownloadingId] = useState<number | null>(null);
 
   const [detailOpen, setDetailOpen] = useState(false);
   const [detail, setDetail] = useState<Record<string, unknown> | null>(null);
@@ -56,25 +72,120 @@ export default function ReportsPage() {
     setErr("");
     try {
       const res = await generateAllure(recordId);
-      const msg =
-        res.allure?.html_generated
-          ? "Allure HTML 报告已生成"
-          : "Allure 结果已生成（未安装 allure CLI/Java，仅产出 results）";
-      setAllureResult({ info: res.allure, message: msg });
+      // 用后端据实分档的文案（官方 / 非官方预览 / 日志重建 vs 执行期兜底），别在前端另编一套
+      setAllureResult({ info: res.allure, message: res.message });
       setGenOpen(false);
       setRecordId(0);
     } catch (e) {
-      setErr((e as { detail?: string })?.detail ?? "生成 Allure 失败");
+      setErr(apiErrorMessage(e, "生成 Allure 失败"));
     } finally {
       setSaving(false);
     }
   }
 
-  function allureUrl(r: ReportItem): string | null {
-    // report_path 由后端落库为 html_url（/allure-reports/record-N/html/index.html）
-    // 或降级时的 results_dir（本地文件路径，前端不可访问）。
-    if (r.report_type !== "allure" || !r.report_path) return null;
-    return r.report_path.startsWith("/allure-reports/") ? r.report_path : null;
+  function reportUrl(r: ReportItem): string | null {
+    // report_path 存的是**可访问 URL**：allure 走 /allure-reports/record-N/html/index.html，
+    // pytest-xhtml / 平台自绘走 /html-reports/record-N/report.html。
+    // allure 降级时存的是 results_dir（本地磁盘路径，浏览器打不开），所以按前缀判而不是判非空。
+    // 执行记录没了，报告的磁盘产物也跟着被删了（execution.delete_record 清整棵
+    // allure/record-N 与 html/record-N）。这种孤儿行还画一个「打开报告」就是骗人：
+    // 点开必然 404。record_exists 由后端如实给，别在前端拿记录列表比对——
+    // 那个接口默认只回最近 50 条，会把「老但仍在」的记录误判成已删。
+    if (r.record_exists === false) return null;
+    if (!r.report_path) return null;
+    return r.report_path.startsWith("/allure-reports/") ||
+      r.report_path.startsWith("/html-reports/")
+      ? r.report_path
+      : null;
+  }
+
+  // 下载能力跟**产物形态**走，与后端 services/report_package 同一套口径：
+  //   单文件 HTML → 两个都行；json → 只能导出摘要；allure → 只能打包
+  //   （index.html 只是壳，单独下下来打开是空白页）。
+  // 前端不提供那些后端会拒的按钮：点了必错的按钮不是能力，是坑。
+  const SINGLE_FILE_TYPES = ["xhtml", "builtin", "native_html"];
+  // 记录被删时磁盘产物一起走了，所以"要磁盘产物"的按钮对孤儿报告一律不给。
+  // json 例外：它的数据就在报告行的 summary 里，记录没了照样导得出。
+  const orphan = (r: ReportItem) => r.record_exists === false;
+  const canDownloadFile = (r: ReportItem) =>
+    r.report_type === "json" ||
+    (SINGLE_FILE_TYPES.includes(r.report_type) && !orphan(r));
+  const canPackage = (r: ReportItem) =>
+    !orphan(r) &&
+    (r.report_type === "allure" || SINGLE_FILE_TYPES.includes(r.report_type));
+
+  /** 下载 / 打包下载。回执要**把没跟来的截图说出口**，不能只报一句「已下载」。 */
+  async function handleDownload(r: ReportItem, mode: "file" | "package") {
+    setErr("");
+    setNotice("");
+    setDownloadingId(r.id);
+    try {
+      const res = await downloadReport(r.id, mode);
+      if (mode !== "package") {
+        setNotice(`已下载 ${res.filename}`);
+      } else if (res.shotsMissing > 0) {
+        setNotice(
+          `已下载 ${res.filename}；截图本地化 ${res.shotsCopied} 张，另有 ${res.shotsMissing} ` +
+            "处截图未能随包带走（包内 prism-README.txt 写了原因）",
+        );
+      } else {
+        setNotice(
+          `已下载 ${res.filename}` +
+            (res.shotsCopied ? `；截图本地化 ${res.shotsCopied} 张` : "") +
+            (res.entry ? `；解压后打开 ${res.entry}` : ""),
+        );
+      }
+    } catch (e) {
+      setErr(apiErrorMessage(e, mode === "package" ? "打包下载失败" : "下载报告失败"));
+    } finally {
+      setDownloadingId(null);
+    }
+  }
+
+  // 报告类型 → 人话。builtin 必须写明「非 pytest-xhtml」，否则会被当成 pytest 产物读。
+  const TYPE_LABEL: Record<string, string> = {
+    json: "JSON 摘要",
+    allure: "Allure",
+    xhtml: "pytest-xhtml",
+    builtin: "平台自绘",
+    native_html: "平台 HTML",
+  };
+  const TYPE_HINT: Record<string, string> = {
+    xhtml: "执行期由 pytest-xhtml 直接产出",
+    builtin: "本次执行未走 pytest，由平台按结果自绘，非 pytest-xhtml 产物",
+    native_html: "平台原生 HTML 报告：从执行日志现画，可随时重画",
+  };
+
+  /** 生成平台原生 HTML 报告（native_html）：只吃 logs，任何记录都能生成、可重画。 */
+  async function handleGenerateNative() {
+    if (!recordId) return;
+    setSaving(true);
+    setErr("");
+    try {
+      await generateReport(recordId, "native_html");
+      setGenOpen(false);
+      setRecordId(0);
+    } catch (e) {
+      setErr(apiErrorMessage(e, "生成 HTML 报告失败"));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  /** 把执行期已产出的 HTML 报告收编成一条报告记录（不是「生成」——见下方说明）。 */
+  async function handleAdoptHtml() {
+    if (!recordId) return;
+    setSaving(true);
+    setErr("");
+    try {
+      await generateReport(recordId, "html");
+      setGenOpen(false);
+      setRecordId(0);
+    } catch (e) {
+      setErr(apiErrorMessage(e, "收编 HTML 报告失败"));
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function handleGenerate() {
@@ -86,7 +197,7 @@ export default function ReportsPage() {
       setGenOpen(false);
       setRecordId(0);
     } catch (e) {
-      setErr((e as { detail?: string })?.detail ?? "生成失败");
+      setErr(apiErrorMessage(e, "生成失败"));
     } finally {
       setSaving(false);
     }
@@ -111,6 +222,22 @@ export default function ReportsPage() {
           <FileBarChart className="h-4 w-4 shrink-0 text-muted-foreground" />
           <span className="font-medium text-foreground">{r.name ?? `报告 #${r.id}`}</span>
         </div>
+      ),
+    },
+    {
+      key: "report_type",
+      title: "类型",
+      render: (r) => (
+        <span
+          className={
+            r.report_type === "builtin"
+              ? "rounded bg-warning/15 px-2 py-0.5 text-caption text-warning"
+              : "rounded bg-muted px-2 py-0.5 text-caption text-muted-foreground"
+          }
+          title={TYPE_HINT[r.report_type] ?? undefined}
+        >
+          {TYPE_LABEL[r.report_type] ?? r.report_type}
+        </span>
       ),
     },
     {
@@ -162,7 +289,7 @@ export default function ReportsPage() {
       title: "生成时间",
       render: (r) => (
         <span className="text-caption text-muted-foreground">
-          {r.created_at ? new Date(r.created_at).toLocaleString("zh-CN") : "—"}
+          {formatDateTime(r.created_at)}
         </span>
       ),
     },
@@ -171,16 +298,60 @@ export default function ReportsPage() {
       title: "操作",
       render: (r) => (
         <div className="flex items-center gap-3">
-          {allureUrl(r) && (
+          {/* 按钮少了要说清为什么。不写这一句，用户看到的是"这行怎么没按钮"，
+              而不是"这条报告的执行记录已经被删了"。 */}
+          {orphan(r) && (
+            <span
+              className="text-caption text-muted-foreground"
+              title="对应的执行记录已被删除，报告文件也随之清掉了，只剩这条摘要"
+            >
+              记录已删除
+            </span>
+          )}
+          {reportUrl(r) && (
             <a
-              href={allureUrl(r) ?? "#"}
+              href={reportUrl(r) ?? "#"}
               target="_blank"
               rel="noreferrer"
-              title="打开 Allure 报告"
+              title={
+                TYPE_HINT[r.report_type]
+                  ? `打开报告 · ${TYPE_HINT[r.report_type]}`
+                  : `打开 ${TYPE_LABEL[r.report_type] ?? r.report_type} 报告`
+              }
               className="text-muted-foreground transition-colors hover:text-foreground"
             >
               <ExternalLink className="h-4 w-4" />
             </a>
+          )}
+          {canDownloadFile(r) && (
+            <button
+              onClick={() => handleDownload(r, "file")}
+              disabled={downloadingId === r.id}
+              title={
+                r.report_type === "json"
+                  ? "下载摘要 JSON（这一类没有 HTML 产物）"
+                  : "下载报告 HTML 单文件"
+              }
+              className="text-muted-foreground transition-colors hover:text-foreground disabled:opacity-40"
+              aria-label="下载报告"
+            >
+              <Download className="h-4 w-4" />
+            </button>
+          )}
+          {canPackage(r) && (
+            <button
+              onClick={() => handleDownload(r, "package")}
+              disabled={downloadingId === r.id}
+              title={
+                r.report_type === "allure"
+                  ? "打包下载 zip：Allure 必须整目录一起（index.html 只是壳）"
+                  : "打包下载 zip：报告 + 摘要 + 截图，离线也看得见图"
+              }
+              className="text-muted-foreground transition-colors hover:text-foreground disabled:opacity-40"
+              aria-label="打包下载"
+            >
+              <Package className="h-4 w-4" />
+            </button>
           )}
           <button
             onClick={() => openDetail(r.id)}
@@ -191,7 +362,14 @@ export default function ReportsPage() {
           </button>
           <button
             onClick={async () => {
-              if (confirm("删除该报告？")) await deleteReport(r.id);
+              if (!confirm("删除该报告？")) return;
+              setErr("");
+              try {
+                await deleteReport(r.id);
+              } catch (e) {
+                // 裸 await 的 rejection 谁也接不到：点了没反应、页面上没有一个字。
+                setErr(apiErrorMessage(e, "删除报告失败"));
+              }
             }}
             className="text-muted-foreground transition-colors hover:text-destructive"
             aria-label="删除"
@@ -204,6 +382,7 @@ export default function ReportsPage() {
   ];
 
   const failedCases = (detail?.failed_cases as FailedCase[] | undefined) ?? [];
+  const selectedRecord = (records ?? []).find((r) => r.id === recordId) ?? null;
 
   return (
     <div className="space-y-10 lg:space-y-14">
@@ -230,6 +409,12 @@ export default function ReportsPage() {
         </div>
       )}
 
+      {notice && (
+        <div className="rounded-md border border-border bg-muted/30 px-3 py-2 text-small text-muted-foreground">
+          {notice}
+        </div>
+      )}
+
       {isLoading ? (
         <div className="py-16 text-center text-small text-muted-foreground">加载中…</div>
       ) : !reports || reports.length === 0 ? (
@@ -251,8 +436,18 @@ export default function ReportsPage() {
             <Button onClick={handleGenerate} disabled={saving || !recordId}>
               {saving ? "生成中…" : "生成摘要"}
             </Button>
+            <Button onClick={handleGenerateNative} disabled={saving || !recordId}>
+              {saving ? "生成中…" : "生成 HTML 报告"}
+            </Button>
             <Button onClick={handleGenerateAllure} disabled={saving || !recordId}>
               {saving ? "生成中…" : "生成 Allure"}
+            </Button>
+            <Button
+              variant="default"
+              onClick={handleAdoptHtml}
+              disabled={saving || !recordId || !selectedRecord?.report_html}
+            >
+              {saving ? "处理中…" : "收编执行期报告"}
             </Button>
           </>
         }
@@ -270,6 +465,36 @@ export default function ReportsPage() {
             </option>
           ))}
         </Select>
+        {/* 两条 HTML 路径措辞不能含糊，就地说清各自吃什么：
+            · 「生成 HTML 报告」= 平台原生报告，只吃执行日志，任何记录随时能画、可重画；
+            · 「收编执行期报告」= 把执行时 pytest-xhtml（或并发/降级的自绘兜底页）已落盘的
+              那份文件登记进来。执行时没产出就没有——pytest-xhtml 是执行期插件、事后补不出来，
+              这时改用「生成 HTML 报告」即可，不再是死路。 */}
+        {selectedRecord && (
+          <div className="mt-3 space-y-1.5 rounded-lg border border-border bg-muted/30 p-3 text-small text-muted-foreground">
+            <p>
+              <b className="text-foreground">生成 HTML 报告</b>
+              ：平台原生报告，只按执行日志现画，任何记录随时可生成、可重画。
+            </p>
+            <p>
+              <b className="text-foreground">收编执行期报告</b>：
+              {selectedRecord.report_html ? (
+                <>
+                  本记录已有（
+                  {selectedRecord.report_html_kind === "builtin"
+                    ? "平台自绘，本次执行未走 pytest"
+                    : "pytest-xhtml 执行期产出"}
+                  ），收编只是把它登记成一条报告记录，不重新生成文件。
+                </>
+              ) : (
+                <>
+                  本记录没有执行期报告。pytest-xhtml 只能在 pytest
+                  跑时产出、事后补不出来；想要 HTML 报告请用左侧「生成 HTML 报告」。
+                </>
+              )}
+            </p>
+          </div>
+        )}
       </Modal>
 
       {/* 报告详情弹窗 */}
@@ -356,18 +581,27 @@ export default function ReportsPage() {
         {allureResult && (
           <div className="space-y-4">
             <div className="flex items-start gap-2.5">
-              {allureResult.info.html_generated ? (
+              {allureResult.info.html_official ? (
                 <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-success" />
               ) : (
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
               )}
               <div className="space-y-1">
                 <div className="text-body text-foreground">{allureResult.message}</div>
-                {!allureResult.info.html_generated && (
+                {allureResult.info.source && (
                   <div className="text-small text-muted-foreground">
-                    {allureResult.info.html_reason ?? "未检测到 allure CLI / Java 运行环境"}
-                    ；已写出 allure-results JSON（{allureResult.info.result_count ?? 0}
-                    条），安装 allure CLI 后再次生成即可查看 HTML 报告。
+                    数据源：
+                    {allureResult.info.source === "pytest-results"
+                      ? "执行期结果兜底（日志缺失时）"
+                      : "按执行日志重建"}
+                    （{allureResult.info.result_count ?? 0} 条用例）
+                  </div>
+                )}
+                {!allureResult.info.html_official && (
+                  <div className="text-small text-muted-foreground">
+                    {allureResult.info.html_reason || "未检测到 allure CLI / Java 运行环境"}
+                    ；当前为非官方结果预览页。装好 Java 运行环境（JRE）后再次生成即为官方
+                    Allure 报告。
                   </div>
                 )}
               </div>
@@ -379,7 +613,8 @@ export default function ReportsPage() {
                 rel="noreferrer"
                 className="inline-flex items-center gap-1.5 rounded-md border border-border px-3 py-2 text-body text-foreground transition-colors hover:bg-muted/50"
               >
-                <ExternalLink className="h-4 w-4" /> 打开 Allure 报告
+                <ExternalLink className="h-4 w-4" />{" "}
+                {allureResult.info.html_official ? "打开 Allure 报告" : "打开结果预览（非官方）"}
               </a>
             )}
           </div>

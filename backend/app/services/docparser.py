@@ -7,6 +7,11 @@
 - txt/md/csv/JSON 等 → UTF-8 直读
 
 未安装解析库时诚实降级为 UTF-8 文本提取（尽力保留可读内容），不诈称已解析。
+**降级这件事只有一个报告口径**：`extract_text` 返回的 `info["notes"]`（`used_parser` 同时为
+None），由上传端点原样回给前端、文档面板常驻显示。曾经还有个 `parser_status()`
+（"供前端/日志了解可用解析器"）——它从没有调用方，且真给它接上就成了第二个口径：
+pypdf 装着但这个 PDF 是加密的时候，全局"可用"与这份文件"降级了"会互相打脸。
+要知道某份文档到底是怎么提出来的，看那次上传的 notes。
 """
 from __future__ import annotations
 
@@ -37,11 +42,6 @@ def _check_docx() -> bool:
         except Exception:  # noqa: BLE01
             _DOCX_OK = False
     return _DOCX_OK
-
-
-def parser_status() -> dict[str, bool]:
-    """供前端/日志了解可用解析器。"""
-    return {"pdf": _check_pdf(), "docx": _check_docx()}
 
 
 def _is_pdf(name: str, ctype: str | None) -> bool:

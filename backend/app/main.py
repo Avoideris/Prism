@@ -1,10 +1,25 @@
 """FastAPI 应用主入口。"""
+import asyncio
 import os
-from contextlib import asynccontextmanager
+import sys
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+
+# 控制台/日志文件按 UTF-8 写，且遇到写不出的字符只替换、不抛异常。
+# Windows 上重定向到文件时 Python 用的是 locale 编码（本机 cp936），技能输出里
+# 一个 "▶"(U+25B6) 就能让 logging 的 StreamHandler 抛 UnicodeEncodeError ——
+# 而 logging 吃掉异常后**整条记录直接没了**：排查那次技能失败时日志里一片空白，
+# 看着像根本没执行。errors="replace" 是第二道闸：真遇到生僻字顶多显示成 "?"，
+# 绝不能再把一整条日志弄丢。
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):  # 已被接管/不可重配的流（pytest capture 等）
+            pass
 
 from app.api.v1 import (
     ai,
@@ -15,10 +30,12 @@ from app.api.v1 import (
     elements,
     execution,
     knowledge,
+    notifications,
     notify,
     perf,
     projects,
     reports,
+    schedules,
     skills,
     suites,
     system,
@@ -63,11 +80,57 @@ def _heal_missing_columns(conn):
             # 交给 begin() 退出时统一提交——补列要么整批生效要么整批回滚，也更干净。
 
 
+def _backfill_chunk_embedding_provenance(conn):
+    """SQLite 自愈：给老切片补「向量来源 + 维度」（对应迁移 0014 的回填段）。
+
+    `_heal_missing_columns` 补出来的两列全是 NULL，而 NULL 在索引健康度里一律算
+    "来源不明 → 需要重新向量化"。开发库里那些切片其实就是 256 维 local-hash，
+    不回填的话每个知识库都会挂一条假的"请重新向量化"告警。
+
+    按向量**实际长度**判，不假设"老数据只有 local-hash"：老实现里远端成功过的话
+    库里真会有 1536 维。幂等：只补 embedding_dim IS NULL 的行。
+    """
+    import json as _json
+
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(conn)
+    if not inspector.has_table("kb_chunks"):
+        return
+    rows = conn.execute(
+        text("SELECT id, kb_id, embedding FROM kb_chunks WHERE embedding_dim IS NULL AND embedding IS NOT NULL")
+    ).fetchall()
+    dims_by_kb: dict[int, set[int]] = {}
+    for chunk_id, kb_id, raw in rows:
+        try:
+            dim = len(_json.loads(raw))
+        except (TypeError, ValueError):
+            continue  # 不是合法 JSON 数组：留 NULL，让健康度照实报"这条需重算"
+        if dim <= 0:
+            continue
+        conn.execute(
+            text("UPDATE kb_chunks SET embedding_dim = :dim, embedding_model = :tag WHERE id = :id"),
+            {"dim": dim, "tag": "local-hash" if dim == 256 else f"legacy:{dim}d", "id": chunk_id},
+        )
+        dims_by_kb.setdefault(kb_id, set()).add(dim)
+    for kb_id, dims in dims_by_kb.items():
+        if len(dims) != 1:
+            continue  # 本来就混维度：保持 NULL，健康度会报"半迁移"
+        conn.execute(
+            text("UPDATE knowledge_bases SET embedding_dim = :dim WHERE id = :id AND embedding_dim IS NULL"),
+            {"dim": next(iter(dims)), "id": kb_id},
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """启动时自动建表 + 幂等自举默认菜单/默认 admin（本地开发/SQLite 降级方案）。
 
-    生产环境应改用 Alembic 迁移，不依赖 create_all。
+    生产环境走 `alembic upgrade head`（自 `0000_initial` 起空库一条命令能建全，
+    形状由 `tests/test_migration_chain.py` 钉着）。**这里的 create_all 仍然留着**：
+    它是开发期的便利路径，让改完模型不用先写迁移就能起服务；两条路收敛到同一个形状。
+    留着的代价是开发库永远不带 `alembic_version` 记录——所以任何一条新 revision 都必须
+    能面对"这一步其实已经做过了"（判据见 `app/migration_guard.py`）。
     自举仅注入菜单与 admin（开箱可登录、动态菜单即生效），
     示例项目/接口/用例仍需手动 `python -m app.seed` 生成。
 
@@ -79,6 +142,8 @@ async def lifespan(app: FastAPI):
         # create_all 只建新表，不会给已存在的表补列。开发期模型加字段后
         # 老库会缺列导致查询报错，这里按 PRAGMA 比对后就地 ALTER 自愈。
         await conn.run_sync(_heal_missing_columns)
+        # 补列之后紧接着回填向量来源：新列默认 NULL，NULL 会被判成"来源不明需重算"
+        await conn.run_sync(_backfill_chunk_embedding_provenance)
     # 幂等自举默认菜单 + 默认 admin（admin 密码取 ADMIN_INIT_PASSWORD 或 admin123）
     from app.database import async_session_maker
     from app.seed import _bootstrap_defaults
@@ -91,23 +156,60 @@ async def lifespan(app: FastAPI):
         # 自举失败不阻断启动（表结构/迁移问题留到运维排查）
         print(f"[warn] bootstrap defaults failed (non-fatal): {exc}", flush=True)
     await _sweep_stuck_generations()
-    yield
+    await _trim_notification_backlog()
+
+    # 定时任务调度循环（§定时任务）。进程内常驻，是 triggered_by="schedule" 的唯一来源。
+    # 起在 yield 之前、关在 yield 之后：放到 yield 之后起就永远起不来，
+    # 不 cancel 则 uvicorn 关停时会挂在这个永不返回的 task 上。
+    from app.services.scheduler import scheduler_loop
+
+    schedule_task = asyncio.create_task(scheduler_loop())
+    try:
+        yield
+    finally:
+        schedule_task.cancel()
+        # 等它真正收尾：不 await 的话进程退出时会留下 "Task was destroyed but it is
+        # pending" 的噪音，掩盖真正的关停异常。
+        with suppress(asyncio.CancelledError):
+            await schedule_task
+
+
+async def _trim_notification_backlog() -> None:
+    """把老库里超出「每人只留 N 条」的历史通知裁掉（N = `inbox.RETENTION_PER_USER`）。
+
+    上限调小后，push 路径上的顺手裁剪只覆盖**还在收新通知**的账号；不裁的那些会让
+    铃铛角标大于列表条数（列表取最近 N 条，未读数数的是全部未读）。
+    幂等——没有超额的人时一行不动、一次 commit 都不发。失败不阻断启动。
+    """
+    from app.services.inbox import enforce_retention_all_users
+
+    try:
+        removed = await enforce_retention_all_users()
+        if removed:
+            # flush=True 同 _sweep_stuck_generations：这行的用途就是让运维当场看到裁了多少
+            print(f"[info] trimmed {removed} over-retention notification(s)", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] trim notification backlog failed (non-fatal): {exc}", flush=True)
 
 
 async def _sweep_stuck_generations() -> None:
     """把上个进程遗留的 processing 会话改判为 failed，并写明真实原因。
 
     只在启动时跑一次，改的是**别的进程**留下的记录——本进程此刻还没有任何生成在跑，
-    因此不存在误伤正在进行的生成。失败不阻断启动。
+    因此不存在误伤正在进行的生成。为防它日后被挪到别处调用，仍显式排除
+    `chat_runs` 里有活跃 run 的会话：那些是本进程真在跑的后台生成，改判就是假报。
+    失败不阻断启动。
     """
     from sqlalchemy import update as sa_update
 
     from app.database import async_session_maker
     from app.models.ai import ChatSession
+    from app.services import chat_runs
 
     try:
+        live_ids = chat_runs.live_session_ids()
         async with async_session_maker() as db:
-            result = await db.execute(
+            stmt = (
                 sa_update(ChatSession.__table__)
                 .where(ChatSession.__table__.c.generation_status == "processing")
                 .values(
@@ -118,6 +220,9 @@ async def _sweep_stuck_generations() -> None:
                     ),
                 )
             )
+            if live_ids:
+                stmt = stmt.where(ChatSession.__table__.c.id.notin_(sorted(live_ids)))
+            result = await db.execute(stmt)
             if result.rowcount:
                 await db.commit()
                 # flush=True：stdout 重定向到文件/管道时是块缓冲，uvicorn 自己的日志走
@@ -165,9 +270,12 @@ app.include_router(execution.router, prefix=settings.API_V1_PREFIX)
 app.include_router(ai.router, prefix=settings.API_V1_PREFIX)
 app.include_router(suites.router, prefix=settings.API_V1_PREFIX)
 app.include_router(notify.router, prefix=settings.API_V1_PREFIX)
+# 站内通知（铃铛收件箱）。与上面的 notify（站外邮件/钉钉/飞书投递配置）是两件事。
+app.include_router(notifications.router, prefix=settings.API_V1_PREFIX)
 app.include_router(perf.router, prefix=settings.API_V1_PREFIX)
 app.include_router(elements.router, prefix=settings.API_V1_PREFIX)
 app.include_router(ci.router, prefix=settings.API_V1_PREFIX)
+app.include_router(schedules.router, prefix=settings.API_V1_PREFIX)
 app.include_router(reports.router, prefix=settings.API_V1_PREFIX)
 app.include_router(knowledge.router, prefix=settings.API_V1_PREFIX)
 app.include_router(skills.router, prefix=settings.API_V1_PREFIX)
@@ -180,6 +288,30 @@ app.mount(
     "/allure-reports",
     StaticFiles(directory=_allure_root, html=True),
     name="allure-reports",
+)
+
+# 挂载 HTML 报告目录（pytest-xhtml 执行期产物 + 非 pytest 路径的自绘兜底页，§3.14）。
+# 与 app/services/html_report.py 的 HTML_ROOT / HTML_MOUNT 保持一致。
+from app.services.html_report import HTML_MOUNT as _html_mount
+from app.services.html_report import HTML_ROOT as _html_root
+
+os.makedirs(_html_root, exist_ok=True)
+app.mount(
+    _html_mount,
+    StaticFiles(directory=_html_root, html=True),
+    name="html-reports",
+)
+
+# 挂载性能压测报告目录（§3.15 · B1，与 app/services/perf_report.py 的 PERF_ROOT/PERF_MOUNT 一致）。
+# 少了这条，性能测试页那个「查看报告」外链会打到 :3066 上 404——报告文件只在后端磁盘上。
+from app.services.perf_report import PERF_MOUNT as _perf_mount
+from app.services.perf_report import PERF_ROOT as _perf_root
+
+os.makedirs(_perf_root, exist_ok=True)
+app.mount(
+    _perf_mount,
+    StaticFiles(directory=_perf_root, html=True),
+    name="perf-reports",
 )
 
 # 上传文件静态服务（AI 对话附件、skills 产物等场景复用同一挂载点）

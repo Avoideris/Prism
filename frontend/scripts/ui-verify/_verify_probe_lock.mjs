@@ -1,6 +1,6 @@
 /**
  * 探测端点 Key 外发防护的 UI 取证：编辑既有配置时把 API 地址改到别的站点，
- * 「获取模型 / 查询用量」必须置灰并给出说明——后端会拒，UI 不该让按钮点得下去。
+ * 「获取模型」必须置灰并给出说明——后端会拒，UI 不该让按钮点得下去。
  *
  * 走真登录、真建一条配置（带 Key）、真页面上改地址，最后把配置删干净。
  * 前置：后端 3088 + 前端 3066 都在跑。用法：node _verify_probe_lock.mjs
@@ -40,7 +40,6 @@ const api = async (path, { method = "GET", body, token } = {}) => {
       model: MODEL,
       base_url: "https://api.deepseek.com/v1",
       api_key: "sk-e2e-probe-lock-key",
-      usage_query_enabled: true,
     },
   });
   const cfgId = created.data.id;
@@ -73,9 +72,8 @@ const api = async (path, { method = "GET", body, token } = {}) => {
         .locator(`div:has(> label:text-is("${label}")) select, div:has(> label:text-is("${label}")) input`)
         .first();
     const urlInput = field("API 地址(必填)");
-    // 必须锁在弹窗里：表格的「用量查询」列也有同名按钮，作用域搞错就会验错对象
+    // 仍然锁在弹窗作用域内取按钮：页面别处（表格行、其它 Tab）也可能出现同名按钮
     const discoverBtn = dialog.getByRole("button", { name: /获取模型/ }).first();
-    const usageBtn = dialog.getByRole("button", { name: /查询用量/ }).first();
     const warn = dialog.locator("p", { hasText: /已保存的 Key 只能探测原地址/ }).first();
 
     // —— 1. 原地址（同源）：已存 Key 可用 ——
@@ -84,7 +82,6 @@ const api = async (path, { method = "GET", body, token } = {}) => {
       ? ok("回显了已保存的地址")
       : bad(`地址回显不对：${await urlInput.inputValue()}`);
     (await discoverBtn.isEnabled()) ? ok("获取模型可用（已存 Key 探自己的地址）") : bad("获取模型被误禁用");
-    (await usageBtn.isEnabled()) ? ok("查询用量可用") : bad("查询用量被误禁用");
     (await warn.count()) === 0 ? ok("无需重填 Key，未出提示") : bad("同源却显示了重填提示");
     await p.screenshot({ path: "shots_probe_lock/1-same-origin.png" });
 
@@ -94,7 +91,6 @@ const api = async (path, { method = "GET", body, token } = {}) => {
     await urlInput.blur();
     await p.waitForTimeout(1200);
     (await discoverBtn.isDisabled()) ? ok("获取模型已置灰") : bad("获取模型仍可点——Key 会被发到该地址");
-    (await usageBtn.isDisabled()) ? ok("查询用量已置灰") : bad("查询用量仍可点");
     if (await warn.count()) {
       ok(`提示已展示：${(await warn.innerText()).trim().slice(0, 60)}…`);
     } else {

@@ -9,6 +9,8 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
+from app.migration_guard import add_missing_columns
+
 
 revision: str = "0009_skill_artifact_duration"
 down_revision: Union[str, None] = "0008_chat_generation_status"
@@ -17,8 +19,9 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    with op.batch_alter_table("skill_artifacts", schema=None) as batch_op:
-        batch_op.add_column(sa.Column("generation_duration_ms", sa.Integer(), nullable=True))
+    add_missing_columns(
+        "skill_artifacts", sa.Column("generation_duration_ms", sa.Integer(), nullable=True)
+    )
 
 
 def downgrade() -> None:

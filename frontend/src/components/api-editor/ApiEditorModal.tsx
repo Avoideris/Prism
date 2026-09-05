@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import {
   Button,
@@ -13,7 +14,8 @@ import { ApiBodyEditor } from "./ApiBodyEditor";
 import { ApiPreconditionTab } from "./ApiPreconditionTab";
 import { ApiDebugTab } from "./ApiDebugTab";
 import { AssertionsTab } from "@/components/case-editor/AssertionsTab";
-import type { Assertion } from "@/components/case-editor/types";
+import { ExtractorsTab } from "@/components/case-editor/ExtractorsTab";
+import type { Assertion, Extractor } from "@/components/case-editor/types";
 import type {
   ApiEditorForm,
   BodyModel,
@@ -38,6 +40,8 @@ interface ApiEditorModalProps {
   setBodyModel: Dispatch<SetStateAction<BodyModel>>;
   assertions: Assertion[];
   setAssertions: Dispatch<SetStateAction<Assertion[]>>;
+  extractors: Extractor[];
+  setExtractors: Dispatch<SetStateAction<Extractor[]>>;
   precondition: PreconditionModel;
   setPrecondition: Dispatch<SetStateAction<PreconditionModel>>;
   apiTab: string;
@@ -61,11 +65,19 @@ export function ApiEditorModal({
   setBodyModel,
   assertions,
   setAssertions,
+  extractors,
+  setExtractors,
   precondition,
   setPrecondition,
   apiTab,
   setApiTab,
 }: ApiEditorModalProps) {
+  // 进过调试页签没有：进过就一直挂着（见下面挂载处的说明）
+  const [debugVisited, setDebugVisited] = useState(apiTab === "debug");
+  useEffect(() => {
+    if (apiTab === "debug") setDebugVisited(true);
+  }, [apiTab]);
+
   return (
     <Modal
       open
@@ -140,6 +152,7 @@ export function ApiEditorModal({
               { key: "params", label: "Params" },
               { key: "body", label: "Body" },
               { key: "assertions", label: "默认断言" },
+              { key: "extractors", label: "提取变量" },
               { key: "precondition", label: "前置条件" },
               { key: "debug", label: "调试" },
             ]}
@@ -148,14 +161,29 @@ export function ApiEditorModal({
           />
           <div className="pt-4">
             {apiTab === "headers" && (
-              <ApiParamsDual label="Headers" rows={headerRows} onChange={setHeaderRows} />
+              <ApiParamsDual
+                label="Headers"
+                rows={headerRows}
+                onChange={setHeaderRows}
+                projectId={activePid}
+              />
             )}
             {apiTab === "params" && (
-              <ApiParamsDual label="Params" rows={paramRows} onChange={setParamRows} />
+              <ApiParamsDual
+                label="Params"
+                rows={paramRows}
+                onChange={setParamRows}
+                projectId={activePid}
+              />
             )}
-            {apiTab === "body" && <ApiBodyEditor value={bodyModel} onChange={setBodyModel} />}
+            {apiTab === "body" && (
+              <ApiBodyEditor value={bodyModel} onChange={setBodyModel} projectId={activePid} />
+            )}
             {apiTab === "assertions" && (
               <AssertionsTab value={assertions} onChange={setAssertions} />
+            )}
+            {apiTab === "extractors" && (
+              <ExtractorsTab value={extractors} onChange={setExtractors} />
             )}
             {apiTab === "precondition" && (
               <ApiPreconditionTab
@@ -164,15 +192,26 @@ export function ApiEditorModal({
                 projectId={activePid}
               />
             )}
-            {apiTab === "debug" && (
-              <ApiDebugTab
-                method={form.method}
-                path={form.path}
-                headerRows={headerRows}
-                paramRows={paramRows}
-                bodyModel={bodyModel}
-                projectId={activePid}
-              />
+            {/* 调试页签**进过一次就常驻**（非激活时 hidden）：切去「提取变量」页签看一眼
+                再回来，本次响应、树的展开状态、「已加入」条本来会全没了，得重发一次。
+                其余页签照旧按需挂载——Body 里的编辑器在 display:none 下量不出宽高，不碰。 */}
+            {debugVisited && (
+              <div hidden={apiTab !== "debug"}>
+                {/* preScript 传的是 `form` 里**当下编辑中**的那份（同 headers/body 口径），
+                    不是库里已保存的：不然“改了脚本直接调试”跑的还是旧本子。 */}
+                <ApiDebugTab
+                  method={form.method}
+                  path={form.path}
+                  headerRows={headerRows}
+                  paramRows={paramRows}
+                  bodyModel={bodyModel}
+                  projectId={activePid}
+                  extractors={extractors}
+                  setExtractors={setExtractors}
+                  preScript={precondition.pre_script}
+                  preLanguage={precondition.pre_language}
+                />
+              </div>
             )}
           </div>
         </div>

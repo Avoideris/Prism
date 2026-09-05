@@ -6,6 +6,8 @@ priority 越小越先试，默认 100 使既有数据的相对顺序不变（同
 from alembic import op
 import sqlalchemy as sa
 
+from app.migration_guard import add_missing_columns
+
 revision = "0012_llm_priority"
 down_revision = "0011_recorded_scripts_skill_reason"
 branch_labels = None
@@ -13,9 +15,10 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column(
+    add_missing_columns(
         "llm_configs",
         sa.Column("priority", sa.Integer(), nullable=False, server_default="100"),
+        batch=False,
     )
 
 

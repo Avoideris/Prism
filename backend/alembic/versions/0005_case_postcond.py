@@ -15,6 +15,8 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
+from app.migration_guard import add_missing_columns, create_index_if_missing
+
 
 revision: str = "0005_case_postcond"
 down_revision: Union[str, None] = "0004_artifact_session_setnull"
@@ -23,17 +25,20 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    with op.batch_alter_table("test_cases", schema=None) as batch_op:
+    add_missing_columns(
+        "test_cases",
         # 接口步骤多选（JSON 数组字符串）：每元素 {api_ids:[int], title?:str}
-        batch_op.add_column(sa.Column("api_steps", sa.Text(), nullable=True))
+        sa.Column("api_steps", sa.Text(), nullable=True),
         # 后置处理（Teardown）
-        batch_op.add_column(sa.Column("post_language", sa.String(length=16), nullable=True))
-        batch_op.add_column(sa.Column("post_script", sa.Text(), nullable=True))
-        batch_op.add_column(sa.Column("post_dependencies", sa.Text(), nullable=True))
-        batch_op.add_column(sa.Column("post_db_conn_id", sa.Integer(), nullable=True))
-        batch_op.create_index("ix_test_cases_post_db_conn_id", ["post_db_conn_id"], unique=False)
+        sa.Column("post_language", sa.String(length=16), nullable=True),
+        sa.Column("post_script", sa.Text(), nullable=True),
+        sa.Column("post_dependencies", sa.Text(), nullable=True),
+        sa.Column("post_db_conn_id", sa.Integer(), nullable=True),
+    )
+    create_index_if_missing("ix_test_cases_post_db_conn_id", "test_cases", ["post_db_conn_id"])
 
-    # post_language 对存量行补默认（与模型 default=python 对齐），避免 NOT NULL 语义残留
+    # post_language 对存量行补默认（与模型 default=python 对齐），避免 NOT NULL 语义残留。
+    # 不加判据：重跑一次得到的还是同一个值（同 0014 的回填）。
     op.execute("UPDATE test_cases SET post_language = 'python' WHERE post_language IS NULL")
 
 

@@ -59,8 +59,34 @@ export function ContextMenu({
       x: Math.min(state.x, window.innerWidth - w - pad),
       y: Math.min(state.y, window.innerHeight - h - pad),
     });
-    ref.current.focus();
+    // 菜单是 fixed 的，"滚过去看它"本来就无意义；preventScroll 免得 focus() 顺手滚一下
+    // 祖先滚动容器——那一下会被下面"任意滚动即关闭"听成用户滚动，菜单刚开就自己没了。
+    ref.current.focus({ preventScroll: true });
   }, [state]);
+
+  /**
+   * Esc 关菜单——**且把这个键吃掉**，不许它继续走到外层弹窗。
+   *
+   * 这里不能只在下面 `onKeyDown` 里 `stopPropagation()`：App Router 把整个 `document`
+   * 交给 React 水合，React 的委托监听因此就挂在 `document` 的冒泡阶段，和 `Modal`／`Popover`
+   * 自己那句 `document.addEventListener("keydown", onEsc)` **同节点同阶段**——`stopPropagation`
+   * 管不了同节点的其他监听（那是 `stopImmediatePropagation` 的活），于是「右键点开菜单、又不想
+   * 提了、按 Esc」会连着把「新增接口」弹窗一起关掉，未保存的接口就没了。
+   *
+   * 捕获阶段的 document 监听是整条派发路径上最先跑的一环，在这里 `stopPropagation()`
+   * 才能让冒泡阶段的 document 监听压根收不到——最内层的浮层吃掉 Esc，本来也是该有的层级。
+   */
+  useEffect(() => {
+    if (!state) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    };
+    document.addEventListener("keydown", onEsc, true);
+    return () => document.removeEventListener("keydown", onEsc, true);
+  }, [state, onClose]);
 
   // 外部点击 / 滚动 / 窗口变化即关闭（右键他处由 contextmenu 再次打开）
   useEffect(() => {
@@ -114,10 +140,8 @@ export function ContextMenu({
       style={{ left: pos.x, top: pos.y }}
       className="fixed z-50 min-w-[168px] rounded-md border border-border bg-popover py-1 text-popover-foreground outline-none"
       onKeyDown={(e) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          onClose();
-        } else if (e.key === "ArrowDown") {
+        // Esc 不在这儿：上面那个捕获监听已经把它拦下了（写两处只会有一处生效）
+        if (e.key === "ArrowDown") {
           e.preventDefault();
           step(1);
         } else if (e.key === "ArrowUp") {

@@ -1,8 +1,11 @@
 /**
  * 用例编辑器的类型与 JSON 边界转换。
  *
- * 后端 CaseOut 中 request/assertions/extractors/ui_steps/pre_dependencies
- * 五个字段是 JSON 序列化后的字符串，前端内存中用对象。所有转换集中在这里。
+ * 后端 CaseOut 中 request/assertions/ui_steps/pre_dependencies
+ * 四个字段是 JSON 序列化后的字符串，前端内存中用对象。所有转换集中在这里。
+ *
+ * 提取器（Extractor）刻意**不在用例侧**：它只在接口资产上维护（§5.35 单源），
+ * 类型与编辑组件放在这里仅因为 api-editor 复用（与 Assertion / AssertionsTab 同例）。
  */
 
 // ==================== 后端载荷 ====================
@@ -18,7 +21,6 @@ export interface CaseApiPayload {
   api_id: number | null;
   request: string | null;
   assertions: string | null;
-  extractors: string | null;
   ui_steps: string | null;
   script_source: string | null;
   api_steps: string | null;
@@ -31,6 +33,10 @@ export interface CaseApiPayload {
   post_dependencies: string | null;
   post_db_conn_id: number | null;
   db_conn_id: number | null;
+  /** 显式绑定的参数化数据集（§3.7）；null = 不绑定，退回 `${}` 隐式兜底 */
+  param_dataset_id: number | null;
+  /** 要跑的数据行 id，JSON int 数组文本；null/空 = 该数据集全部行 */
+  param_row_ids: string | null;
   created_at?: string;
 }
 
@@ -46,8 +52,24 @@ export interface Assertion {
   op?: string;
 }
 
+/** 提取来源，必须与后端 api_runner.ApiCaseRunner.EXTRACT_SOURCES 逐字对应。 */
+export type ExtractSource =
+  | "body"
+  | "raw"
+  | "regex"
+  | "header"
+  | "cookie"
+  | "status"
+  | "elapsed";
+
+/**
+ * 响应提取器（§5.35）。**只挂在接口资产上**，用例侧不维护。
+ *
+ * source 省略时后端按 body 处理（老数据只有 name/expr），所以这里是可选的。
+ */
 export interface Extractor {
   name: string;
+  source?: ExtractSource;
   expr: string;
   scope?: "temp" | "global";
 }
@@ -62,6 +84,15 @@ export interface UiStep {
   action: string;
   page_id?: number | null;
   element_id: number | null;
+  /**
+   * 内联选择器：element_id 为空时才生效（元素引用永远优先）。
+   *
+   * 存在的理由是「试一个 xpath 不该先被迫去元素库建一条记录」。类型复用元素那套受控
+   * 枚举（xpath/css/id/name/text/placeholder/role/label/test_id/title/alt/playwright），
+   * 后端 ui_runner.inline_locator 用的是同一个 _build_locator。
+   */
+  selector_type?: string;
+  selector?: string;
   value: string;
   timeout_ms?: number;
   continue_on_failure?: boolean;
@@ -94,7 +125,6 @@ export interface CaseDraft {
   api_id: number | null;
   request: RequestPayload;
   assertions: Assertion[];
-  extractors: Extractor[];
   ui_steps: UiStep[];
   script_source: string;
   api_steps: ApiStep[];
@@ -110,9 +140,13 @@ export interface CaseDraft {
   post_dependencies: Dependency[];
   /** 后置清理目标库：post_language=sql 时据此连库执行清理 SQL。 */
   post_db_conn_id: number | null;
+  /** 显式绑定的参数化数据集（§3.7）：绑定后该用例每行数据摊成一个 pytest 测试项。 */
+  param_dataset_id: number | null;
+  /** 勾选要跑的数据行 id；空数组 = 该数据集全部行（保存时写 null）。 */
+  param_row_ids: number[];
 }
 
-/** 接口步骤：一个有序步骤引用一个「接口管理」接口，自带断言与提取器。 */
+/** 接口步骤：一个有序步骤引用一个「接口管理」接口，自带断言。 */
 export interface ApiStep {
   /** 步骤展示名（可选）。 */
   title?: string;
@@ -130,8 +164,9 @@ export interface ApiStep {
   };
   /** 本步骤专属断言（结构同用例级 Assertion）。 */
   assertions?: Assertion[];
-  /** 本步骤专属提取器（结构同用例级 Extractor）。 */
-  extractors?: Extractor[];
+  // 提取器**刻意不在步骤上**：只在被引用的接口资产上维护（§5.35 单源，2026-08-21 用户
+  // 定夺「二个地方都有提取标量，系统很难判断去哪个」）。这里留个字段"以后再接"也不行——
+  // 执行器不读它，界面上却像配了就生效，见 backend/tests/test_extractors.py。
 }
 
 // ==================== 常量 ====================
@@ -158,23 +193,147 @@ export const DB_ASSERT_OPS = [
   { value: "lt", label: "小于" },
 ];
 
+/** 一种提取来源的界面元数据。 */
+export interface ExtractSourceMeta {
+  value: ExtractSource;
+  label: string;
+  /** false = 该来源不需要表达式（状态码/耗时/整段原文），输入框禁用。 */
+  needsExpr: boolean;
+  placeholder?: string;
+  /** 选中后显示的一行写法提示。 */
+  hint: string;
+}
+
+/**
+ * 提取来源清单。value 必须与后端 api_runner.ApiCaseRunner.EXTRACT_SOURCES 逐字对应
+ * （backend/tests/test_extractors.py 读本文件断言两边同集合：后端加了来源而这里漏配，
+ * 界面上就选不到那个来源，症状是"文档写了但界面没有"）。
+ */
+export const EXTRACT_SOURCES: ExtractSourceMeta[] = [
+  {
+    value: "body",
+    label: "响应体 (JSONPath)",
+    needsExpr: true,
+    placeholder: "$.data.token",
+    hint: "从 $ 开始：$.data.token、$.list[0].id、$.list[-1].id；键名自带点用 $.data['a.b']",
+  },
+  {
+    value: "raw",
+    label: "响应原文",
+    needsExpr: false,
+    hint: "整个响应体按文本取，不解析 JSON（响应不是 JSON 时用这个）",
+  },
+  {
+    value: "regex",
+    label: "正则",
+    needsExpr: true,
+    placeholder: '"token":\\s*"(\\w+)"',
+    hint: "在响应原文上匹配；写了括号取第 1 个捕获组，没写则取整段命中",
+  },
+  {
+    value: "header",
+    label: "响应头",
+    needsExpr: true,
+    placeholder: "Authorization",
+    hint: "填头名即可，大小写不敏感",
+  },
+  {
+    value: "cookie",
+    label: "Cookie",
+    needsExpr: true,
+    placeholder: "sessionid",
+    hint: "填 Cookie 名，大小写敏感（多条 Set-Cookie 都能取到）",
+  },
+  { value: "status", label: "状态码", needsExpr: false, hint: "本次响应的 HTTP 状态码" },
+  { value: "elapsed", label: "响应耗时", needsExpr: false, hint: "本次请求耗时，单位毫秒" },
+];
+
+/** UI 步骤动作的元数据。value 必须与后端 runner/ui_runner.py 的分支逐字对应。 */
+export interface UiActionMeta {
+  value: string;
+  label: string;
+  /** 是否显示值输入框。 */
+  needsValue: boolean;
+  /** 是否必须选元素（决定元素/页面下拉是否出现）。 */
+  needsElement: boolean;
+  /** 元素可选：给了就作用在元素上，不给则退到页面级（目前只有「按键」）。 */
+  optionalElement?: boolean;
+  /** 值输入框的标签与占位；不给则用通用文案。 */
+  valueLabel?: string;
+  valuePlaceholder?: string;
+  /** 给定时值输入框渲染成下拉，省得手打 true/false 打错。 */
+  valueOptions?: { value: string; label: string }[];
+}
+
 /** UI 步骤动作。needsValue 决定是否显示值输入框。 */
-export const UI_ACTIONS = [
-  { value: "goto", label: "打开页面", needsValue: true, needsElement: false },
+export const UI_ACTIONS: UiActionMeta[] = [
+  {
+    value: "goto",
+    label: "打开页面",
+    needsValue: true,
+    needsElement: false,
+    valueLabel: "页面地址",
+    valuePlaceholder: "例如：/login 或 https://example.com/login",
+  },
   { value: "click", label: "点击", needsValue: false, needsElement: true },
-  { value: "fill", label: "输入", needsValue: true, needsElement: true },
+  { value: "dblclick", label: "双击", needsValue: false, needsElement: true },
+  { value: "fill", label: "输入", needsValue: true, needsElement: true, valueLabel: "输入内容" },
   { value: "clear", label: "清空", needsValue: false, needsElement: true },
   { value: "hover", label: "悬停", needsValue: false, needsElement: true },
-  { value: "wait", label: "等待(ms)", needsValue: true, needsElement: false },
+  {
+    value: "press",
+    label: "按键",
+    needsValue: true,
+    needsElement: false,
+    // 选了元素就对该元素按键，不选则走全局键盘 —— 录制器两种都会生成。
+    optionalElement: true,
+    valueLabel: "按键名",
+    valuePlaceholder: "例如：Enter / Tab / Control+A",
+  },
+  {
+    value: "set_checked",
+    label: "勾选/取消勾选",
+    needsValue: true,
+    needsElement: true,
+    valueLabel: "目标状态",
+    valueOptions: [
+      { value: "true", label: "勾选" },
+      { value: "false", label: "取消勾选" },
+    ],
+  },
+  {
+    value: "select_option",
+    label: "下拉选择",
+    needsValue: true,
+    needsElement: true,
+    valueLabel: "选项",
+    valuePlaceholder: "填 option 的 value 或可见文本；多选用英文逗号分隔",
+  },
+  {
+    value: "wait",
+    label: "等待(ms)",
+    needsValue: true,
+    needsElement: false,
+    valueLabel: "等待时长（毫秒）",
+    valuePlaceholder: "例如：1000",
+  },
   { value: "screenshot", label: "截图", needsValue: false, needsElement: false },
+  {
+    value: "switch_page",
+    label: "切换到新页面",
+    needsValue: true,
+    needsElement: false,
+    valueLabel: "目标页面 URL 片段（可留空）",
+    valuePlaceholder: "留空 = 切到最新打开的标签页",
+  },
   // Playwright expect 风格断言：断言本身就是一个步骤动作，避免另建断言面板。
   { value: "expect_visible", label: "断言 · 元素可见", needsValue: false, needsElement: true },
   { value: "expect_hidden", label: "断言 · 元素隐藏", needsValue: false, needsElement: true },
-  { value: "expect_text", label: "断言 · 文本相等", needsValue: true, needsElement: true },
-  { value: "expect_text_contains", label: "断言 · 文本包含", needsValue: true, needsElement: true },
-  { value: "expect_value", label: "断言 · 输入值相等", needsValue: true, needsElement: true },
-  { value: "expect_url", label: "断言 · URL 包含", needsValue: true, needsElement: false },
-  { value: "expect_title", label: "断言 · 标题包含", needsValue: true, needsElement: false },
+  { value: "expect_text", label: "断言 · 文本相等", needsValue: true, needsElement: true, valueLabel: "期望文本" },
+  { value: "expect_text_contains", label: "断言 · 文本包含", needsValue: true, needsElement: true, valueLabel: "期望文本" },
+  { value: "expect_value", label: "断言 · 输入值相等", needsValue: true, needsElement: true, valueLabel: "期望值" },
+  { value: "expect_url", label: "断言 · URL 包含", needsValue: true, needsElement: false, valueLabel: "URL 片段" },
+  { value: "expect_title", label: "断言 · 标题包含", needsValue: true, needsElement: false, valueLabel: "标题片段" },
   { value: "expect_enabled", label: "断言 · 元素已启用", needsValue: false, needsElement: true },
   { value: "expect_disabled", label: "断言 · 元素已禁用", needsValue: false, needsElement: true },
   { value: "expect_checked", label: "断言 · 元素已选中", needsValue: false, needsElement: true },
@@ -195,6 +354,22 @@ export function safeParse<T>(raw: string | null, fallback: T): T {
     console.warn("[case-editor] JSON 解析失败，已降级为空值:", raw?.slice(0, 80));
     return fallback;
   }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseObjectArray<T>(raw: string | null): T[] {
+  const value = safeParse<unknown>(raw, []);
+  return Array.isArray(value) ? (value.filter(isRecord) as T[]) : [];
+}
+
+function stringRecord(value: unknown): Record<string, string> {
+  if (!isRecord(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string")
+  );
 }
 
 /**
@@ -223,7 +398,8 @@ export function normalizeApiSteps(steps: Array<Partial<ApiStep>>): ApiStep[] {
 
 /** 后端载荷 → 内存态。 */
 export function parseCase(raw: CaseApiPayload): CaseDraft {
-  const req = safeParse<Record<string, unknown>>(raw.request, {});
+  const parsedRequest = safeParse<unknown>(raw.request, {});
+  const req = isRecord(parsedRequest) ? parsedRequest : {};
   const rawBody = req.body;
 
   return {
@@ -235,8 +411,8 @@ export function parseCase(raw: CaseApiPayload): CaseDraft {
     url: raw.url || "",
     api_id: raw.api_id,
     request: {
-      headers: (req.headers as Record<string, string>) ?? {},
-      params: (req.params as Record<string, string>) ?? {},
+      headers: stringRecord(req.headers),
+      params: stringRecord(req.params),
       body:
         rawBody === undefined || rawBody === null
           ? ""
@@ -244,20 +420,27 @@ export function parseCase(raw: CaseApiPayload): CaseDraft {
             ? rawBody
             : JSON.stringify(rawBody, null, 2),
     },
-    assertions: safeParse<Assertion[]>(raw.assertions, []),
-    extractors: safeParse<Extractor[]>(raw.extractors, []),
-    ui_steps: safeParse<UiStep[]>(raw.ui_steps, []),
+    assertions: parseObjectArray<Assertion>(raw.assertions),
+    ui_steps: parseObjectArray<UiStep>(raw.ui_steps),
     script_source: raw.script_source || "",
-    api_steps: normalizeApiSteps(safeParse<Array<Partial<ApiStep>>>(raw.api_steps, [])),
+    api_steps: normalizeApiSteps(parseObjectArray<Partial<ApiStep>>(raw.api_steps)),
     pre_language: raw.pre_language || "python",
     pre_script: raw.pre_script || "",
     pre_ref_case_id: raw.pre_ref_case_id,
-    pre_dependencies: safeParse<Dependency[]>(raw.pre_dependencies, []),
+    pre_dependencies: parseObjectArray<Dependency>(raw.pre_dependencies),
     post_language: raw.post_language || "python",
     post_script: raw.post_script || "",
-    post_dependencies: safeParse<Dependency[]>(raw.post_dependencies, []),
+    post_dependencies: parseObjectArray<Dependency>(raw.post_dependencies),
     post_db_conn_id: raw.post_db_conn_id ?? null,
     db_conn_id: raw.db_conn_id ?? null,
+    param_dataset_id: raw.param_dataset_id ?? null,
+    // 只留整数：历史脏数据里混进字符串行号会让「勾选了哪几行」判断失灵
+    param_row_ids: (() => {
+      const value = safeParse<unknown>(raw.param_row_ids, []);
+      return (Array.isArray(value) ? value : []).filter(
+      (v): v is number => Number.isInteger(v)
+      );
+    })(),
   };
 }
 
@@ -284,7 +467,7 @@ export function serializeCase(d: CaseDraft): Record<string, unknown> {
     api_id: d.api_id,
     request: Object.keys(req).length > 0 && legacySingleRequest ? JSON.stringify(req) : null,
     assertions: legacySingleRequest ? nullIfEmpty(d.assertions) : null,
-    extractors: legacySingleRequest ? nullIfEmpty(d.extractors) : null,
+    // extractors 不在这里：用例侧不再提交提取器（§5.35 单源，见 Extractor 的注记）
     ui_steps: nullIfEmpty(d.ui_steps),
     script_source: d.script_source.trim() || null,
     api_steps: nullIfEmpty(d.api_steps),
@@ -297,5 +480,8 @@ export function serializeCase(d: CaseDraft): Record<string, unknown> {
     post_dependencies: nullIfEmpty(d.post_dependencies),
     post_db_conn_id: d.post_db_conn_id,
     db_conn_id: d.db_conn_id,
+    param_dataset_id: d.param_dataset_id,
+    // 没绑数据集时行勾选一律清空，否则换绑后会残留上一个数据集的行 id
+    param_row_ids: d.param_dataset_id ? nullIfEmpty(d.param_row_ids) : null,
   };
 }

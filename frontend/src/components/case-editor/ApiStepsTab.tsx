@@ -22,7 +22,6 @@ import {
 import { useApiModules, useApis } from "@/lib/hooks";
 import type { ApiStep, RequestPayload } from "./types";
 import { AssertionsTab } from "./AssertionsTab";
-import { ExtractorsTab } from "./ExtractorsTab";
 import { RequestTab } from "./RequestTab";
 
 export function ApiStepsTab({
@@ -105,7 +104,6 @@ export function ApiStepsTab({
         title: api.name,
         api_id: api.id,
         assertions: [],
-        extractors: [],
       })),
     ]);
     setExpanded((current) => ({ ...current, [start]: true }));
@@ -118,7 +116,12 @@ export function ApiStepsTab({
         <div>
           <h2 className="text-h3 text-foreground">接口步骤</h2>
           <p className="mt-1 text-small text-muted-foreground">
-            批量选择接口后，一个接口生成一个有序步骤；前一步提取的变量可在后续步骤中引用。
+            批量选择接口后，一个接口生成一个有序步骤；前一步提取的变量可在后续步骤中用{" "}
+            <code className="font-mono">${"{名称}"}</code> 引用。
+          </p>
+          <p className="mt-0.5 text-xs text-faint-foreground">
+            提取变量在「接口管理 → 编辑接口 → 提取变量」里配置，步骤上不再单独配一份（同一处维护，
+            免得两边都有时判不清用哪个）。
           </p>
         </div>
         <Button onClick={openPicker} disabled={!apis || apis.length === 0}>
@@ -302,13 +305,6 @@ export function ApiStepsTab({
                       <AssertionsTab
                         value={step.assertions ?? []}
                         onChange={(assertions) => update(index, { assertions })}
-                      />
-                    </div>
-                    <div>
-                      <div className="mb-2 text-small font-medium text-foreground">响应提取</div>
-                      <ExtractorsTab
-                        value={step.extractors ?? []}
-                        onChange={(extractors) => update(index, { extractors })}
                       />
                     </div>
                   </div>

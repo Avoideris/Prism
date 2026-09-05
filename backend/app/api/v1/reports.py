@@ -1,28 +1,56 @@
 """测试报告 API：基于执行记录生成报告摘要 + 查询。
 
-MVP 生成 JSON 摘要报告（含通过率、耗时分布、失败用例明细）。
-Allure 集成需在执行时产出 allure-results 目录，可在此基础上扩展 report_path。
+四种报告并存，来源与产出时机各不相同：
+- ``json``        —— 本模块从 `record.logs` 现算的摘要（通过率、耗时分布、失败明细）。
+- ``allure``      —— `POST /reports/allure` 写标准 allure-results；装了 Java+CLI 再生成官方 HTML。
+- ``html``        —— **执行期**由 pytest-xhtml 直接产出（见 services/html_report）。本模块只做
+  引用与收编：它没法事后生成，所以遇到没报告的记录如实回错。
+- ``native_html`` —— **平台原生报告**（见 services/native_report），只吃 `record.logs`，
+  任何时候都能重画一份（XTestRunner 风格：环形图+通过率+状态筛选+逐用例卡片）。这支正是
+  为了补上「pytest-xhtml 事后补不出来」那个死路——报告管理页点一下就有。
 """
 import json
+import os
 
 from fastapi import APIRouter, Depends
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import get_current_user_dep
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import BadRequestError, NotFoundError
 from app.database import get_db
 from app.models.execution import ExecutionRecord, TestReport
 from app.models.system import User
-from app.services.allure import build_allure_report
+from app.services.allure import build_allure_report, purge_generated_report
+from app.services.native_report import build_native_report, purge_native_report
+from app.services.report_package import (
+    artifact_kind,
+    build_report_zip,
+    download_filename,
+    resolve_report_target,
+)
 
 router = APIRouter(prefix="/reports", tags=["报告管理"])
 
 
 class GenerateIn(BaseModel):
     record_id: int
-    report_type: str = "json"  # json / allure
+    # json / allure / html（收编执行期的 pytest-xhtml 产物）/ native_html（平台原生，可事后生成）
+    report_type: str = "json"
+
+
+def _parse_summary(raw: str | None) -> dict:
+    """报告行里存的摘要 JSON → dict；坏数据不抛。
+
+    三个读口（列表 / 详情 / 下载）共用这一份：摘要是一列 TEXT，它坏了不该连带
+    报告列表打不开、报告文件下不了。
+    """
+    try:
+        return json.loads(raw) if raw else {}
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def _build_summary(record: ExecutionRecord) -> dict:
@@ -58,6 +86,9 @@ def _build_summary(record: ExecutionRecord) -> dict:
         "max_case_ms": max(durations) if durations else 0,
         "failed_cases": failed_cases,
         "triggered_by": record.triggered_by,
+        # HTML 报告（§3.14）：执行期产出，报告管理只做引用/下载，不能事后生成
+        "report_html": record.report_html,
+        "report_html_kind": record.report_html_kind,
     }
 
 
@@ -73,16 +104,33 @@ async def list_reports(
     )
     reports = result.scalars().all()
 
+    # 记录还在不在，要如实告诉前端。删记录时会把它的报告行与磁盘产物一起清掉
+    # （execution.delete_record），所以正常情况下这里全是 True；但历史上删记录**没有**
+    # 清报告行（SQLite 的外键约束是关的，ondelete=CASCADE 从未触发），库里存量的
+    # 孤儿报告的 report_path 指向早被删掉的目录——点开就是 404。
+    # 只查本页出现的 record_id，比让前端拿 /execution/records 比对可靠：那个接口默认
+    # 只回最近 50 条，前端会把"老但仍在"的记录误判成已删。
+    record_ids = {r.record_id for r in reports}
+    alive: set[int] = set()
+    if record_ids:
+        alive = set(
+            (
+                await db.execute(
+                    select(ExecutionRecord.id).where(ExecutionRecord.id.in_(record_ids))
+                )
+            )
+            .scalars()
+            .all()
+        )
+
     out = []
     for r in reports:
-        try:
-            summary = json.loads(r.summary) if r.summary else {}
-        except Exception:  # noqa: BLE001
-            summary = {}
+        summary = _parse_summary(r.summary)
         out.append(
             {
                 "id": r.id,
                 "record_id": r.record_id,
+                "record_exists": r.record_id in alive,
                 "report_type": r.report_type,
                 "report_path": r.report_path,
                 "name": summary.get("name"),
@@ -104,16 +152,52 @@ async def generate_report(
     _: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
 ):
-    """为指定执行记录生成报告。"""
+    """为指定执行记录生成报告。
+
+    - ``report_type="html"`` **不生成**任何东西，只把执行期已产出的 HTML 报告（pytest-xhtml
+      或并发/降级的自绘兜底页）收编成一条报告记录：pytest-xhtml 是执行期插件，事后拿 logs
+      补不出来。记录本身没有 HTML 报告时如实回错，不画一张假的。
+    - ``report_type="native_html"`` 则**现画一份平台原生报告**：只吃 `record.logs`，任何
+      时候都能重画，这正是它相对 pytest-xhtml 的意义（补上「事后补不出来」那个死路）。
+    """
     record = await db.get(ExecutionRecord, payload.record_id)
     if not record:
         raise NotFoundError("执行记录不存在")
 
     summary = _build_summary(record)
+    report_type = payload.report_type
+    report_path = None
+    if report_type == "html":
+        if not record.report_html:
+            raise BadRequestError(
+                "该执行记录没有 HTML 报告。pytest-xhtml 只能在执行时产出，无法事后生成——"
+                "以 workers=1 重跑一次即可拿到；或改用「生成 HTML 报告」按平台原生报告导出。"
+            )
+        # 报告类型跟着记录的来源走：xhtml 是真 pytest-xhtml 产物，builtin 是平台自绘兜底页
+        report_type = record.report_html_kind or "builtin"
+        report_path = record.report_html
+    elif report_type == "native_html":
+        try:
+            results = json.loads(record.logs) if record.logs else []
+        except Exception:  # noqa: BLE001
+            results = []
+        # 时间在后端按本地时区转成字符串再进报告：报告是服务端渲染的静态 HTML，
+        # 不能像前端那样靠 JS new Date() 解析（naive 串会被当本地时间、差 8 小时）。
+        meta = {"duration_ms": record.duration_ms, "triggered_by": record.triggered_by}
+        if record.created_at:
+            try:
+                meta["started"] = record.created_at.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            except (ValueError, OSError):
+                pass
+        # 会话级夹具不落库、事后重画不出来（已知保真缺口）；用例级夹具仍从 logs 渲染
+        report_path = build_native_report(
+            record.id, record.name, results, meta=meta
+        )
+
     report = TestReport(
         record_id=record.id,
-        report_type=payload.report_type,
-        report_path=None,
+        report_type=report_type,
+        report_path=report_path,
         summary=json.dumps(summary, ensure_ascii=False),
     )
     db.add(report)
@@ -137,10 +221,7 @@ async def get_report(
     r = await db.get(TestReport, report_id)
     if not r:
         raise NotFoundError("报告不存在")
-    try:
-        summary = json.loads(r.summary) if r.summary else {}
-    except Exception:  # noqa: BLE001
-        summary = {}
+    summary = _parse_summary(r.summary)
     return {
         "code": 200,
         "message": "success",
@@ -155,17 +236,189 @@ async def get_report(
     }
 
 
+def _missing_file_hint(report_type: str | None) -> str:
+    """产物在库里登记着、磁盘上却没了——下一步动作按类型分，不能只说「文件丢失」。"""
+    if report_type == "native_html":
+        return (
+            "报告文件已不在服务器磁盘上（可能被清理，或随执行记录删除）。"
+            "平台原生报告只吃执行日志，重新「生成 HTML 报告」即可拿到一份新的。"
+        )
+    if report_type in ("xhtml", "builtin"):
+        return (
+            "报告文件已不在服务器磁盘上（可能被清理，或随执行记录删除）。"
+            "这份是**执行期**产出的，事后补不出来——以 workers=1 重跑一次，"
+            "或改用「生成 HTML 报告」按平台原生报告导出。"
+        )
+    return "报告文件已不在服务器磁盘上（可能被清理，或随执行记录删除）；请重新生成一次报告。"
+
+
+def _artifact_path(report: TestReport, *, allow_dir: bool = False) -> str:
+    """取报告产物在磁盘上的绝对路径，取不到就按「取不到的原因」如实报错。
+
+    三种拿不到分开报：**没登记路径**（要重新生成）、**登记了但形态不认识**（数据异常，
+    别让人以为是文件没了）、**文件真没了**（按类型给下一步）。合成一句「下载失败」的话，
+    人无法判断该重跑、该重画，还是该找管理员看库。
+    """
+    if not report.report_path:
+        raise NotFoundError(
+            "该报告没有登记磁盘产物（report_path 为空）：它只是一条摘要记录。"
+            "需要可下载的文件请重新生成一次报告。"
+        )
+    # 越界路径由 resolve_report_target 里的 safe_join 直接抛 400，不在这里兜
+    target = resolve_report_target(report.report_path)
+    if not target:
+        raise BadRequestError(
+            f"报告登记的产物路径不在报告根目录内（{report.report_path}），拒绝下载。"
+            "这条记录的 report_path 不是平台写的形态，请核对数据库。"
+        )
+    if allow_dir:
+        # 目录型（allure）落库的可能是目录（results_dir），也可能是树里的 index.html
+        # （html_url）——两种形态历史上都写过，只判 isdir 会把后者误报成「报告没了」。
+        if not os.path.exists(target):
+            raise NotFoundError(_missing_file_hint(report.report_type))
+    elif not os.path.isfile(target):
+        raise NotFoundError(_missing_file_hint(report.report_type))
+    return target
+
+
+@router.get("/{report_id}/download")
+async def download_report(
+    report_id: int,
+    _: User = Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """下载报告本体（§3.14 报告生命周期：能打开，也要能拿走）。
+
+    - ``json``：库里的摘要现导出成 `.json`（这一类本来就没有磁盘产物）；
+    - ``xhtml`` / ``builtin`` / ``native_html``：原样回那个单文件 HTML；
+    - ``allure``：**拒绝**并点名去 `/package`。官方报告的 `index.html` 只是壳，数据在
+      同目录 `data/`、`widgets/` 里，单独下一个 index.html 是一张永远转圈的空白页——
+      给一个打不开的文件比明说「要打包」更坏。
+    """
+    r = await db.get(TestReport, report_id)
+    if not r:
+        raise NotFoundError("报告不存在")
+
+    kind = artifact_kind(r.report_type)
+    if kind == "summary":
+        body = json.dumps(_parse_summary(r.summary), ensure_ascii=False, indent=2)
+        name = download_filename(r.id, r.record_id, r.report_type, "json")
+        return Response(
+            content=body.encode("utf-8"),
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="{name}"'},
+        )
+    if kind == "dir":
+        raise BadRequestError(
+            "Allure 报告是一整个目录（index.html + data/ + widgets/），单个文件下载下来"
+            "打开是空白页。请用「打包下载」取 zip，解压后打开 index.html。"
+        )
+    if kind != "single":
+        raise BadRequestError(
+            f"报告类型「{r.report_type}」没有可下载的文件产物；可下载的类型为 "
+            "json（摘要）/ xhtml / builtin / native_html（单文件 HTML）/ allure（打包）。"
+        )
+
+    target = _artifact_path(r)
+    return FileResponse(
+        target,
+        filename=download_filename(r.id, r.record_id, r.report_type, "html"),
+        media_type="text/html",
+    )
+
+
+@router.get("/{report_id}/package")
+async def package_report(
+    report_id: int,
+    _: User = Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """打包下载：zip = 报告产物 + 摘要 + 说明，**截图一并本地化**。
+
+    对 `builtin` / `native_html` 两支尤其必要：它们的截图是 `/uploads/...` 相对 URL，
+    单把 HTML 发给别人，图全是破的（见 services/report_package 模块注释）。
+
+    产物在库里登记着而磁盘上没了时**不给一个只装着摘要的 zip**：那是拿「下载成功」
+    盖住「报告没了」。此处照 `/download` 的同一套话术 404，人才知道下一步该重跑还是重画。
+    """
+    r = await db.get(TestReport, report_id)
+    if not r:
+        raise NotFoundError("报告不存在")
+
+    kind = artifact_kind(r.report_type)
+    if kind in ("single", "dir"):
+        _artifact_path(r, allow_dir=kind == "dir")
+    elif kind != "summary":
+        raise BadRequestError(
+            f"报告类型「{r.report_type}」没有可打包的产物；可打包的类型为 "
+            "json（仅摘要）/ xhtml / builtin / native_html / allure。"
+        )
+
+    data, info = build_report_zip(
+        report_id=r.id,
+        record_id=r.record_id,
+        report_type=r.report_type,
+        report_path=r.report_path,
+        summary=_parse_summary(r.summary),
+    )
+    name = download_filename(r.id, r.record_id, r.report_type, "zip")
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{name}"',
+            # 直接打接口的人看不到包里的 README，三态计数就放在响应头上（同源代理，前端也读得到）
+            "X-Prism-Package-Entry": str(info.get("entry") or ""),
+            "X-Prism-Shots-Copied": str(info.get("copied", 0)),
+            "X-Prism-Shots-Missing": str(info.get("missing", 0) + info.get("skipped", 0)),
+        },
+    )
+
+
 @router.delete("/{report_id}")
 async def delete_report(
     report_id: int,
     _: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
 ):
-    """删除报告。"""
+    """删除报告，并清掉**为这条报告生成**的磁盘产物（否则 allure/html 目录成孤儿）。
+
+    只清报告自己的产物、绝不误删执行期拥有的东西——报告目录按 record 号共享：
+    - ``allure``      → 只删 results/（重建源）+ html/（报告），**保留** pytest-results/
+      （执行期 ``--alluredir`` 产物，归执行记录）。
+    - ``native_html`` → 只删 native.html，**保留**同目录 report.html（执行期 pytest-xhtml/
+      兜底产物，归执行记录）。
+    - ``xhtml`` / ``builtin`` → report.html 归执行记录（删记录时才清），不动。
+    - ``json``        → 无磁盘产物。
+
+    且产物按 record 共享、可能被多条同类型报告行引用，故先查同 record 同类型的兄弟行——
+    还有兄弟就不清盘，免得把别人还在用的产物带走（记录级整目录清理走 execution.delete_record）。
+    """
     r = await db.get(TestReport, report_id)
     if not r:
         raise NotFoundError("报告不存在")
+
+    record_id, report_type = r.record_id, r.report_type
+    sib = await db.execute(
+        select(TestReport.id)
+        .where(
+            TestReport.record_id == record_id,
+            TestReport.report_type == report_type,
+            TestReport.id != r.id,
+        )
+        .limit(1)
+    )
+    last_of_type = sib.first() is None
+
     await db.delete(r)
+
+    # 查兄弟 → 删行 → 清盘：早退（404）与「还有兄弟」都不碰磁盘
+    if last_of_type:
+        if report_type == "allure":
+            purge_generated_report(record_id)
+        elif report_type == "native_html":
+            purge_native_report(record_id)
+
     return {"code": 200, "message": "已删除", "data": {"id": report_id}}
 
 
@@ -177,8 +430,10 @@ async def generate_allure(
 ):
     """为执行记录生成 Allure 报告。
 
-    产出标准 allure-results JSON；若本机装有 allure CLI + Java 则进一步生成
-    HTML 报告并返回可访问路径，否则优雅降级（仅返回 results 目录 + 摘要）。
+    以 `record.logs`（平台自己的执行记录：真用例名/步骤/请求响应/断言/提取）为**规范源**
+    重建 allure-results；仅在 logs 缺失（崩在落库前等罕见情形）时才退回执行期 pytest-results
+    兜底——那份是本夹具的无语义机械转储（见 services/allure.py）。装了 allure CLI + JRE
+    则产出**官方** HTML，否则降级为自报家门的结果预览页（绝不冒充官方 Allure）。
     """
     record = await db.get(ExecutionRecord, payload.record_id)
     if not record:
@@ -189,8 +444,19 @@ async def generate_allure(
     except Exception:  # noqa: BLE001
         results = []
 
+    # 重建路径的时间基准取执行记录创建时刻（有真结果则此值被忽略）。best-effort：
+    # 拿不到就退回「当前时刻起顺序排」，相对时间轴仍是真的。
+    started_ms = None
+    try:
+        if record.created_at:
+            started_ms = int(record.created_at.timestamp() * 1000)
+    except Exception:  # noqa: BLE001
+        started_ms = None
+
     summary = _build_summary(record)
-    allure_info = build_allure_report(record_id=record.id, name=record.name, results=results)
+    allure_info = build_allure_report(
+        record_id=record.id, name=record.name, results=results, started_ms=started_ms
+    )
 
     report = TestReport(
         record_id=record.id,
@@ -202,9 +468,18 @@ async def generate_allure(
     await db.flush()
     await db.refresh(report)
 
+    # 文案分三档，且据实说清数据源（规范日志重建 vs 罕见的执行期兜底）与「官方 vs 预览」——不含糊、不冒充
+    src_note = "日志缺失·退执行期结果兜底" if allure_info.get("source") == "pytest-results" else "按执行日志重建"
+    if allure_info.get("html_official"):
+        message = f"Allure 官方报告已生成（{src_note}）"
+    elif allure_info.get("html_generated"):
+        message = f"已生成 Allure 结果预览（非官方报告，{src_note}）：{allure_info.get('html_reason', '')}"
+    else:
+        message = "Allure 结果已写出，但未能生成 HTML"
+
     return {
         "code": 200,
-        "message": "Allure 报告已生成" if allure_info.get("html_generated") else "Allure 结果已生成（未安装 allure CLI/Java，仅产出 results）",
+        "message": message,
         "data": {
             "id": report.id,
             "summary": summary,

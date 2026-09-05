@@ -29,6 +29,7 @@ import {
   moveMenu,
   type MenuNode,
 } from "@/lib/hooks";
+import { apiErrorMessage } from "@/lib/api";
 import { PAGE_REGISTRY, derivePageKey } from "@/config/registry";
 import { LUCIDE_ICONS, IconByName } from "@/config/icons";
 import { ALL_PERMISSIONS } from "@/config/permissions";
@@ -136,7 +137,7 @@ export default function MenusPage() {
       }
       setOpen(false);
     } catch (e) {
-      setErr((e as { detail?: string })?.detail ?? (editing ? "保存失败" : "创建失败"));
+      setErr(apiErrorMessage(e, (editing ? "保存失败" : "创建失败")));
     }
   }
 

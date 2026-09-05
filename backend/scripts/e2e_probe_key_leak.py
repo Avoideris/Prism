@@ -143,7 +143,6 @@ def main() -> None:
                 "model": "e2e-model-a",
                 "base_url": f"http://127.0.0.1:{PROVIDER_PORT}/v1",
                 "api_key": STORED_KEY,
-                "usage_query_enabled": True,
             },
             token,
         )

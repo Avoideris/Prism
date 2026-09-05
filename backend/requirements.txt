@@ -36,6 +36,20 @@ python-jose[cryptography]==3.3.0
 pytest==9.1.1
 pytest-asyncio==1.4.0
 allure-pytest==2.13.5
+# HTML 报告（§3.14）。与 allure 并存、不替代：allure 存的是 results，这支在跑的时候
+# 直接落一个能双击打开的单文件 HTML。两条注意事项：
+#   1. **与 pytest-html 互斥** —— 两者同抢 `[pytest11] html` 入口点，装了 pytest-html
+#      要先卸掉，否则谁生效取决于加载顺序。本仓不装 pytest-html。
+#   2. 本机直连 pypi.org 一律 SSL EOF，装包要带镜像：
+#      `python -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple`
+pytest-xhtml==0.6.0
+
+# 录制用例（Playwright codegen 产出的 pytest 脚本）依赖它提供 page fixture 与
+# --headed / --browser-channel / --screenshot 选项。没装的话那类用例只会报
+# `unrecognized arguments: --headed`，看不出真因。
+# 与 pytest-xhtml 不冲突：它不注册 [pytest11] html 入口点。
+pytest-playwright==0.9.0
+pytest-metadata==3.1.1  # pytest-xhtml 依赖（环境表）
 locust==2.24.1
 playwright==1.42.0
 pytest-playwright==0.9.0
@@ -49,13 +63,25 @@ pytest-playwright==0.9.0
 # HTTP 客户端
 httpx==0.27.0
 
+# 验证码识别（前置脚本沙箱注入的 captcha_ocr，§5.53）
+# 体积代价先说清（2026-08-27 实测）：wheel 自身 76MB，连带 onnxruntime 14MB +
+# opencv-python 44MB + Pillow 7MB + protobuf/flatbuffers，共约 140MB。numpy 是 2026-08-10
+# 清死代码时从本文件移除的，本机 venv 里已有 2.5.1（pip 报 already satisfied），
+# 而它现在是 ddddocr 的真依赖——下次清“零 import”时不要顺手删。
+# 本机 Python 3.12.10，直连 pypi 一律 SSL EOF，装包必须带镜像：
+#   venv\Scripts\python.exe -m pip install ddddocr -i https://pypi.tuna.tsinghua.edu.cn/simple
+# 未装时 captcha_ocr 报的是“未安装 ddddocr”这句明话（探测式，同 quickjs），
+# 不会诈称“识别失败”。版本号是本机真装成的：`DdddOcr(show_ad=False)` 在 1.6.1 仍可用。
+ddddocr==1.6.1
+
 # 工具
 python-dotenv==1.0.1
 # loguru==0.7.2（移除：零 import，日志走 logging）
 # psutil==7.2.2（移除：零 import。性能采集走被测端 /perf/collect 接口返回，不在采集侧装 psutil）
 
-# JS 前置脚本执行（探测式：未安装则 JS 前置跳过，不诈称执行）
-# quickjs>=1.19
+# JS 前置脚本执行。二进制 wheel（本机 1.19.4 / cp312 win_amd64），换平台可能没有对应
+# wheel、也不一定有编译器——所以代码里仍保留 `_quickjs_available()` 探测，装不上就诚实跳过。
+quickjs==1.19.4
 
 # 国产数据库连接驱动（按实际使用的方言安装对应驱动，未安装时测连接诚实降级）
 # 人大金仓/KingbaseES 使用上方 psycopg2-binary（PostgreSQL 兼容协议）

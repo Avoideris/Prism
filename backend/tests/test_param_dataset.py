@@ -134,6 +134,8 @@ def wire(monkeypatch):
     class FakeResp:
         status_code = 200
         headers: dict = {}
+        # 空 cookie jar：runner 会读 resp.cookies（cookie 来源的提取器靠它），真 httpx 响应必有
+        cookies: dict = {}
 
         def json(self):
             return {"name": "alice"}
@@ -197,7 +199,12 @@ def test_param_row_renders_assertion_expected(wire):
 
 
 def test_param_row_does_not_leak_into_later_cases(wire):
-    """参数行是用例级的：跑完不留在跨用例的 self.variables 里污染后续用例。"""
+    """参数行是用例级的：跑完不留在跨用例的 self.variables 里污染后续用例。
+
+    第二条用例因此拿不到 ``${username}`` —— 而未命中的占位符一律拒发（§5.33），
+    所以"没泄漏"的证据是**第二个请求根本没发出去**，且报文点名 ``${username}``。
+    （拒发前这里断的是"发出去的 url 里还是字面量"，同一件事的另一种证据。）
+    """
     runner = ApiCaseRunner(base_url="http://x")
     runner.run(
         {
@@ -205,7 +212,9 @@ def test_param_row_does_not_leak_into_later_cases(wire):
             "request": {}, "param_values": {"username": "alice"},
         }
     )
-    runner.run({"id": 2, "name": "无参", "method": "GET", "url": "/b/${username}", "request": {}})
+    res2 = runner.run({"id": 2, "name": "无参", "method": "GET", "url": "/b/${username}", "request": {}})
 
     assert "username" not in runner.variables
-    assert wire[1]["url"] == "http://x/b/${username}", "无参用例不该继承上个用例的数据行"
+    assert len(wire) == 1, "无参用例继承了上个用例的数据行（第二个请求居然发出去了）"
+    assert res2.status == "error"
+    assert "${username}" in (res2.steps[0].error or "")

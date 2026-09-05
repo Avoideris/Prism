@@ -1,5 +1,5 @@
-"""项目配置模型：项目、环境、变量、数据库连接。"""
-from sqlalchemy import ForeignKey, String, Text
+"""项目配置模型：项目、环境、变量、参数化数据集、数据库连接。"""
+from sqlalchemy import ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -33,7 +33,12 @@ class Environment(IDMixin, TimestampMixin, Base):
 
 
 class Variable(IDMixin, TimestampMixin, Base):
-    """项目变量 / 参数化数据。"""
+    """项目变量 / 参数化数据。
+
+    scope=param 的变量是**早期**的参数化形态：value 是一整段 JSON 文本，靠用例里
+    出现 ``${键}`` 被隐式命中（exec_engine.expand_param_cases）。结构化的参数化数据
+    已迁到 ParamDataset，这里保留是为了兼容既有项目的隐式兜底路径。
+    """
     __tablename__ = "variables"
 
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
@@ -41,6 +46,33 @@ class Variable(IDMixin, TimestampMixin, Base):
     value: Mapped[str | None] = mapped_column(Text, nullable=True)
     scope: Mapped[str] = mapped_column(String(32), default="global")  # global(全局变量) / param(参数化数据集)
     description: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class ParamDataset(IDMixin, TimestampMixin, Base):
+    """参数化数据集（§3.7）：列 = pytest parametrize 的 argnames，行 = argvalues。
+
+    用例通过 TestCase.param_dataset_id 显式绑定本集，一行数据 = 一个 pytest 测试项。
+    行级开关会编译成 pytest mark（enabled→skip、expect_fail→xfail），
+    解析与取数的唯一实现在 app/services/param_data.py。
+    """
+    __tablename__ = "param_datasets"
+
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(128), index=True)  # 项目内唯一（API 层校验）
+    description: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # 数据来源: manual(手工表格/导入，数据落在 rows) / sql(每次执行现连被测库取数)
+    source: Mapped[str] = mapped_column(String(16), default="manual")
+    # JSON: [{"name":"username","description":"账号"}]
+    columns: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # JSON: [{"id":1,"values":{...},"enabled":true,"expect_fail":false,"note":""}]
+    rows: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # source=sql 的取数库与 SELECT 语句（只允许查询，守卫见 param_data.guard_select_only）
+    db_conn_id: Mapped[int | None] = mapped_column(
+        ForeignKey("db_connections.id"), nullable=True, index=True
+    )
+    sql: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 本集行数上限；空则取全局硬上限 param_data.PARAM_MAX_ROWS，且只能调小不能突破
+    max_rows: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class DBConnection(IDMixin, TimestampMixin, Base):

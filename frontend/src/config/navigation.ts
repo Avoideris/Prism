@@ -68,7 +68,8 @@ export const navigation: NavFallbackItem[] = [
       { title: "性能测试", path: "/execution/performance", page_key: "execution.performance", required_permission: "perf:run", sort_order: 10 },
       { title: "报告管理", path: "/execution/reports", page_key: "execution.reports", sort_order: 20 },
       { title: "CI 触发", path: "/execution/ci", page_key: "execution.ci", sort_order: 30 },
-      { title: "通知配置", path: "/execution/notifications", page_key: "execution.notifications", sort_order: 40 },
+      { title: "定时任务", path: "/execution/schedules", page_key: "execution.schedules", sort_order: 40 },
+      { title: "通知配置", path: "/execution/notifications", page_key: "execution.notifications", sort_order: 50 },
     ],
   },
   {

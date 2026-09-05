@@ -15,13 +15,20 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import get_current_user_dep
-from app.core.exceptions import NotFoundError, UnauthorizedError
+from app.config import settings
+from app.core.exceptions import BadRequestError, NotFoundError, UnauthorizedError
 from app.database import get_db
 from app.models.execution import CiTrigger
 from app.models.system import User
 from app.services.exec_engine import build_plan, run_execution
 
 router = APIRouter(prefix="/ci", tags=["CI 触发"])
+
+# Webhook 端点的对外路径。从挂载它的那两个常量算出来，不写死字符串——
+# 页面上印给用户去 curl 的地址就是这一份，写死了改前缀时它会静默变成假话。
+WEBHOOK_PATH = f"{settings.API_V1_PREFIX}{router.prefix}/trigger"
+
+TARGET_TYPES = ("suite", "case")
 
 
 class CiTriggerIn(BaseModel):
@@ -30,6 +37,32 @@ class CiTriggerIn(BaseModel):
     target_type: str = "suite"  # suite / case
     target_id: int
     enabled: bool = True
+
+
+class CiTriggerUpdate(BaseModel):
+    """触发器局部更新：只改传上来的字段。
+
+    界面上最常用的是那个「已启用 / 已停用」开关，它只发 `{"enabled": false}`，
+    所以这里每个字段都必须可缺省——照 `CiTriggerIn` 那样必填 `project_id`/`name`
+    会让开关一路 422。`project_id` 刻意不给：换项目等于换一个触发器，
+    重建即可，不走改。
+    """
+
+    name: str | None = None
+    target_type: str | None = None
+    target_id: int | None = None
+    enabled: bool | None = None
+
+
+def _check_target_type(value: str) -> str:
+    """`target_type` 只认 suite / case。
+
+    Webhook 端点是 `if target_type == "suite": … else: 按用例跑`，写错值不会报错、
+    会静默落到用例分支，拿套件 id 当用例 id 去执行——所以在写入口就挡住。
+    """
+    if value not in TARGET_TYPES:
+        raise BadRequestError(f"target_type 只能是 {' / '.join(TARGET_TYPES)}，收到 {value!r}")
+    return value
 
 
 @router.get("/triggers")
@@ -55,6 +88,11 @@ async def list_triggers(
                 "target_type": t.target_type,
                 "target_id": t.target_id,
                 "enabled": bool(t.enabled),
+                # 前端那一列「Webhook 地址」读的就是这个字段。以前后端不回它，
+                # 于是页面上显示的是 `undefined`、点「复制地址」复制到的是
+                # `http://host` + `undefined`（§5.47）——本页存在的唯一目的
+                # 就是产出这个地址，所以它必须由后端给，别在前端拼。
+                "webhook_url": WEBHOOK_PATH,
                 "created_at": t.created_at.isoformat() if t.created_at else None,
             }
             for t in result.scalars().all()
@@ -73,7 +111,7 @@ async def create_trigger(
         project_id=data.project_id,
         name=data.name,
         token=secrets.token_urlsafe(24),
-        target_type=data.target_type,
+        target_type=_check_target_type(data.target_type),
         target_id=data.target_id,
         enabled=1 if data.enabled else 0,
     )
@@ -84,6 +122,51 @@ async def create_trigger(
         "code": 200,
         "message": "已创建",
         "data": {"id": t.id, "name": t.name, "token": t.token},
+    }
+
+
+@router.put("/triggers/{trigger_id}")
+async def update_trigger(
+    trigger_id: int,
+    data: CiTriggerUpdate,
+    _: User = Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """局部更新触发器（改名 / 换目标 / 启停）。
+
+    这条路由此前**不存在**：界面的启停开关一直在发 `PUT /ci/triggers/{id}`，
+    拿到的是 405，开关弹回原位且一个字的提示都没有（§5.47）。而
+    `enabled` 在 webhook 端点是真读的（停用的触发器回「该触发器已禁用」），
+    所以缺这条路由等于**停不掉一个已经发出去的 Webhook 地址**——只能删了重建。
+    """
+    t = await db.get(CiTrigger, trigger_id)
+    if not t:
+        raise NotFoundError("触发器不存在")
+    if data.name is not None:
+        name = data.name.strip()
+        if not name:
+            raise BadRequestError("触发器名称不能为空")
+        t.name = name
+    if data.target_type is not None:
+        t.target_type = _check_target_type(data.target_type)
+    if data.target_id is not None:
+        t.target_id = data.target_id
+    if data.enabled is not None:
+        t.enabled = 1 if data.enabled else 0
+    await db.flush()
+    await db.refresh(t)
+    # token 不在返回里：改配置不该顺手把凭据再抄一遍给调用方（列表端点已经给了，
+    # 那里是用户主动看；这里是开关的回执）。
+    return {
+        "code": 200,
+        "message": "已保存",
+        "data": {
+            "id": t.id,
+            "name": t.name,
+            "target_type": t.target_type,
+            "target_id": t.target_id,
+            "enabled": bool(t.enabled),
+        },
     }
 
 
@@ -155,6 +238,8 @@ async def webhook_trigger(
         plan=plan,
         name=f"CI 触发：{trigger.name}",
         triggered_by="ci",
+        # 刻意不传 user_id：本端点是 token 鉴权，根本没有 user 对象。
+        # 站内通知因此走"广播给所有启用账号"，否则 CI 跑挂了站内一个人都看不见。
     )
     data["trigger"] = trigger.name
 

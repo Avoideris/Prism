@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Download, Github, Upload, Trash2, Pencil, Star, Cpu, Plus, Loader2, CheckCircle2, RefreshCw, Gauge, ArrowUp, ArrowDown } from "lucide-react";
+import { Download, Github, Upload, Trash2, Pencil, Star, Cpu, Plus, Loader2, CheckCircle2, RefreshCw, ArrowUp, ArrowDown, AlertTriangle, Shuffle, ArrowUpCircle } from "lucide-react";
 import { PageHeader, Button, Modal, Input, Select, Switch, Tabs, StatusBadge, EmptyState, SectionLabel, Table, type Column } from "@/components/ui";
 import {
   useSkills,
@@ -9,21 +9,38 @@ import {
   importSkillLocal,
   deleteSkill,
   batchDeleteSkills,
+  checkSkillUpdates,
+  updateSkill,
   useLLMConfigs,
   useLLMProviders,
   matchLLMProvider,
   discoverLLMModels,
-  queryLLMUsage,
   createLLMConfig,
   updateLLMConfig,
   deleteLLMConfig,
   reorderLLMConfigs,
   setDefaultLLMConfig,
+  importCCSwitch,
   type SkillItem,
   type LLMConfigItem,
   type LLMProviderPreset,
-  type LLMUsageResult,
+  type CCSwitchPreview,
 } from "@/lib/hooks";
+
+/** 检查时间只显示到分钟。后端给的是 UTC ISO 串，交给浏览器按本地时区渲染。 */
+function formatCheckedAt(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const today = new Date();
+  const sameDay =
+    d.getFullYear() === today.getFullYear() &&
+    d.getMonth() === today.getMonth() &&
+    d.getDate() === today.getDate();
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  // 当天只给时分，隔天要带日期——否则"检查于 09:30"看不出是哪天的事
+  return sameDay ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+}
+
 
 /** §3.1 反查供应商的两个形态输入：标识值 → 人话标签。
  *  值域跟着后端预设走（未登记的新标识直接原样显示，不需要改这里）。 */
@@ -97,7 +114,6 @@ export default function SkillsMarketPage() {
     base_url: "",
     api_key: "",
     user_agent: "",
-    usage_query_enabled: false,
     is_default: false,
     // §3.1 反查供应商的输入项：认证字段 / api 格式。只用于反查匹配，
     // 匹配结果落在 provider 上（运行期的 protocol / 认证头由 provider 预设决定），故不入库。
@@ -113,14 +129,28 @@ export default function SkillsMarketPage() {
   const [editingHasKey, setEditingHasKey] = useState(false);
   const [modelOptions, setModelOptions] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
-  const [usageQueryingId, setUsageQueryingId] = useState<number | "form" | null>(null);
+  // 「获取模型」时后端换认证头才探通的提示：说明当前供应商形态发错了头（黑与白那类中转网关只认 Bearer）
+  const [authHint, setAuthHint] = useState("");
   // 故障转移顺序调整中 / pending 技能重试导入中
   const [reordering, setReordering] = useState(false);
   const [retryingSkillId, setRetryingSkillId] = useState<number | null>(null);
-  const [usageDialog, setUsageDialog] = useState<{
-    name: string;
-    result: LLMUsageResult;
-  } | null>(null);
+  // 检查更新：探测中 / 单条更新中 / 本次探测的结果摘要与逐条失败原因。
+  // 失败原因只存在内存里——它是"这一次网络怎么样"，不是技能的属性，刷新页面就该消失。
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updatingSkillId, setUpdatingSkillId] = useState<number | null>(null);
+  const [checkSummary, setCheckSummary] = useState("");
+  const [probeErrors, setProbeErrors] = useState<Record<number, string>>({});
+
+  // §3.1 从 cc-switch 导入：两段式（先预览再落库）
+  const [ccOpen, setCcOpen] = useState(false);
+  const [ccPath, setCcPath] = useState("");
+  const [ccPreview, setCcPreview] = useState<CCSwitchPreview | null>(null);
+  const [ccPicked, setCcPicked] = useState<Set<string>>(new Set());
+  const [ccProxy, setCcProxy] = useState(false);
+  const [ccOverwrite, setCcOverwrite] = useState(false);
+  const [ccBusy, setCcBusy] = useState(false);
+  const [ccError, setCcError] = useState("");
+  const [ccDone, setCcDone] = useState("");
 
   const currentPreset = providers?.find((p) => p.value === modelForm.provider);
   // 形态下拉的选项直接从后端预设去重，新增供应商带来的新标识自动出现在下拉里
@@ -129,6 +159,20 @@ export default function SkillsMarketPage() {
     "chat/completions",
     "v1/messages",
   ]);
+  // 运行期真正生效的形态：认证字段 / api 格式两个下拉都**不入库**，请求怎么发只看选中的供应商预设。
+  // 所以这里把预设的形态显式回显出来——用户选了 x-api-key 却落到一个发 Bearer 的供应商上时，
+  // 界面必须说清楚，不然只能从远端的 401「无效的令牌」去猜（黑与白那类中转网关正是这样踩坑的）。
+  const runtimeShape = currentPreset
+    ? {
+        auth: AUTH_HEADER_LABELS[currentPreset.auth_header ?? ""] ?? currentPreset.auth_header ?? "",
+        format: API_FORMAT_LABELS[currentPreset.api_format ?? ""] ?? currentPreset.api_format ?? "",
+      }
+    : null;
+  const shapeMismatch = Boolean(
+    currentPreset &&
+      (currentPreset.auth_header !== modelForm.auth_header ||
+        currentPreset.api_format !== modelForm.api_format),
+  );
 
   useEffect(() => {
     return () => {
@@ -320,7 +364,6 @@ export default function SkillsMarketPage() {
     base_url: "",
     api_key: "",
     user_agent: "",
-    usage_query_enabled: false,
     is_default: false,
     auth_header: "bearer",
     api_format: "chat/completions",
@@ -330,6 +373,7 @@ export default function SkillsMarketPage() {
     setEditingModelId(null);
     setEditingHasKey(false);
     setModelOptions([]);
+    setAuthHint("");
     const preset = providers?.find((p) => p.value === "openai");
     setModelForm({
       ...EMPTY_MODEL_FORM,
@@ -345,6 +389,7 @@ export default function SkillsMarketPage() {
     setEditingModelId(m.id);
     setEditingHasKey(m.has_key);
     setModelOptions([]);
+    setAuthHint("");
     // 认证字段 / api 格式不入库：编辑时按该配置的 provider 预设回显，与运行期实际行为一致
     const preset = providers?.find((p) => p.value === m.provider);
     setModelForm({
@@ -354,7 +399,6 @@ export default function SkillsMarketPage() {
       base_url: m.base_url ?? "",
       api_key: "", // 留空 = 后端保留原 key
       user_agent: m.user_agent ?? "",
-      usage_query_enabled: m.usage_query_enabled,
       is_default: m.is_default,
       auth_header: preset?.auth_header ?? "bearer",
       api_format: preset?.api_format ?? "chat/completions",
@@ -381,7 +425,6 @@ export default function SkillsMarketPage() {
         model: modelForm.model,
         base_url: modelForm.base_url.trim(),
         user_agent: modelForm.user_agent.trim() || undefined,
-        usage_query_enabled: modelForm.usage_query_enabled,
         is_default: modelForm.is_default,
         enabled: true,
       };
@@ -400,6 +443,7 @@ export default function SkillsMarketPage() {
       setEditingModelId(null);
       setEditingHasKey(false);
       setModelOptions([]);
+      setAuthHint("");
       setModelForm(EMPTY_MODEL_FORM);
     } catch (e) {
       alert("保存失败:" + (e instanceof Error ? e.message : "未知错误"));
@@ -408,7 +452,7 @@ export default function SkillsMarketPage() {
     }
   }
 
-  // 探测（获取模型 / 查询用量）会把 Key 塞进请求头发给这里填的地址。已存 Key 从不回显，
+  // 探测（获取模型）会把 Key 塞进请求头发给这里填的地址。已存 Key 从不回显，
   // 所以后端只允许它探测该配置自己的地址；地址换了主机就必须重填 Key，这里同步同一条规则，
   // 免得按钮点得下去、请求却必被拒。
   const savedBaseUrl =
@@ -425,6 +469,7 @@ export default function SkillsMarketPage() {
     if (!modelForm.base_url.trim()) return;
     if (!canProbe) return;
     setLoadingModels(true);
+    setAuthHint("");
     try {
       const result = await discoverLLMModels({
         config_id: editingModelId ?? undefined,
@@ -434,6 +479,7 @@ export default function SkillsMarketPage() {
         user_agent: modelForm.user_agent.trim() || undefined,
       });
       setModelOptions(result.models);
+      setAuthHint(result.auth_hint ?? "");
       if (!modelForm.model.trim() && result.models.length > 0) {
         setModelForm((form) => ({ ...form, model: result.models[0] }));
       }
@@ -441,46 +487,6 @@ export default function SkillsMarketPage() {
       alert("获取模型失败:" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
       setLoadingModels(false);
-    }
-  }
-
-  async function handleQueryFormUsage() {
-    if (!modelForm.usage_query_enabled || !modelForm.base_url.trim()) return;
-    if (!canProbe) return;
-    setUsageQueryingId("form");
-    try {
-      const result = await queryLLMUsage({
-        config_id: editingModelId ?? undefined,
-        provider: modelForm.provider,
-        base_url: modelForm.base_url.trim(),
-        api_key: modelForm.api_key.trim() || undefined,
-        user_agent: modelForm.user_agent.trim() || undefined,
-        usage_query_enabled: true,
-      });
-      setUsageDialog({ name: modelForm.name.trim() || "当前配置", result });
-    } catch (e) {
-      alert("用量查询失败:" + (e instanceof Error ? e.message : "未知错误"));
-    } finally {
-      setUsageQueryingId(null);
-    }
-  }
-
-  async function handleQuerySavedUsage(m: LLMConfigItem) {
-    if (!m.base_url || !m.usage_query_enabled) return;
-    setUsageQueryingId(m.id);
-    try {
-      const result = await queryLLMUsage({
-        config_id: m.id,
-        provider: m.provider,
-        base_url: m.base_url,
-        user_agent: m.user_agent ?? undefined,
-        usage_query_enabled: true,
-      });
-      setUsageDialog({ name: m.name, result });
-    } catch (e) {
-      alert("用量查询失败:" + (e instanceof Error ? e.message : "未知错误"));
-    } finally {
-      setUsageQueryingId(null);
     }
   }
 
@@ -530,6 +536,72 @@ export default function SkillsMarketPage() {
     }
   }
 
+  /** 检查远端是否有新版本。后端按仓库去重探测，所以耗时看仓库数而不是技能数。 */
+  async function handleCheckUpdates() {
+    setCheckingUpdates(true);
+    setCheckSummary("");
+    try {
+      const data = await checkSkillUpdates();
+      const errs: Record<number, string> = {};
+      for (const item of data.items) {
+        if (item.error) errs[item.id] = item.error;
+      }
+      setProbeErrors(errs);
+      if (data.checked === 0) {
+        setCheckSummary("没有可检查的技能：只有从 GitHub 导入的技能才能比对远端版本。");
+      } else {
+        // 三个数都要说：仓库数解释了为什么比技能数少、失败数解释了为什么有的行没结论
+        const parts = [`检查了 ${data.repos} 个仓库共 ${data.checked} 个技能`];
+        parts.push(data.outdated > 0 ? `${data.outdated} 个有新版本` : "都是最新的");
+        if (data.failed > 0) parts.push(`${data.failed} 个仓库没探通（原因见对应行）`);
+        setCheckSummary(parts.join("，") + "。");
+      }
+    } catch (e) {
+      setCheckSummary("检查失败：" + (e instanceof Error ? e.message : "未知错误"));
+    } finally {
+      setCheckingUpdates(false);
+    }
+  }
+
+  /** 更新单个技能。整目录替换做不到只换子目录，所以同仓库的其它技能会被连带重装——确认框必须讲明。 */
+  async function handleUpdateSkill(s: SkillItem) {
+    const siblings = (skills ?? []).filter(
+      (o) => o.id !== s.id && o.source_url && o.source_url === s.source_url,
+    );
+    const warn =
+      siblings.length > 0
+        ? `\n\n注意：更新会重新下载整个仓库，同仓库的另外 ${siblings.length} 个技能（${siblings
+            .map((o) => o.name)
+            .join("、")}）也会一起被重装。`
+        : "";
+    if (!confirm(`更新技能「${s.name}」到远端最新版本?${warn}\n\n原目录会先备份成 .backup 再替换。`)) return;
+
+    setUpdatingSkillId(s.id);
+    try {
+      const { message, data } = await updateSkill(s.id);
+      const extra = data.also_reinstalled.length
+        ? `\n连带重装：${data.also_reinstalled.join("、")}`
+        : "";
+      if (data.updated) {
+        const short = (v: string | null) => (v ? v.slice(0, 7) : "未知");
+        alert(`已更新：${short(data.from)} → ${short(data.to)}${extra}`);
+      } else {
+        // 重装成功但 sha 没变：说明本来就是最新的，不能报"已更新"骗人
+        alert(`${message || "已重新安装"}（版本没有变化，本来就是最新的）${extra}`);
+      }
+      setProbeErrors((prev) => {
+        const next = { ...prev };
+        delete next[s.id];
+        return next;
+      });
+    } catch (e) {
+      alert("更新失败：" + (e instanceof Error ? e.message : "未知错误"));
+    } finally {
+      setUpdatingSkillId(null);
+    }
+  }
+
+
   async function handleDeleteModel(m: LLMConfigItem) {
     if (!confirm(`删除模型配置「${m.name}」?`)) return;
     try {
@@ -537,6 +609,65 @@ export default function SkillsMarketPage() {
     } catch {
       alert("删除失败");
     }
+  }
+
+  // ---------- cc-switch 导入 ----------
+  function openCcImport() {
+    setCcOpen(true);
+    setCcPreview(null);
+    setCcPicked(new Set());
+    setCcProxy(false);
+    setCcOverwrite(false);
+    setCcError("");
+    setCcDone("");
+    void runCcPreview("");
+  }
+
+  /** 预览。默认勾选所有"可导入"的条目——已存在与需处理的不预勾，避免一路点确定就覆盖掉现有配置。 */
+  async function runCcPreview(path: string) {
+    setCcBusy(true);
+    setCcError("");
+    setCcDone("");
+    try {
+      const { data } = await importCCSwitch({ path, dry_run: true });
+      setCcPreview(data);
+      setCcPicked(new Set(data.items.filter((i) => i.status === "new").map((i) => i.ref)));
+    } catch (e) {
+      setCcPreview(null);
+      setCcError(e instanceof Error ? e.message : "读取 cc-switch 失败");
+    } finally {
+      setCcBusy(false);
+    }
+  }
+
+  async function handleCcImport() {
+    if (!ccPreview) return;
+    setCcBusy(true);
+    setCcError("");
+    try {
+      const { message, data } = await importCCSwitch({
+        path: ccPath,
+        dry_run: false,
+        selected: Array.from(ccPicked),
+        include_proxy: ccProxy,
+        on_conflict: ccOverwrite ? "update" : "skip",
+      });
+      setCcPreview(data);
+      setCcDone(message);
+    } catch (e) {
+      setCcError(e instanceof Error ? e.message : "导入失败");
+    } finally {
+      setCcBusy(false);
+    }
+  }
+
+  function toggleCcPick(ref: string) {
+    setCcPicked((prev) => {
+      const next = new Set(prev);
+      if (next.has(ref)) next.delete(ref);
+      else next.add(ref);
+      return next;
+    });
   }
 
   const skillColumns: Column<SkillItem & { id: number }>[] = [
@@ -551,6 +682,46 @@ export default function SkillsMarketPage() {
       ),
     },
     { key: "source", title: "来源", render: (s) => <span className="text-muted-foreground">{s.source}</span> },
+    {
+      // 版本列显示 commit 而非 version：version 字段后端从来没写过值，
+      // 而 clone 下来的 .git 一直在磁盘上，commit sha 是唯一真实可得的基线。
+      key: "version_state",
+      title: "版本",
+      width: "230px",
+      render: (s) => {
+        if (s.source !== "github") {
+          // 本地导入没有远端可比，明说出来，免得用户以为是"检查失败"
+          return <span className="text-caption text-faint-foreground">本地导入</span>;
+        }
+        const err = probeErrors[s.id];
+        const short = s.commit_sha ? s.commit_sha.slice(0, 7) : null;
+        return (
+          <span className="inline-flex max-w-[230px] flex-col items-start gap-0.5">
+            {s.update_available ? (
+              <span className="inline-flex items-center gap-1 rounded border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-caption text-warning">
+                <ArrowUpCircle className="h-3 w-3" /> 有新版本
+              </span>
+            ) : s.last_checked_at ? (
+              <span className="text-caption text-faint-foreground">
+                已是最新 · 检查于 {formatCheckedAt(s.last_checked_at)}
+              </span>
+            ) : null}
+            {short ? (
+              <span className="font-mono text-caption text-muted-foreground" title={s.commit_sha ?? undefined}>
+                {short}
+                {s.update_available && s.remote_sha ? ` → ${s.remote_sha.slice(0, 7)}` : ""}
+              </span>
+            ) : null}
+            {err ? (
+              // 探测失败原因整段可见：这里写的是网络/仓库分类结论 + 下一步做法，截断等于没写
+              <span className="max-w-full whitespace-pre-wrap break-words text-caption text-warning">
+                {err}
+              </span>
+            ) : null}
+          </span>
+        );
+      },
+    },
     { key: "description", title: "描述", render: (s) => <span className="text-muted-foreground">{s.description || "—"}</span> },
     {
       key: "status",
@@ -572,9 +743,24 @@ export default function SkillsMarketPage() {
     {
       key: "actions",
       title: "",
-      width: "110px",
+      width: "140px",
       render: (s) => (
         <span className="flex items-center gap-2">
+          {s.update_available ? (
+            <button
+              onClick={() => handleUpdateSkill(s)}
+              disabled={updatingSkillId === s.id}
+              className="text-warning transition-colors hover:text-foreground disabled:opacity-40"
+              aria-label="更新到最新版本"
+              title="更新到最新版本（会重装整个仓库）"
+            >
+              {updatingSkillId === s.id ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <ArrowUpCircle className="h-4 w-4" />
+              )}
+            </button>
+          ) : null}
           {s.status === "pending" && s.source === "github" ? (
             <button
               onClick={() => handleRetryImport(s)}
@@ -635,14 +821,30 @@ export default function SkillsMarketPage() {
       },
     },
     {
-      key: "provider",
-      title: "提供商",
+      // 名称是用户自己起的、也是新增/编辑弹窗里的必填项，列表却一直没显示它：
+      // 遇到同供应商多条中转配置时，行与行只能靠 Base URL 分辨，自己起的备注名完全看不见。
+      key: "name",
+      title: "名称",
       render: (m) => (
-        <span className="flex items-center gap-1.5 font-medium text-foreground">
-          <Cpu className="h-4 w-4 text-faint-foreground" />
-          {m.provider}
+        <span className="flex max-w-[220px] items-center gap-1.5 font-medium text-foreground">
+          <Cpu className="h-4 w-4 shrink-0 text-faint-foreground" />
+          <span className="min-w-0 truncate" title={m.name}>
+            {m.name || "—"}
+          </span>
+          {m.source === "cc-switch" && (
+            // 打来源标：重复导入时能一眼看出哪些行是 cc-switch 带进来的，
+            // 也提醒"改了这行不会回写 cc-switch"——两边是各自独立的副本
+            <span className="shrink-0 rounded border border-border px-1 text-caption text-faint-foreground">
+              cc-switch
+            </span>
+          )}
         </span>
       ),
+    },
+    {
+      key: "provider",
+      title: "提供商",
+      render: (m) => <span className="text-muted-foreground">{m.provider}</span>,
     },
     { key: "model", title: "模型", render: (m) => <span className="text-muted-foreground">{m.model}</span> },
     {
@@ -678,16 +880,6 @@ export default function SkillsMarketPage() {
           <span className="text-small text-faint-foreground">—</span>
         ),
     },
-    {
-      key: "usage_query_enabled",
-      title: "用量查询",
-      width: "100px",
-      render: (m) => (
-        <span className={m.usage_query_enabled ? "text-small text-foreground" : "text-small text-faint-foreground"}>
-          {m.usage_query_enabled ? "已开启" : "已关闭"}
-        </span>
-      ),
-    },
     { key: "enabled", title: "状态", width: "110px", render: (m) => <StatusBadge status={m.enabled ? "通过" : "待执行"} /> },
     {
       key: "actions",
@@ -695,21 +887,6 @@ export default function SkillsMarketPage() {
       width: "120px",
       render: (m) => (
         <span className="flex items-center gap-1">
-          {m.usage_query_enabled && (
-            <button
-              onClick={() => handleQuerySavedUsage(m)}
-              disabled={usageQueryingId === m.id}
-              className="text-faint-foreground transition-colors hover:text-foreground disabled:opacity-40"
-              aria-label="查询用量"
-              title="查询用量"
-            >
-              {usageQueryingId === m.id ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Gauge className="h-4 w-4" />
-              )}
-            </button>
-          )}
           {!m.is_default && (
             <button
               onClick={() => handleSetDefaultModel(m)}
@@ -753,6 +930,14 @@ export default function SkillsMarketPage() {
         description="从 GitHub 或本地导入 Skills,管理技能与大模型配置"
         actions={
           <>
+            <Button variant="default" onClick={handleCheckUpdates} disabled={checkingUpdates}>
+              {checkingUpdates ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <RefreshCw className="h-4 w-4" />
+              )}
+              {checkingUpdates ? "正在检查…" : "检查更新"}
+            </Button>
             <Button variant="default" onClick={() => setGhOpen(true)}>
               <Github className="h-4 w-4" /> GitHub 导入
             </Button>
@@ -775,6 +960,16 @@ export default function SkillsMarketPage() {
 
       {tab === "installed" && (
         <div className="space-y-5">
+          {checkSummary && (
+            // 检查结果摘要单独一行：逐条状态在表格里，这里回答"这一次到底跑了什么"
+            <div
+              className="rounded-lg border border-border bg-muted/30 px-4 py-2.5 text-small text-muted-foreground"
+              role="status"
+              aria-live="polite"
+            >
+              {checkSummary}
+            </div>
+          )}
           {importProgress && (
             <div className="rounded-lg border border-border bg-muted/30 px-4 py-3" role="status" aria-live="polite">
               <div className="mb-2 flex items-center justify-between text-small text-foreground">
@@ -819,9 +1014,14 @@ export default function SkillsMarketPage() {
             <EmptyState
               title="暂无大模型配置,点击新增"
               action={
-                <Button size="sm" onClick={openCreateModel}>
-                  <Plus className="h-3.5 w-3.5" /> 新增模型
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button variant="default" size="sm" onClick={openCcImport}>
+                    <Shuffle className="h-3.5 w-3.5" /> 从 cc-switch 导入
+                  </Button>
+                  <Button size="sm" onClick={openCreateModel}>
+                    <Plus className="h-3.5 w-3.5" /> 新增模型
+                  </Button>
+                </div>
               }
             />
           ) : (
@@ -830,9 +1030,14 @@ export default function SkillsMarketPage() {
                 index="配置"
                 title="大模型配置列表"
                 action={
-                  <Button size="sm" onClick={openCreateModel}>
-                    <Plus className="h-3.5 w-3.5" /> 新增模型
-                  </Button>
+                  <div className="flex items-center gap-2">
+                    <Button variant="default" size="sm" onClick={openCcImport}>
+                      <Shuffle className="h-3.5 w-3.5" /> 从 cc-switch 导入
+                    </Button>
+                    <Button size="sm" onClick={openCreateModel}>
+                      <Plus className="h-3.5 w-3.5" /> 新增模型
+                    </Button>
+                  </div>
                 }
               />
               {/* 顺序说明必须写清：默认项与转移顺序是两件事，混在一起最容易误配 */}
@@ -964,6 +1169,9 @@ export default function SkillsMarketPage() {
             {modelOptions.length > 0 && (
               <p className="mt-1.5 text-caption text-muted-foreground">已获取 {modelOptions.length} 个模型，可从输入框补全选择。</p>
             )}
+            {authHint && (
+              <p className="mt-1.5 text-caption text-warning">{authHint}</p>
+            )}
           </div>
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">API 地址(必填)</label>
@@ -996,10 +1204,11 @@ export default function SkillsMarketPage() {
             />
             {needKeyForProbe && (
               <p className="mt-1.5 text-caption text-warning">
-                API 地址已改到其它站点：已保存的 Key 只能探测原地址，要获取模型/查询用量请重填 API
+                API 地址已改到其它站点：已保存的 Key 只能探测原地址，要获取模型请重填 API
                 Key（只改地址直接保存不受影响，原 Key 会保留）。
               </p>
-            )}          </div>
+            )}
+          </div>
           {/* §3.1 反查供应商：只填地址/Key/认证字段/api 格式也能定位供应商，改这两项即刻反查 */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
@@ -1031,9 +1240,18 @@ export default function SkillsMarketPage() {
               </Select>
             </div>
             <p className="text-caption text-faint-foreground sm:col-span-2">
-              不确定供应商时按接口形态填这两项，平台据此反查并套用对应供应商预设；都对不上则按 OpenAI
-              兼容通用形态兜底。运行期实际用的认证头与格式由套用后的供应商决定。
+              这两项只是「反查供应商」的输入，本身不入库：不确定供应商时按接口形态填，平台据此套用对应
+              供应商预设，都对不上就按 OpenAI 兼容通用形态兜底。运行期实际发哪个认证头、请求哪个路径，
+              全看上面选中的供应商
+              {runtimeShape ? ` —— 当前「${currentPreset?.label}」发 ${runtimeShape.auth}，请求 ${runtimeShape.format}` : ""}。
             </p>
+            {shapeMismatch && runtimeShape && (
+              <p className="text-caption text-warning sm:col-span-2">
+                这两项与供应商「{currentPreset?.label}」的实际形态不一致，说明本次反查没命中别的供应商：
+                保存后仍会按 {runtimeShape.auth}、{runtimeShape.format} 发请求。要真正换形态，请改上面的
+                「供应商」下拉。
+              </p>
+            )}
           </div>
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">自定义 User-Agent(可选)</label>
@@ -1044,32 +1262,6 @@ export default function SkillsMarketPage() {
               placeholder="留空使用 Prism/1.0"
             />
           </div>
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <span className="text-small text-muted-foreground">开启用量查询</span>
-              <p className="mt-0.5 text-caption text-faint-foreground">按供应商提供的兼容接口查询 Key 余额/额度。</p>
-            </div>
-            <Switch
-              label="开启用量查询"
-              checked={modelForm.usage_query_enabled}
-              onChange={(v) => setModelForm({ ...modelForm, usage_query_enabled: v })}
-            />
-          </div>
-          {modelForm.usage_query_enabled && (
-            <div className="flex items-center justify-between rounded-md border border-border bg-muted/30 px-3 py-2">
-              <span className="text-caption text-muted-foreground">保存后可从配置列表查询；也可先测试当前配置。</span>
-              <Button
-                type="button"
-                size="sm"
-                variant="default"
-                onClick={handleQueryFormUsage}
-                disabled={usageQueryingId === "form" || !modelForm.base_url.trim() || !canProbe}
-              >
-                {usageQueryingId === "form" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Gauge className="h-3.5 w-3.5" />}
-                查询用量
-              </Button>
-            </div>
-          )}
           <div className="flex items-center justify-between">
             <span className="text-small text-muted-foreground">设为默认模型</span>
             <Switch
@@ -1081,42 +1273,204 @@ export default function SkillsMarketPage() {
         </div>
       </Modal>
 
+      {/* cc-switch 导入弹窗（§3.1）：预览 → 勾选 → 导入，Key 全程只显示掩码 */}
       <Modal
-        open={usageDialog != null}
-        onClose={() => setUsageDialog(null)}
-        title={usageDialog ? `${usageDialog.name} · 用量` : "用量查询"}
+        open={ccOpen}
+        onClose={() => setCcOpen(false)}
+        title="从 cc-switch 导入大模型配置"
+        width="max-w-3xl"
         footer={
-          <Button variant="default" onClick={() => setUsageDialog(null)}>
-            关闭
-          </Button>
+          <>
+            <Button variant="default" onClick={() => setCcOpen(false)}>
+              关闭
+            </Button>
+            <Button
+              onClick={handleCcImport}
+              disabled={ccBusy || !ccPreview || (ccPicked.size === 0 && !ccProxy)}
+            >
+              {ccBusy ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" /> 处理中…
+                </>
+              ) : (
+                <>
+                  <Download className="h-4 w-4" /> 导入所选 {ccPicked.size} 项
+                </>
+              )}
+            </Button>
+          </>
         }
       >
-        {usageDialog && (
-          <div className="space-y-4">
-            <div>
-              <div className="text-caption text-muted-foreground">查询接口</div>
-              <div className="mt-1 break-all font-mono text-small text-foreground">{usageDialog.result.endpoint}</div>
+        <div className="space-y-4">
+          <div>
+            <label className="mb-1.5 block text-small text-muted-foreground">
+              cc-switch 数据文件（留空自动找 ~/.cc-switch/cc-switch.db）
+            </label>
+            <div className="flex items-center gap-2">
+              <Input
+                className="w-full"
+                value={ccPath}
+                onChange={(e) => setCcPath(e.target.value)}
+                placeholder="C:\Users\你\.cc-switch\cc-switch.db 或 config.json"
+              />
+              <Button variant="default" onClick={() => void runCcPreview(ccPath)} disabled={ccBusy}>
+                重新读取
+              </Button>
             </div>
-            {Object.keys(usageDialog.result.summary).length > 0 && (
-              <dl className="grid grid-cols-2 gap-x-6 gap-y-3 border-y border-border py-4">
-                {Object.entries(usageDialog.result.summary).map(([key, value]) => (
-                  <div key={key}>
-                    <dt className="text-caption text-muted-foreground">{key}</dt>
-                    <dd className="mt-0.5 break-words text-body font-medium text-foreground">
-                      {typeof value === "object" ? JSON.stringify(value) : String(value)}
-                    </dd>
-                  </div>
-                ))}
-              </dl>
-            )}
-            <details>
-              <summary className="cursor-pointer text-small text-muted-foreground">查看原始响应</summary>
-              <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/50 p-3 font-mono text-caption text-foreground">
-                {JSON.stringify(usageDialog.result.raw, null, 2)}
-              </pre>
-            </details>
+            {/* 明说只读：cc-switch 是用户切模型的命门，得让人放心点这个按钮 */}
+            <p className="mt-1.5 text-caption text-faint-foreground">
+              只读打开，不会修改 cc-switch 的任何数据。目前支持 claude 与 openclaw 两类条目。
+            </p>
           </div>
-        )}
+
+          {/* 这条警告不能省：导入等于把中转密钥复制成第二份，用户有权在点之前知道 */}
+          <div className="flex gap-2 rounded-lg border border-warning/30 bg-warning/8 px-3 py-2.5 text-caption text-foreground">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+            <span>
+              导入后，密钥将复制到 Prism 数据库（明文存储）。cc-switch 里后续改了密钥不会自动同步过来，
+              需要重新导入；在 Prism 删除配置也不影响 cc-switch。
+            </span>
+          </div>
+
+          {ccError && (
+            <p className="rounded-lg bg-destructive/8 px-3 py-2 text-small text-destructive">{ccError}</p>
+          )}
+          {ccDone && (
+            <p className="rounded-lg bg-success/8 px-3 py-2 text-small text-success">{ccDone}</p>
+          )}
+
+          {ccBusy && !ccPreview ? (
+            <div className="flex items-center justify-center py-10 text-muted-foreground">
+              <Loader2 className="mr-2 h-5 w-5 animate-spin" /> 读取中…
+            </div>
+          ) : ccPreview ? (
+            <>
+              <div className="max-h-72 overflow-auto rounded-lg border border-border">
+                {/* min-w 是给窄屏的：不给的话 4 列会被挤成每列三四个字宽，地址和原因全折成竖条。
+                    外层 overflow-auto 会把它变成"框内横向滑动"，不会顶出页面级横向溢出。 */}
+                <table className="w-full min-w-[560px] text-small">
+                  <thead className="sticky top-0 bg-muted/60 text-caption text-muted-foreground">
+                    <tr>
+                      <th className="w-8 px-2 py-2" />
+                      <th className="px-2 py-2 text-left">名称 / 来源</th>
+                      <th className="px-2 py-2 text-left">模型</th>
+                      <th className="px-2 py-2 text-left">地址 / 密钥</th>
+                      <th className="px-2 py-2 text-left">状态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ccPreview.items.map((item) => {
+                      const pickable = item.status !== "needs_review";
+                      return (
+                        <tr key={item.ref} className="border-t border-border align-top">
+                          <td className="px-2 py-2">
+                            <input
+                              type="checkbox"
+                              className="accent-foreground"
+                              aria-label={`选择 ${item.name}`}
+                              checked={ccPicked.has(item.ref)}
+                              disabled={!pickable}
+                              onChange={() => toggleCcPick(item.ref)}
+                            />
+                          </td>
+                          <td className="px-2 py-2">
+                            <div className="font-medium text-foreground">{item.name}</div>
+                            <div className="text-caption text-faint-foreground">
+                              {item.app_type}
+                              {item.in_failover_queue && " · 在转移队列"}
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap px-2 py-2 text-muted-foreground">
+                            {item.model || "—"}
+                          </td>
+                          <td className="px-2 py-2">
+                            <div className="break-all text-muted-foreground">{item.base_url || "—"}</div>
+                            {/* 只显示后端给的掩码串，前端从头到尾拿不到明文 */}
+                            <div className="text-caption text-faint-foreground">
+                              {item.key_masked || "未填密钥"}
+                            </div>
+                          </td>
+                          <td className="px-2 py-2">
+                            <span
+                              className={
+                                item.status === "new"
+                                  ? "text-success"
+                                  : item.status === "exists"
+                                    ? "text-muted-foreground"
+                                    : "text-warning"
+                              }
+                            >
+                              {item.status === "new"
+                                ? "可导入"
+                                : item.status === "exists"
+                                  ? "已存在"
+                                  : "需处理"}
+                            </span>
+                            {item.reason && (
+                              <div className="text-caption text-faint-foreground">{item.reason}</div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <p className="text-caption text-muted-foreground">
+                共 {ccPreview.counts.total} 条：可导入 {ccPreview.counts.new}、已存在{" "}
+                {ccPreview.counts.exists}、需处理 {ccPreview.counts.needs_review}。
+                导入项排在手工配置之后，不会顶掉你已排好的转移顺序，也不会改动默认模型。
+              </p>
+              {/* 收窄掉的条目要如实报数：cc-switch 里往往还有 codex/gemini，
+                  不说一声用户会以为平台读漏了，转头去查"为什么少了几条" */}
+              {ccPreview.skipped_app_types && Object.keys(ccPreview.skipped_app_types).length > 0 && (
+                <p className="text-caption text-faint-foreground">
+                  另有{" "}
+                  {Object.entries(ccPreview.skipped_app_types)
+                    .map(([type, n]) => `${type} ${n} 条`)
+                    .join("、")}
+                  未列出：这些走的不是 Anthropic Messages 协议，Prism 暂无对应调用分支。
+                </p>
+              )}
+
+              <div className="space-y-3 rounded-lg border border-border px-3 py-2.5">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div className="text-small text-foreground">覆盖已存在的同名/同地址配置</div>
+                    <div className="text-caption text-faint-foreground">
+                      关闭时「已存在」的条目直接跳过；打开则用 cc-switch 的地址、模型与密钥更新它们。
+                    </div>
+                  </div>
+                  <Switch label="覆盖已存在" checked={ccOverwrite} onChange={setCcOverwrite} />
+                </div>
+                <div className="flex items-center justify-between gap-4 border-t border-border pt-3">
+                  <div>
+                    <div className="text-small text-foreground">同时加入 cc-switch 本地代理作为底座</div>
+                    <div className="text-caption text-faint-foreground">
+                      {ccPreview.proxy.available
+                        ? `走 ${ccPreview.proxy.base_url}，由 cc-switch 统一记账并做上游切换。`
+                        : "未在 cc-switch 中找到 claude 的代理配置。"}
+                    </div>
+                    {/* 两个开关只要有一个没开，代理端口就是拒连——必须把原因摆出来，
+                        否则用户加完这条配置只会看到「模型调用失败」，查不到症结 */}
+                    {ccPreview.proxy.available && !ccPreview.proxy.running && (
+                      <div className="mt-1 flex gap-1.5 text-caption text-warning">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>{ccPreview.proxy.reason}</span>
+                      </div>
+                    )}
+                  </div>
+                  <Switch
+                    label="加入本地代理"
+                    checked={ccProxy}
+                    onChange={setCcProxy}
+                    disabled={!ccPreview.proxy.available}
+                  />
+                </div>
+              </div>
+            </>
+          ) : null}
+        </div>
       </Modal>
     </div>
   );

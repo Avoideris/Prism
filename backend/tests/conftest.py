@@ -11,5 +11,5 @@ def sample_case() -> dict:
         "url": "/get",
         "request": {"headers": {}},
         "assertions": [{"type": "status_code", "expected": 200}],
-        "extractors": [],
+        # 提取器不在用例上（§5.35 单源，只认接口资产那份）——这里刻意不放 extractors。
     }

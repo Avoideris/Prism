@@ -3,26 +3,38 @@
 import { useRef, useState } from "react";
 import { Upload, Trash2, Loader2, FileText } from "lucide-react";
 import { Button, Card, EmptyState } from "@/components/ui";
+import { apiErrorMessage } from "@/lib/api";
 import { useKBDocuments, uploadKBDocument, deleteKBDocument } from "@/lib/hooks";
 
 /** 知识库文档管理面板：上传 / 列出 / 删除 文档。
 
  * 选中某知识库后渲染。后端 knowledge.py 上传→向量化链路与本面板的三个 hook 已就绪，
  * 此前无前端入口，导致知识库无内容可检索——本组件闭合该环。
+ *
+ * 上传返回里的 `notes` 必须显示（`[data-kb-parse-note]`）：那是后端唯一一次说
+ * "这份 PDF/DOCX 没有解析库、按 UTF-8 直读了（可能乱码）"的机会。丢掉它，文档行
+ * 只会显示绿色的「已向量化」，而检索出来的是二进制噪声——降级本身没错，不告诉人才错。
  */
 export function KBDocumentsPanel({ kbId }: { kbId: number }) {
   const { data: docs, isLoading } = useKBDocuments(kbId);
   const fileRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
+  // 上一次上传的解析降级提示（后端 `notes`）。常驻一条而不是弹 alert：
+  // alert 关掉就没了下文，而"这份文档是降级提取的"恰恰是之后检索结果不对时要回看的那句话。
+  const [parseNote, setParseNote] = useState<string | null>(null);
 
   async function handleUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
     setUploading(true);
+    setParseNote(null);
     try {
-      await uploadKBDocument(kbId, file);
+      const res = await uploadKBDocument(kbId, file);
+      // notes 只在降级时有值（PDF/DOCX 没装解析库 → UTF-8 直读）。正常解析时为空，不显示任何东西。
+      if (res.notes) setParseNote(`${file.name}：${res.notes}`);
     } catch (err) {
-      alert("上传失败:" + (err instanceof Error ? err.message : "未知错误"));
+      // 向量化失败时后端会带上真实原因（配置停用 / 远端 500 / 缺 key），必须原样弹出来
+      alert("上传失败：" + apiErrorMessage(err, "未知错误"));
     } finally {
       setUploading(false);
       e.target.value = "";
@@ -33,6 +45,7 @@ export function KBDocumentsPanel({ kbId }: { kbId: number }) {
     if (!confirm(`删除文档「${name}」及其切片？`)) return;
     try {
       await deleteKBDocument(kbId, docId);
+      setParseNote(null);
     } catch {
       alert("删除失败");
     }
@@ -50,6 +63,15 @@ export function KBDocumentsPanel({ kbId }: { kbId: number }) {
           </Button>
         </div>
       </div>
+
+      {parseNote ? (
+        <p
+          className="mb-3 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-small text-warning"
+          data-kb-parse-note
+        >
+          {parseNote}
+        </p>
+      ) : null}
 
       {isLoading ? (
         <div className="py-6 text-center text-small text-muted-foreground">

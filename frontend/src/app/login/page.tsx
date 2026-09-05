@@ -1,59 +1,185 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { Loader2, Moon, Sun, X } from "lucide-react";
 import { useAuth } from "@/lib/auth";
+import { apiErrorMessage } from "@/lib/api";
 import { useTheme } from "@/lib/useTheme";
-import { Input } from "@/components/ui";
-import { Sun, Moon, Palette, Check, Sparkles } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { Mark } from "@/components/brand/Mark";
+import {
+  BADGE,
+  CTA_LABEL,
+  FORM_HINT,
+  FORM_TITLE,
+  HEADLINE,
+  NAV,
+  SUBTEXT,
+} from "@/components/landing/content";
 
 /**
- * 企业级 3D 登录页 —— 分屏式：左 3D 视觉叙事 + 右磨砂玻璃登录卡。
+ * 门面页 / 登录页 —— 全屏视频 + 居中三胶囊导航 + 左下角 hero + 登录盒子（模态卡）。
  *
- * 主题适配：全站唯一真相来源 useTheme（7 套配色 × 明暗 × solid/glass）。
- *   - 3D 几何体面：渐变/描边/光晕全走主题 token（primary/accent/vermilion），
- *     换配色/明暗 0 编码即变色。
- *   - 背景光晕：与 AppShell::before 同款主题色相径向渐变，明暗自动切深浅。
- *   - 登录卡：data-surface="panel" + glass 材质 → 自动磨砂玻璃，继承全站手感。
+ * ## 这一版换掉了什么
+ * 上一版是分屏式：左边一个 three.js 立方体（六面刻 pytest 用法）+ 右边实色登录卡。
+ * 立方体三件套（`components/login/*`）连同 `globals.css` 里 `.login-*` 那一整段、
+ * `three` / `@types/three` 两个依赖一并删除，基线 §6.4 的「登录页 3D 例外」随之销项。
  *
- * 约束规避：玻璃面祖先禁用 transform（新建 backdrop root 使模糊采样空背景闪白）。
- *   3D 几何体沉淀在 .login-stage 独立子树（绝对定位、z-index 垫底），
- *   与 .login-card 物理隔离——几何体的 transform 不会成为玻璃卡的祖先合成层。
+ * ## 三条约束，改这页之前先读
+ *
+ * 1. **这页跟明暗、不跟配色与材质**。全站有 8 套配色 × 明暗 × solid/glass
+ *    （`lib/themes.ts`），门面只吃其中**明暗**这一维：浅色档 `#f0f0ee` 底 + `#EDEDED`
+ *    胶囊 + 深蓝强调，深色档 `#101011` 底 + `#1c1c1e` 胶囊 + 浅蓝强调。
+ *    颜色仍全是写死的字面量（不读 `--background` 之类的 token），换 8 套配色或切
+ *    solid/glass 必须画出**完全相同**的一帧 —— `_verify_landing.mjs` ⑤ 两头都钉着：
+ *    配色/材质轴必须逐字节相同，明暗轴必须**不同**（否则那个开关是假的）。
+ *
+ *    明暗走的是全站同一个开关（`useTheme().setMode` → `localStorage.theme` +
+ *    `html.dark`），不是本页私有 state：登录前挑的档要能一路带进登录后的界面，
+ *    否则一进 Topbar 就变回去，那个开关就成了只在门面生效的装饰。
+ *    渲染一律用 Tailwind 的 `dark:` 变体（`darkMode: "class"`）而**不**读 `mode`
+ *    状态：`layout.tsx` 的防闪脚本在首帧之前就把 `.dark` 加好了，走 CSS 就没有
+ *    "先亮一下再变暗"；读 React 状态就一定会闪，因为 `useTheme` 的 `mode` 要等挂载。
+ *
+ * 2. **文案与数字一律来自 `components/landing/content.ts`**，不许直接写在 JSX 里。
+ *    那边钉着出处（含跨语言核对后端内置函数注册表条数），理由是本仓在这个页面上栽过一次：
+ *    立方体六面刻的六条 pytest 用法里有三条平台压根没有，看了十几轮没看出来。
+ *
+ * 3. **视频只是背景，字的可读性不许赌视频放到哪一帧**。视频之上压一层与底色同色的
+ *    双向渐变（左侧 + 底部），左下角 hero 那一块因此始终接近纯底色，右上方仍是干净的
+ *    视频。深色档额外多压一层满幅的暗色遮罩 —— 源视频是白棚拍摄，不压这一层的话深色页面
+ *    上会糊一大块亮灰。导航胶囊与登录盒子自己都是不透明的，不依赖这层遮罩。
+ *    `prefers-reduced-motion` 下视频**暂停并回到第一帧**——既是尊重设置，也让 UI
+ *    取证脚本能拿到逐帧一致的截图（否则每次跑门禁背景都不一样，没法比）。
+ *
+ * ## 与参照稿差的两个色号（浅色档唯一的两处偏离，别"改回去"）
+ * 参照稿的副文案是 `text-gray-400`、强调色是 `blue-500`。在 `#f0f0ee` 上量出来：
+ * gray-400 只有 **2.22:1**、blue-500 **3.22:1**、白字压 blue-500 **3.68:1** ——
+ * 三个都低于本仓自己的门禁阈值（`_verify_contrast.mjs` 的 `MIN_RATIO = 4.5`）。
+ * 往深调：gray-600 **6.62:1**；蓝字用 **blue-700 5.87:1**（blue-600 只有 4.53:1，
+ * 过线但只剩 0.03 余量，而 11.5px 的徽标条恰好是全页最小的字，余量该更宽不该更窄；
+ * 试过加厚遮罩来挣余量 —— 三个数字一点没变，因为 hero 那块背景**已经**等于纯底色了，
+ * 4.53 是这个色号自己的上限，不是遮罩不够）。填充态用 bg-blue-600 + 白字 **5.17:1**，
+ * 悬停 bg-blue-700 **6.70:1**。**边框**仍留 blue-400/500：那是 UI 边界不是文字，
+ * 3:1 就够（WCAG 1.4.11），边框太深会把这套克制的观感压重。
+ *
+ * 深色档（`#101011` 底 / `#18181b` 盒子）同样先算后用：gray-400 **7.49:1**、
+ * blue-400 **7.48:1**、gray-50 **18.2:1**；填充按钮**不跟着变浅**，仍是 bg-blue-600 +
+ * 白字（5.17:1）—— 换成 blue-500 白字只有 3.68:1，深色档反而更差。
+ * 输入框边框两档都用 `gray-500`：压白 **4.83:1**、压 `#18181b` **3.67:1**，
+ * 一个色号同时满足两档的 3:1（WCAG 1.4.11 对输入框这类可交互控件的边界要求）。
+ * 以上每个数都由 `_verify_landing.mjs` ②③ 从**真实渲染像素**上明暗各重新量一遍钉住。
  */
-/** 小立方体：浮岛用。
- *  原来的浮岛是单个 .login-face，无论舞台怎么转都是一张纸片——正面看是方块、
- *  侧面看是一条线，把中心立方体好不容易撑起来的体积感又拉平了。这里补全六面，
- *  translateZ 恒取边长一半，顶/底面带定向打光。 */
-function MiniCube({ size, variant }: { size: number; variant?: "accent" | "vermilion" }) {
-  const half = size / 2;
-  // 不加圆角：六个面各自圆角后，相邻两面的圆角在轮廓上留出缺口，看着像两片错开的
-  // 圆角瓷砖而不是一个立方体（中心大立方体就是直角，所以读得干净）。
-  const face = `login-face${variant ? ` login-face--${variant}` : ""}`;
-  // 左右两面挂 --side 压暗一档：小立方体六面同色，不分明暗就只是块折纸。
-  const side = `${face} login-face--side`;
+
+/**
+ * 背景视频与首帧 poster，两个都在 `public/landing/` 里**随仓库发布**。
+ *
+ * **别改回外链。** 这一版原本挂的是 `d8j0ntlcm91z4.cloudfront.net/...mp4`
+ * （AI 生成视频服务的用户目录直链，也就是这段素材的出处），原注释写着
+ * 「外链 CDN，取不到时页面退化成纯底色，版式不受影响」——那句话把**日常状态**
+ * 当成了降级路径：这台机器的浏览器直连 CloudFront 拿到的是
+ * `net::ERR_CONNECTION_CLOSED` → `readyState=0 / networkState=3 / videoWidth=0`
+ * → `MEDIA_ELEMENT_ERROR: Format error`，于是门面右侧两栏**长期是一片空底色**，
+ * 报障原话是「首页 3d 怎么没有了」。同一条 URL 用 curl 拿得到 206（走系统代理），
+ * 浏览器直连拿不到，所以「本机能下载」证明不了「页面能播」——判据必须取
+ * `<video>` 自己的状态机，见 `_verify_landing.mjs` ⑨。
+ *
+ * §6.4 v3 点名门面就是「全屏背景视频」，所以修法不是去掉视频、也不是恢复已销项的
+ * 立方体（3D 禁令现在全站无例外），而是把这个元素从「外链、在本网络必失败」换成
+ * 「同源、离线可用」。代价是仓库里多 2.7 MB 二进制，换来的是首屏不赌网络。
+ *
+ * poster 取的是**第一帧**（不是中间某帧）：播放从 0 开始，同画面才不跳；
+ * 它还兜住"视频还没解码完"和"环境不支持该编码"两种情况——那两种下页面仍有画面。
+ */
+const VIDEO_SRC = "/landing/hero.mp4";
+const VIDEO_POSTER = "/landing/hero-poster.jpg";
+
+/**
+ * 左下角那块的遮罩：左→右 + 下→上 两道同色渐变叠加。
+ *
+ * 用两道而不是一道对角渐变：hero 钉在左下角，两道正交渐变的交叠区正好是那一块，
+ * 而对角渐变会把右上角也压掉一截（视频最该露出来的地方）。
+ *
+ * **这几个停止点已经足够，别再往厚调**。量过：hero 那一块的实际背景亮度已经等于纯
+ * `#f0f0ee`（标题量出来 15.7:1，纯底色理论值 15.5:1），也就是说遮罩在那里事实上已经
+ * 不透明了，视频哪一帧都影响不到字。曾把中间停止点从 26%/30% 推到 32%/36% 想给
+ * 徽标条多挣点对比度余量 —— 三个数字**一点没变**，只是白挡掉更多视频。
+ * 徽标条余量薄是**色号自己的上限**（blue-600 压 `#f0f0ee` 顶多 4.53:1），
+ * 修法在色号那边（已改用 blue-700），不在这里。
+ */
+const SCRIM_LIGHT = [
+  "linear-gradient(to top, rgba(240,240,238,0.94) 0%, rgba(240,240,238,0.55) 26%, rgba(240,240,238,0) 52%)",
+  "linear-gradient(to right, rgba(240,240,238,0.95) 0%, rgba(240,240,238,0.60) 30%, rgba(240,240,238,0) 62%)",
+].join(", ");
+
+/**
+ * 深色档遮罩。前两道与浅色档同构（只换颜色），**第三道是满幅平铺的**：
+ * 源视频是白棚拍摄的机械手，整体亮度接近 `#f5f5f5`；深色页面上不压这一层，
+ * 右上角会是一大块亮灰，读起来像"深色主题没做完"。压 0.62 之后那块落在 `#5a5a5a`
+ * 一带 —— 仍看得出是背景影像，但不再抢眼。
+ * 三层叠加后 hero 那个角的有效不透明度 ≈ 0.999，与浅色档一样等于纯底色。
+ */
+const SCRIM_DARK = [
+  "linear-gradient(to top, rgba(16,16,17,0.96) 0%, rgba(16,16,17,0.60) 26%, rgba(16,16,17,0) 52%)",
+  "linear-gradient(to right, rgba(16,16,17,0.96) 0%, rgba(16,16,17,0.65) 30%, rgba(16,16,17,0) 62%)",
+  "linear-gradient(rgba(16,16,17,0.62), rgba(16,16,17,0.62))",
+].join(", ");
+
+/** 两个胶囊 + 明暗开关同色。刻意不透明——导航的可读性不依赖背景遮罩。 */
+const PILL = "bg-[#EDEDED] dark:bg-[#1c1c1e]";
+
+/** 输入框：一个边框色号同时满足两档的 3:1（见文件头）。 */
+const FIELD =
+  "w-full rounded-lg border border-gray-500 bg-white px-3.5 py-2.5 text-[13px] text-gray-900 outline-none transition-colors focus:border-blue-600 focus:ring-1 focus:ring-blue-600 dark:bg-[#111113] dark:text-gray-100 dark:focus:border-blue-400 dark:focus:ring-blue-400";
+
+/**
+ * 品牌标记的取色。
+ * 参照稿写死 `fill="rgb(84,84,84)"`，这里改走 `currentColor` + 两档色类 ——
+ * 深色档得跟着变，写死的话在 `#1c1c1e` 胶囊上只剩 1.6:1，等于看不见。
+ * 标记本身在 `components/brand/Mark.tsx`（侧栏品牌头用的是同一个，见 §5.38），
+ * 那边一个色号都不写：这一页是写死色号的固定板，侧栏要跟 8 套配色，收进组件必错一边。
+ */
+const LOGO_COLOR = "text-[#545454] dark:text-[#bebebe]";
+
+/** 尾随箭头。父级 `group` 悬停时右移 2px——四处复用，别各写一份。 */
+function Arrow() {
   return (
-    <>
-      <div className={face} style={{ transform: `translateZ(${half}px)` }} />
-      <div className={face} style={{ transform: `rotateY(180deg) translateZ(${half}px)` }} />
-      <div className={side} style={{ transform: `rotateY(90deg) translateZ(${half}px)` }} />
-      <div className={side} style={{ transform: `rotateY(-90deg) translateZ(${half}px)` }} />
-      <div className={`${face} login-face--up`} style={{ transform: `rotateX(90deg) translateZ(${half}px)` }} />
-      <div className={`${face} login-face--down`} style={{ transform: `rotateX(-90deg) translateZ(${half}px)` }} />
-    </>
+    <span aria-hidden className="inline-block transition-transform duration-200 group-hover:translate-x-0.5">
+      →
+    </span>
   );
 }
+
+/** 盒子内可聚焦元素的选择器，Tab 环用。 */
+const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), a[href]';
 
 export default function LoginPage() {
   const router = useRouter();
   const { login, token, ready, hydrate } = useAuth();
-  // 不预填凭据：登录页对未认证访问者公开，预填等于把账号密码摆在门口。
+  const { setMode } = useTheme();
+
+  // 不预填凭据：本页对未认证访问者公开，预填等于把账号密码摆在门口
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
-  // 登录页独立于 (main) 布局，需要自己触发会话恢复，否则 ready 永远为 false
+  /** 登录盒子是否打开。关着时 hero 只有 CTA，参照稿的静止版式保持原样。 */
+  const [boxOpen, setBoxOpen] = useState(false);
+  /**
+   * 登录后要去的落点。
+   * `(main)` 的会话守卫把未登录访问弹回本页时**不带 `?next=`**（见那边的
+   * `router.replace("/login")`），所以导航链接不真的跳走——就地记下落点，登录后再 push。
+   * 这样不必为了带回跳而去改守卫。
+   */
+  const [next, setNext] = useState<string | null>(null);
+
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const userRef = useRef<HTMLInputElement>(null);
+  const ctaRef = useRef<HTMLButtonElement>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
+
+  // 本页独立于 (main) 布局，需要自己触发会话恢复，否则 ready 永远为 false
   useEffect(() => {
     hydrate();
   }, [hydrate]);
@@ -62,38 +188,94 @@ export default function LoginPage() {
     if (ready && token) router.replace("/dashboard");
   }, [ready, token, router]);
 
-  // 主题切换器状态（复用全站 useTheme）
-  const { scheme, toggle, setScheme, setMaterial, schemes, isDark, isGlass } =
-    useTheme();
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  const paletteRef = useRef<HTMLDivElement>(null);
-
+  /**
+   * 减少动态效果：暂停视频并回到第一帧。
+   *
+   * **必须挂 `play` 事件，不能只在挂载时 pause 一次**——这是个竞态：`autoPlay` 是等
+   * 缓冲够了才真正起播的，比 effect 晚。只 pause 一次的话，pause 落在"还没起播"的
+   * 视频上（无效），随后浏览器照样把它播起来，于是这一档形同没做。
+   * 症状很隐蔽：页面看着正常，只有门禁"两次截图不一致"能抓到。
+   *
+   * **依赖数组必须带 `ready`**：`ready` 为 false 时组件走上面那条早退分支，压根没渲染
+   * `<video>`。依赖写 `[]` 的话这个 effect 就在那一次渲染上跑掉了（此时
+   * `videoRef.current` 是 null，直接早退），等 `ready` 翻成 true、视频真的挂上来时**它
+   * 不会再跑**。这条是门禁抓出来的：页面看着一切正常，只有"两次截图不一致"露了馅。
+   */
   useEffect(() => {
-    function onClick(e: MouseEvent) {
-      if (paletteRef.current && !paletteRef.current.contains(e.target as Node)) {
-        setPaletteOpen(false);
-      }
-    }
-    document.addEventListener("mousedown", onClick);
-    return () => document.removeEventListener("mousedown", onClick);
-  }, []);
+    const v = videoRef.current;
+    if (!v) return;
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
 
-  // 鼠标视差：微调舞台整体 rotateX/Y，几何体跟随（舞台在玻璃卡之外，安全）
-  const stageRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const handler = (e: MouseEvent) => {
-      const el = stageRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      const px = (e.clientX - rect.left) / rect.width - 0.5; // -0.5..0.5
-      const py = (e.clientY - rect.top) / rect.height - 0.5;
-      // 幅度给足（±13°/±19°）：视差是"这东西真有厚度"最直接的证据，
-      // 原来的 ±5°/±7° 几乎看不出在动。配 CSS 里 120ms 的过渡消抖。
-      el.style.transform = `rotateX(${(-py * 26).toFixed(2)}deg) rotateY(${(px * 38).toFixed(2)}deg)`;
+    // 这三个写成箭头 const 而不是 `function`：函数声明会被提升，TS 认为它可能在
+    // 上面那句 `if (!v) return` 之前就被调用，于是 `v` 在函数体里退回 `| null`（TS18047）
+    const halt = () => {
+      v.pause();
+      // readyState<1 时 currentTime 赋值不生效，等元数据到了再定一次
+      if (v.readyState >= 1) v.currentTime = 0;
+      else v.addEventListener("loadedmetadata", () => { v.currentTime = 0; }, { once: true });
     };
-    window.addEventListener("mousemove", handler);
-    return () => window.removeEventListener("mousemove", handler);
+    const apply = () => {
+      if (mq.matches) halt();
+      else {
+        void v.play().catch(() => {
+          // 浏览器仍可能拒绝自动播放（省电模式等）；背景静止不影响任何功能
+        });
+      }
+    };
+    /** 起播的那一刻再按一次——竞态就靠这条兜住。 */
+    const onPlay = () => {
+      if (mq.matches) halt();
+    };
+
+    apply();
+    v.addEventListener("play", onPlay);
+    mq.addEventListener("change", apply); // 系统设置可以在页面开着的时候改
+    return () => {
+      v.removeEventListener("play", onPlay);
+      mq.removeEventListener("change", apply);
+    };
+  }, [ready]);
+
+  /** 打开登录盒子并把焦点交给用户名框。CTA、徽标条、导航链接都走这里。 */
+  const openBox = useCallback((target: string | null) => {
+    setNext(target);
+    setBoxOpen(true);
+    // 等这一帧渲染出输入框再聚焦
+    requestAnimationFrame(() => userRef.current?.focus());
   }, []);
+
+  /** 关掉盒子并把焦点还给 CTA——键盘用户不该在 Esc 之后掉回 body。 */
+  const closeBox = useCallback(() => {
+    setBoxOpen(false);
+    setError("");
+    requestAnimationFrame(() => ctaRef.current?.focus());
+  }, []);
+
+  /**
+   * 模态该有的键盘行为：Esc 关闭 + Tab 在盒子里成环。
+   *
+   * 挂在盒子自己的 `onKeyDown` 上而不是 `document`：这页只有这一个模态，没有
+   * "两个 Esc 监听打架"的问题（那种情况得改 document 捕获阶段，见第三十七轮）。
+   */
+  const onBoxKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeBox();
+      return;
+    }
+    if (e.key !== "Tab") return;
+    const items = [...(boxRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])];
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    } else if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    }
+  };
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -101,291 +283,257 @@ export default function LoginPage() {
     setLoading(true);
     try {
       await login(username, password);
-      router.push("/dashboard");
+      router.push(next ?? "/dashboard");
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "登录失败");
+      // 别用 `err instanceof Error ? err.message : "登录失败"`：拦截器 reject 的是
+      // 后端响应体（对象），判 false 就只剩兜底那句"登录失败"——后端明明写了
+      // 「用户名或密码错误」/「账号已禁用」，一个字都到不了用户眼前。
+      setError(apiErrorMessage(err, "登录失败"));
     } finally {
       setLoading(false);
     }
   }
 
+  // 会话恢复期间给一块同底色的空板：别先闪一下门面再跳走
   if (!ready) {
-    return (
-      <div className="flex h-screen items-center justify-center text-small text-muted-foreground">
-        加载中…
-      </div>
-    );
+    return <div className="min-h-screen bg-[#f0f0ee] dark:bg-[#101011]" />;
   }
 
   return (
-    <div
-      data-app-shell
-      className="relative flex min-h-screen overflow-hidden bg-background"
-    >
-      {/* —— 背景光晕：主题色相径向渐变，明暗自动切 —— */}
-      <div className="login-aurora" aria-hidden />
+    <div data-landing className="relative min-h-screen overflow-hidden bg-[#f0f0ee] dark:bg-[#101011]">
+      {/* ——— 背景视频：铺满，等比裁切。src/poster 都是同源静态资源，见文件上方那段 ——— */}
+      <video
+        ref={videoRef}
+        data-landing-video
+        src={VIDEO_SRC}
+        poster={VIDEO_POSTER}
+        autoPlay
+        muted
+        loop
+        playsInline
+        aria-hidden
+        className="absolute inset-0 h-full w-full object-cover"
+      />
 
-      {/* —— 右上角主题切换器：明暗 + 配色 + 材质 —— */}
-      <div className="absolute right-4 top-4 z-30 flex items-center gap-1 sm:right-6 sm:top-6">
-        <div className="relative" ref={paletteRef}>
-          <button
-            aria-label="选择配色方案"
-            onClick={() => setPaletteOpen((v) => !v)}
-            className="rounded-md p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-          >
-            <Palette className="h-[18px] w-[18px]" />
-          </button>
-          {paletteOpen && scheme && (
-            <div
-              data-surface="overlay"
-              className="absolute right-0 top-full z-50 mt-2 w-56 overflow-hidden rounded-md border border-border bg-popover py-1.5"
-            >
-              <div className="px-3 py-1.5 text-caption font-medium uppercase tracking-wide text-muted-foreground">
-                配色方案
-              </div>
-              {schemes.map((s) => {
-                const active = s.key === scheme;
-                return (
-                  <button
-                    key={s.key}
-                    onClick={() => {
-                      setScheme(s.key);
-                      setPaletteOpen(false);
-                    }}
-                    className={cn(
-                      "flex w-full items-center gap-3 px-3 py-2 text-small transition-colors hover:bg-muted",
-                      active ? "text-foreground" : "text-muted-foreground",
-                    )}
-                  >
-                    <span
-                      className="relative h-5 w-5 shrink-0 overflow-hidden rounded-full border border-black/10"
-                      style={{
-                        background: `linear-gradient(135deg, hsl(${isDark ? s.swatch.dark : s.swatch.light}), hsl(${isDark ? s.swatch.dark : s.swatch.light}) 50%, hsl(${isDark ? s.tokens.dark.background : s.tokens.light.background}))`,
-                      }}
-                    >
-                      {s.defaultMaterial === "glass" && (
-                        <span className="absolute inset-x-0 bottom-0 top-1/2 bg-white/55 backdrop-blur-[1px]" />
-                      )}
-                    </span>
-                    <span className="flex-1 text-left">{s.name}</span>
-                    {active && <Check className="h-4 w-4 text-primary" />}
-                  </button>
-                );
-              })}
-              <div className="my-1.5 h-px bg-border" />
-              <button
-                onClick={() => setMaterial(isGlass ? "solid" : "glass")}
-                className={cn(
-                  "flex w-full items-center gap-3 px-3 py-2 text-small transition-colors hover:bg-muted",
-                  isGlass ? "text-foreground" : "text-muted-foreground",
-                )}
-              >
-                <Sparkles className="h-5 w-5 shrink-0" />
-                <span className="flex-1 text-left">磨砂玻璃</span>
-                {isGlass && <Check className="h-4 w-4 text-primary" />}
-              </button>
-            </div>
-          )}
-        </div>
+      {/* ——— 遮罩：左下角那一块压到接近纯底色，右上方留给视频 ———
+          两档各一层、用 opacity 交叉淡入，而不是在 style 里按状态选渐变：
+          `dark:` 变体走 CSS，首帧就是对的（读 React 状态会先亮一下再变暗）。 */}
+      <div data-landing-scrim aria-hidden className="absolute inset-0 z-[1]">
+        <div
+          className="absolute inset-0 transition-opacity duration-300 dark:opacity-0"
+          style={{ background: SCRIM_LIGHT }}
+        />
+        <div
+          data-landing-scrim-dark
+          className="absolute inset-0 opacity-0 transition-opacity duration-300 dark:opacity-100"
+          style={{ background: SCRIM_DARK }}
+        />
+      </div>
 
-        <button
-          aria-label="切换明暗"
-          onClick={toggle}
-          className="rounded-md p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+      <div className="relative z-10 flex min-h-screen flex-col">
+        {/* ============ 导航：居中三胶囊（标记 / 链接 / 明暗） ============ */}
+        <nav
+          data-landing-nav
+          className="flex items-center justify-center gap-2 px-4 pt-4 sm:gap-3 sm:px-8 sm:pt-6"
         >
-          {isDark ? (
-            <Sun className="h-[18px] w-[18px]" />
-          ) : (
-            <Moon className="h-[18px] w-[18px]" />
-          )}
-        </button>
-      </div>
+          <div
+            data-landing-mark
+            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full sm:h-11 sm:w-11 ${PILL}`}
+            title="ATP 自动化测试平台"
+          >
+            <Mark className={LOGO_COLOR} />
+          </div>
 
-      <div className="relative z-10 flex w-full items-center">
-        {/* ============ 左：3D 视觉叙事区（lg+ 显示） ============ */}
-        <div className="login-perspective relative hidden h-screen flex-1 items-center justify-center lg:flex">
-          <div ref={stageRef} className="login-stage relative h-full w-full">
-            {/* —— 底层柔环：慢转，纵深衬底 —— */}
-            <div
-              className="login-orb login-anim-ring"
-              style={{ width: 420, height: 420, left: "50%", top: "50%", marginLeft: -210, marginTop: -210 }}
-            >
-              <div
-                className="login-face rounded-full"
-                style={{
-                  transform: "rotateX(0deg)",
-                  background: `conic-gradient(from 0deg, hsl(var(--primary) / 0.0), hsl(var(--primary) / 0.5), hsl(var(--accent) / 0.0), hsl(var(--primary) / 0.45), hsl(var(--primary) / 0.0))`,
-                  boxShadow: "none",
-                  border: "none",
-                  opacity: 0.85,
+          <div className={`flex items-center gap-4 rounded-xl px-4 py-2.5 sm:gap-10 sm:px-8 sm:py-3 ${PILL}`}>
+            {NAV.map((item) => (
+              <a
+                key={item.path}
+                href={item.path}
+                // 未登录点进去会被守卫弹回来，所以就地唤起盒子、把落点记下
+                onClick={(e) => {
+                  e.preventDefault();
+                  openBox(item.path);
                 }}
-              />
-            </div>
-
-            {/* —— 中心立方体：自转 —— */}
-            <div
-              className="login-orb login-anim-spin"
-              style={{ width: 200, height: 200, left: "50%", top: "50%", marginLeft: -100, marginTop: -75 }}
-            >
-              {/* 六面：translateZ 恒为边长一半（200/2=100），少一分就散架、多一分就穿模。
-                  每面刻一个 pytest 里真实存在的用法。 */}
-              <div className="login-face" style={{ transform: "translateZ(100px)" }}>
-                <span className="login-face__label">assert</span>
-              </div>
-              <div className="login-face" style={{ transform: "rotateY(180deg) translateZ(100px)" }}>
-                <span className="login-face__label">conftest.py</span>
-              </div>
-              <div className="login-face login-face--accent" style={{ transform: "rotateY(90deg) translateZ(100px)" }}>
-                <span className="login-face__label">fixture</span>
-              </div>
-              <div className="login-face login-face--accent" style={{ transform: "rotateY(-90deg) translateZ(100px)" }}>
-                <span className="login-face__label">parametrize</span>
-              </div>
-              <div className="login-face login-face--vermilion login-face--up" style={{ transform: "rotateX(90deg) translateZ(100px)" }}>
-                <span className="login-face__label">-n auto</span>
-              </div>
-              <div className="login-face login-face--vermilion login-face--down" style={{ transform: "rotateX(-90deg) translateZ(100px)" }}>
-                <span className="login-face__label">--alluredir</span>
-              </div>
-            </div>
-
-            {/* —— 浮岛 A：左上小立方体，独立轨道 —— */}
-            <div
-              className="login-orb login-anim-a"
-              style={{ width: 70, height: 70, left: "26%", top: "32%" }}
-            >
-              <MiniCube size={70} variant="accent" />
-            </div>
-
-            {/* —— 浮岛 B：右下中立方体，独立轨道 —— */}
-            <div
-              className="login-orb login-anim-b"
-              style={{ width: 96, height: 96, left: "66%", top: "58%" }}
-            >
-              <MiniCube size={96} />
-            </div>
-
-            {/* —— 浮岛 C：左下小立方体，独立轨道。
-                 位置比原先上提左移：70%/34% 时它正压在「ATP 自动化测试平台」标题的
-                 起笔上，两者抢同一块视觉焦点。 —— */}
-            <div
-              className="login-orb login-anim-c"
-              style={{ width: 56, height: 56, left: "20%", top: "62%" }}
-            >
-              <MiniCube size={56} variant="vermilion" />
-            </div>
-
-            {/* —— 右上小点缀 —— */}
-            <div
-              className="login-orb login-anim-c"
-              style={{ width: 44, height: 44, left: "72%", top: "26%", animationDelay: "-4s" }}
-            >
-              <div className="login-face login-face--accent rounded-full" />
-            </div>
+                className="text-[12px] font-medium text-gray-700 transition-colors duration-200 hover:text-gray-900 dark:text-gray-300 dark:hover:text-white sm:text-[14px]"
+              >
+                {item.title}
+              </a>
+            ))}
           </div>
 
-          {/* —— 品牌叙事叠层（在 3D 之上，不参与 3D transform） —— */}
-          <div className="pointer-events-none absolute inset-x-0 bottom-24 px-16 text-center">
-            <div className="text-display font-semibold text-foreground">
-              ATP 自动化测试平台
-            </div>
-            <p className="mx-auto mt-3 max-w-md text-body text-muted-foreground">
-              用例最后都交给 pytest 跑：assert 就是断言，fixture、parametrize、多线程并发照旧能用，
-              报告直出 Allure。会写脚本的按 pytest 的写法来，不写脚本的在界面上点，跑的是同一套引擎。
+          {/* 明暗开关：全站同一个（写 localStorage.theme + html.dark），登录后继续生效。
+              图标画的是**点下去会变成的那一档**（浅色档显示月亮），所以两个图标都渲染、
+              由 CSS 决定谁露脸 —— 读 `mode` 状态会在挂载前空一帧。 */}
+          <button
+            type="button"
+            data-landing-theme-toggle
+            aria-label="切换明暗外观"
+            onClick={() =>
+              setMode(document.documentElement.classList.contains("dark") ? "light" : "dark")
+            }
+            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#545454] transition-colors hover:text-gray-900 dark:text-[#bebebe] dark:hover:text-white sm:h-11 sm:w-11 ${PILL}`}
+          >
+            <Moon className="h-[18px] w-[18px] dark:hidden" aria-hidden />
+            <Sun className="hidden h-[18px] w-[18px] dark:block" aria-hidden />
+          </button>
+        </nav>
+
+        {/* ============ hero：左下角，一列 320px ============ */}
+        <div className="flex flex-1 items-end px-6 pb-10 sm:px-12 sm:pb-16 md:px-20 lg:px-28 lg:pb-20">
+          <div data-landing-hero className="max-w-xs">
+            <a
+              href="/dashboard"
+              data-landing-badge
+              onClick={(e) => {
+                e.preventDefault();
+                openBox(null);
+              }}
+              className="group mb-3 inline-flex items-center gap-1.5 text-[11.5px] font-medium text-blue-700 transition-colors hover:text-blue-800 dark:text-blue-400 dark:hover:text-blue-300"
+            >
+              {BADGE}
+              <Arrow />
+            </a>
+
+            <h1
+              data-landing-headline
+              className="mb-3 text-[1.5rem] font-medium leading-[1.15] tracking-tight text-gray-900 dark:text-gray-50 sm:text-[1.75rem]"
+            >
+              {HEADLINE}
+            </h1>
+
+            <p data-landing-subtext className="mb-3 text-[13px] font-normal text-gray-600 dark:text-gray-400">
+              {SUBTEXT}
             </p>
-            <div className="mt-6 flex items-center justify-center gap-6 text-small text-muted-foreground">
-              <span className="flex items-center gap-1.5">
-                <span className="h-1.5 w-1.5 rounded-full bg-primary" /> assert 断言
-              </span>
-              <span className="flex items-center gap-1.5">
-                <span className="h-1.5 w-1.5 rounded-full bg-accent" /> fixture 夹具
-              </span>
-              <span className="flex items-center gap-1.5">
-                <span className="h-1.5 w-1.5 rounded-full bg-vermilion" /> Allure 报告
-              </span>
-            </div>
-          </div>
-        </div>
 
-        {/* ============ 右：磨砂玻璃登录卡 ============ */}
-        <div className="flex h-screen w-full flex-col items-center justify-center px-6 lg:w-[440px] lg:shrink-0">
-          <div className="login-card-in w-full max-w-sm">
-            {/* 品牌 —— 拂晓蓝实心方块 + 标题，AntD Pro 登录页锚点 */}
-            <div className="mb-8 flex flex-col items-center gap-3 text-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-lg bg-primary text-headline font-bold text-primary-foreground shadow-e2">
-                A
-              </div>
-              <div className="leading-tight">
-                <div className="text-headline font-semibold text-foreground">
-                  ATP 测试平台
-                </div>
-                <div className="mt-1 text-body text-muted-foreground">
-                  Pytest-native AutoTest Platform
-                </div>
-              </div>
-            </div>
-
-            <div data-surface="panel" className="rounded-lg border border-border p-8">
-              <h1 className="text-title text-foreground">登录</h1>
-              <p className="mt-1 text-body text-muted-foreground">
-                接口和 UI 用例，跑的都是 pytest
-              </p>
-
-              <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-                <div className="space-y-1.5">
-                  <label className="block text-small font-medium text-foreground">
-                    用户名
-                  </label>
-                  <Input
-                    type="text"
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    className="login-input h-9 w-full"
-                    autoComplete="username"
-                    required
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="block text-small font-medium text-foreground">
-                    密码
-                  </label>
-                  <Input
-                    type="password"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    className="login-input h-9 w-full"
-                    autoComplete="current-password"
-                    required
-                  />
-                </div>
-
-                {error && (
-                  <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-small text-destructive">
-                    {error}
-                  </div>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="h-9 w-full rounded-md bg-primary text-body text-primary-foreground shadow-e1 transition-colors hover:bg-primary/85 active:bg-primary disabled:pointer-events-none disabled:opacity-40"
-                >
-                  {loading ? "登录中…" : "登录"}
-                </button>
-              </form>
-
-              <p className="mt-6 text-center text-caption text-faint-foreground">
-                首次访问请联系管理员开通账号
-              </p>
-            </div>
-
-            <p className="mt-6 text-center text-caption text-muted-foreground">
-              © {new Date().getFullYear()} ATP · AutoTest Platform
-            </p>
+            <button
+              ref={ctaRef}
+              type="button"
+              data-landing-cta
+              onClick={() => openBox(null)}
+              className="group inline-flex items-center gap-2 rounded-full border border-blue-400 px-5 py-2.5 text-[13px] font-medium text-blue-700 transition-all duration-200 hover:border-blue-600 hover:bg-blue-600 hover:text-white dark:border-blue-500 dark:text-blue-400 dark:hover:border-blue-600 dark:hover:bg-blue-600 dark:hover:text-white"
+            >
+              {CTA_LABEL}
+              <Arrow />
+            </button>
           </div>
         </div>
       </div>
+
+      {/* ============ 登录盒子：模态卡 ============
+          压在版式之上而不是塞进 hero 那一列：hero 只有 320px 宽，表单挤进去会把
+          参照稿的静止版式撑变形；盒子浮起来则关掉之后一切原样。 */}
+      {boxOpen && (
+        <div
+          data-landing-box-backdrop
+          className="fixed inset-0 z-20 flex items-center justify-center bg-black/25 p-4 dark:bg-black/60"
+          // 点遮罩关闭；用 mousedown 而不是 click，免得"卡内按下、拖到遮罩上松手"也算点
+          onMouseDown={closeBox}
+        >
+          <div
+            ref={boxRef}
+            data-landing-box
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="landing-box-title"
+            onMouseDown={(e) => e.stopPropagation()}
+            onKeyDown={onBoxKeyDown}
+            className="relative w-full max-w-sm rounded-2xl border border-gray-300 bg-white p-6 shadow-2xl dark:border-white/10 dark:bg-[#18181b] sm:p-7"
+          >
+            <button
+              type="button"
+              onClick={closeBox}
+              aria-label="关闭登录框"
+              className="absolute right-3 top-3 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-white/10 dark:hover:text-white"
+            >
+              <X className="h-4 w-4" aria-hidden />
+            </button>
+
+            <div className="mb-5 flex items-center gap-2.5">
+              <span className={`flex h-9 w-9 items-center justify-center rounded-full ${PILL}`}>
+                <Mark className={LOGO_COLOR} />
+              </span>
+              <div>
+                <h2
+                  id="landing-box-title"
+                  data-landing-box-title
+                  className="text-[15px] font-medium tracking-tight text-gray-900 dark:text-gray-50"
+                >
+                  {FORM_TITLE}
+                </h2>
+                <p data-landing-box-hint className="text-[11.5px] text-gray-600 dark:text-gray-400">{FORM_HINT}</p>
+              </div>
+            </div>
+
+            <form data-landing-form onSubmit={handleSubmit} className="space-y-3">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="landing-username"
+                  data-landing-box-label
+                  className="block text-[11.5px] font-medium text-gray-600 dark:text-gray-400"
+                >
+                  用户名
+                </label>
+                <input
+                  id="landing-username"
+                  ref={userRef}
+                  type="text"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  autoComplete="username"
+                  required
+                  className={FIELD}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="landing-password"
+                  className="block text-[11.5px] font-medium text-gray-600 dark:text-gray-400"
+                >
+                  密码
+                </label>
+                <input
+                  id="landing-password"
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="current-password"
+                  required
+                  className={FIELD}
+                />
+              </div>
+
+              {error && (
+                <p
+                  role="alert"
+                  data-landing-error
+                  className="text-[11.5px] font-medium text-red-600 dark:text-red-400"
+                >
+                  {error}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="group mt-1 inline-flex w-full items-center justify-center gap-2 rounded-full border border-blue-600 bg-blue-600 px-5 py-2.5 text-[13px] font-medium text-white transition-all duration-200 hover:border-blue-700 hover:bg-blue-700 disabled:pointer-events-none disabled:opacity-50"
+              >
+                {loading ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    登录中
+                  </>
+                ) : (
+                  <>
+                    {CTA_LABEL}
+                    <Arrow />
+                  </>
+                )}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

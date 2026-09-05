@@ -77,47 +77,40 @@ async def exec_trend(
 ):
     """执行趋势：按天聚合最近 days 天的执行量与通过率（通过/已执行*100）。
 
-    SQLite/MySQL 通用：用 func.date(created_at) 取日期部分 group。
+    **按本地日历天分桶**，不用 `func.date(created_at)`：库里存的是 UTC，
+    而用户看的是本地日期。SQL 里按 UTC 取日期部分，会把凌晨 0~8 点（中国区）
+    的执行算到**前一天**的柱子上——夜里跑的批次第二天在趋势图上凭空消失。
+    时区换算交给 Python（DB 侧的 `CONVERT_TZ` / `datetime(...,'+8 hours')` 两种库写法不同，
+    不可移植），窗口最多 days 天、只取两列，量级可忽略。
     某天无执行记录则补 0 占位，前端折线不断点。
     """
     import datetime as _dt
 
-    today = _dt.date.today()
-    # 按天 group：取 date(created_at)
-    day_expr = func.date(ExecutionRecord.created_at).label("d")
+    today = _dt.datetime.now().astimezone()  # 带本机时区的"现在"
+    tz = today.tzinfo
+    start_local = _dt.datetime.combine(
+        today.date() - _dt.timedelta(days=days - 1), _dt.time.min, tzinfo=tz
+    )
     rows = await db.execute(
-        select(day_expr, func.count(ExecutionRecord.id))
-        .where(ExecutionRecord.created_at >= today - _dt.timedelta(days=days - 1))
-        .group_by(day_expr)
-        .order_by(day_expr)
+        select(ExecutionRecord.created_at, ExecutionRecord.status).where(
+            ExecutionRecord.created_at >= start_local.astimezone(_dt.timezone.utc)
+        )
     )
     by_date: dict[str, dict] = {}
-    for d, cnt in rows.all():
-        key = str(d)
-        by_date[key] = {"date": key, "exec_count": int(cnt or 0), "passed": 0}
-    # 取每天通过数
-    passed_rows = await db.execute(
-        select(
-            day_expr,
-            func.count(ExecutionRecord.id),
-        )
-        .where(
-            ExecutionRecord.created_at >= today - _dt.timedelta(days=days - 1),
-            ExecutionRecord.status == "passed",
-        )
-        .group_by(day_expr)
-    )
-    for d, cnt in passed_rows.all():
-        by_date[str(d)]["passed"] = int(cnt or 0)
+    for created_at, status in rows.all():
+        if created_at is None:
+            continue
+        key = created_at.astimezone(tz).date().isoformat()
+        item = by_date.setdefault(key, {"exec_count": 0, "passed": 0})
+        item["exec_count"] += 1
+        if status == "passed":
+            item["passed"] += 1
 
     # 补齐缺失天 0，并算通过率
     series = []
     for i in range(days):
-        day = today - _dt.timedelta(days=days - 1 - i)
-        key = day.isoformat()
-        item = by_date.get(
-            key, {"date": key, "exec_count": 0, "passed": 0}
-        )
+        day = today.date() - _dt.timedelta(days=days - 1 - i)
+        item = by_date.get(day.isoformat(), {"exec_count": 0, "passed": 0})
         ec = item["exec_count"]
         pr = round(item["passed"] / ec * 100, 1) if ec else 0.0
         series.append(

@@ -6,6 +6,9 @@
 GitHub 导入采用轻量方式：记录来源信息，尝试 git clone 到 install_path。
 真实 clone 需要环境有 git 且网络可达，失败时降级为仅登记（status=pending）。
 """
+from datetime import datetime, timezone
+
+import asyncio
 import io
 import os
 import re
@@ -16,7 +19,7 @@ import subprocess
 import zipfile
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, UploadFile
+from fastapi import APIRouter, Depends, File, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select
@@ -26,6 +29,7 @@ from app.api.v1.auth import get_current_user_dep
 from app.config import settings
 from app.core.exceptions import BadRequestError, NotFoundError
 from app.core.paths import safe_filename, safe_join
+from app.core.uploads import UploadTooLargeError, read_upload_limited
 from app.database import get_db
 from app.models.ai import Skill, SkillArtifact
 from app.models.system import User
@@ -183,6 +187,86 @@ def _apply_github_mirror(clone_url: str) -> str:
 _CLONE_TIMEOUT_SECONDS = 120
 
 
+# ls-remote 只取 ref→sha 的映射表，不传仓库内容，所以不该沿用 clone 的 120 秒。
+# 本机实测连不通 github.com 要 21 秒才失败，30 秒能让「慢」跑完、「不通」如实报错。
+_LS_REMOTE_TIMEOUT_SECONDS = 30
+
+# 检查更新的网络并发上限。一仓库一次探测，串行会把 N 个仓库的失败时间叠成 N×21 秒。
+_CHECK_CONCURRENCY = 4
+
+
+def _git_root(install_path: str | None) -> Path | None:
+    """从 install_path 往上找带 .git 的目录，边界不得走出 uploads/skills。
+
+    为什么要往上找：install_path 指向**清单所在目录**（skills.py 里那段注释讲了原因），
+    而 .git 在仓库根。库里两种形态都真实存在——``fund-guy-skill`` 的 install_path 就是
+    仓库根，``skills/github-web-testcase-generator`` 的 .git 在上一级。
+
+    边界判断照 skill_runtime._contract_dir 的形状：install_path 是库里的字符串，
+    不设边界等于让数据决定去哪个目录跑 git。
+    """
+    if not install_path:
+        return None
+    allowed = Path(SKILLS_DIR).resolve()
+    try:
+        root = Path(install_path).resolve()
+        root.relative_to(allowed)
+    except (ValueError, OSError):
+        # 跨盘符比较在 Windows 上抛 ValueError，那种路径本身就不是我们的技能目录
+        return None
+    for candidate in (root, *root.parents):
+        try:
+            candidate.relative_to(allowed)
+        except ValueError:
+            break
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _local_sha(repo_root: Path) -> str | None:
+    """本地已安装的 commit。取不到返回 None——判不出版本不是错误，是一种状态。"""
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo_root),
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    sha = done.stdout.decode("utf-8", errors="replace").strip()
+    return sha or None
+
+
+def _remote_sha(clone_url: str, ref: str = "HEAD") -> tuple[str | None, str | None]:
+    """探远端 commit，返回 (sha, 中文失败原因)。二者必有一个为 None。
+
+    必须走 _apply_github_mirror 与 _classify_clone_failure：导入那条路已经把
+    「镜像改写」和「把 git 的英文 stderr 翻成能照做的中文」做好了，检查更新
+    再写一套的结果就是同一个网络故障在两个入口给出两种说法。
+    """
+    fetch_url = _apply_github_mirror(clone_url)
+    try:
+        done = subprocess.run(
+            ["git", "ls-remote", fetch_url, ref],
+            check=True,
+            capture_output=True,
+            timeout=_LS_REMOTE_TIMEOUT_SECONDS,
+        )
+    except Exception as e:  # noqa: BLE001
+        return None, _classify_clone_failure(e, clone_url)
+    out = done.stdout.decode("utf-8", errors="replace").strip()
+    if not out:
+        # 命令成功但没有匹配的 ref：仓库存在、分支不对。这句必须与网络故障区分开，
+        # 否则用户会照着"配代理"的建议白折腾。
+        return None, f"远端没有 {ref} 这个引用，仓库可能改了默认分支"
+    # 输出形如 "<sha>\t<ref>"，多行时取第一行
+    return out.splitlines()[0].split()[0], None
+
+
+
 def _classify_clone_failure(exc: Exception, clone_url: str) -> str:
     """把 clone 失败归类成人能照着做下一步的说明。
 
@@ -286,6 +370,15 @@ async def list_skills(
                 "status": s.status,
                 "status_reason": s.status_reason,
                 "artifact_count": artifact_count or 0,
+                "commit_sha": s.commit_sha,
+                "remote_sha": s.remote_sha,
+                "last_checked_at": s.last_checked_at.isoformat() if s.last_checked_at else None,
+                # 现算而不是存字段：两个 sha 都在同一行里，派生它只需要一次比较，
+                # 存下来就得保证每次写 sha 都记得同步，迟早漏一处。
+                # 两个 sha 有任一为空就是"还判不出来"，绝不能当成"有新版本"去闪红点。
+                "update_available": bool(
+                    s.commit_sha and s.remote_sha and s.commit_sha != s.remote_sha
+                ),
                 "created_at": s.created_at.isoformat() if s.created_at else None,
             }
         )
@@ -358,6 +451,12 @@ async def import_from_github(
     # 这里如实全登记。
     manifests = _skill_manifests(install_path) if status == "installed" else []
     install_root = Path(install_path).resolve()
+    # 版本基线：此刻 install_path 就是 clone 下来的仓库根，.git 还在里面。
+    # 刚 clone 完等于刚跟远端对过账，所以 remote_sha 与 last_checked_at 一起写——
+    # 不写的话新导入的技能会显示成"从未检查"，用户会去点一次纯属多余的检查更新。
+    installed_sha = _local_sha(Path(install_path)) if status == "installed" else None
+    checked_at = datetime.now(timezone.utc) if installed_sha else None
+
     entries: list[dict] = []
     for manifest in manifests:
         manifest_name, manifest_description = _manifest_metadata(manifest)
@@ -392,6 +491,10 @@ async def import_from_github(
             )
             existing.status = status
             existing.status_reason = reason if status == "pending" else None
+            if installed_sha:
+                existing.commit_sha = installed_sha
+                existing.remote_sha = installed_sha
+                existing.last_checked_at = checked_at
             await db.flush()
             await db.refresh(existing)
             saved.append({"id": existing.id, "name": existing.name, "status": status})
@@ -404,6 +507,9 @@ async def import_from_github(
             description=payload.description or entry["description"],
             status=status,
             status_reason=reason if status == "pending" else None,
+            commit_sha=installed_sha,
+            remote_sha=installed_sha,
+            last_checked_at=checked_at,
         )
         db.add(skill)
         await db.flush()
@@ -456,7 +562,14 @@ async def import_local(
     # 这里尤其危险——install_path 会被 _force_rmtree 清空，越界就等于删仓库外的目录。
     upload_name = safe_filename(file.filename, fallback="skill")
     name = os.path.splitext(upload_name)[0] or "skill"
-    raw = await file.read()
+    try:
+        raw = await read_upload_limited(
+            file, settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+        )
+    except UploadTooLargeError as exc:
+        raise BadRequestError(
+            f"文件超过限制（最大 {settings.MAX_UPLOAD_SIZE_MB}MB）"
+        ) from exc
     if not raw:
         raise BadRequestError("文件为空")
 
@@ -497,6 +610,172 @@ async def import_local(
     await db.flush()
     await db.refresh(skill)
     return {"code": 200, "message": msg, "data": {"id": skill.id, "name": name}}
+
+
+class CheckUpdatesRequest(BaseModel):
+    # 缺省 = 检查所有 github 来源的技能
+    skill_ids: list[int] | None = None
+
+
+def _probe_repo(source_url: str, install_paths: list[str | None]) -> dict:
+    """探一个仓库：本地 sha + 远端 sha。**在线程里跑**，不碰数据库。
+
+    本地 sha 每次都重新读磁盘而不是信库里的 commit_sha：这个功能上线前导入的记录
+    commit_sha 是 NULL（用户库里两条正是如此），只信库里的值等于要求用户先把所有
+    技能重装一遍才能用上检查更新。顺带也能纠正"目录被外部换过"的情况。
+
+    install_paths 传整组：同仓库的多条记录里，只要有一条的路径还能定位到 .git 就够了
+    （其余可能已被手工删掉）。
+    """
+    root = None
+    for p in install_paths:
+        root = _git_root(p)
+        if root:
+            break
+
+    local = _local_sha(root) if root else None
+    remote, error = _remote_sha(source_url)
+
+    if local is None and error is None:
+        # 远端探到了、本地读不出来：这不是网络问题，别让它套用网络故障的建议。
+        error = "无法确定本地版本：安装目录里没有 .git（可能是手工放进去或被清理过），只能重装"
+    return {"local": local, "remote": remote, "error": error}
+
+
+@router.post("/check-updates")
+async def check_updates(
+    payload: CheckUpdatesRequest | None = None,
+    _: User = Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """检查远端是否有新版本。用 git ls-remote 比对 commit，不下载仓库内容。
+
+    只处理 github 来源：本地导入的记录 source_url 是 NULL，没有远端可比。
+
+    **按 source_url 分组，一个仓库只探一次网络。** 一个仓库可以产出多条 Skill 记录
+    （顶层一目录一技能是最常见的形态），逐条探测会把 N 条记录打成 N 次往返；本机
+    连不通 GitHub 时每次要 21 秒才失败，串行叠加能让这个接口挂上好几分钟。
+    """
+    wanted = (payload.skill_ids if payload else None) or []
+    query = select(Skill).where(Skill.source == "github", Skill.source_url.is_not(None))
+    if wanted:
+        query = query.where(Skill.id.in_(wanted))
+    rows = (await db.execute(query.order_by(Skill.id))).scalars().all()
+
+    # source_url -> 该仓库下的所有记录
+    groups: dict[str, list[Skill]] = {}
+    for s in rows:
+        groups.setdefault(s.source_url or "", []).append(s)
+
+    sem = asyncio.Semaphore(_CHECK_CONCURRENCY)
+
+    async def one(url: str, members: list[Skill]) -> tuple[str, dict]:
+        async with sem:
+            # git 是阻塞子进程，必须挪出事件循环，否则整个后端在探测期间不响应
+            probe = await asyncio.to_thread(
+                _probe_repo, url, [m.install_path for m in members]
+            )
+        return url, probe
+
+    probes = dict(await asyncio.gather(*(one(u, m) for u, m in groups.items())))
+
+    now = datetime.now(timezone.utc)
+    items: list[dict] = []
+    outdated = 0
+    failed = 0
+    for url, members in groups.items():
+        probe = probes[url]
+        local, remote, error = probe["local"], probe["remote"], probe["error"]
+        available = bool(local and remote and local != remote)
+        if error:
+            failed += 1
+        for s in members:
+            # 探到什么写什么：探测失败时保留上一次的结果，不要把已知信息擦成 NULL。
+            if local:
+                s.commit_sha = local
+            if remote:
+                s.remote_sha = remote
+                s.last_checked_at = now
+            if available:
+                outdated += 1
+            items.append(
+                {
+                    "id": s.id,
+                    "name": s.name,
+                    "source_url": url,
+                    "local_sha": local,
+                    "remote_sha": remote,
+                    "update_available": available,
+                    "checked_at": s.last_checked_at.isoformat() if s.last_checked_at else None,
+                    "error": error,
+                }
+            )
+
+    return {
+        "code": 200,
+        "message": "success",
+        "data": {
+            "checked": len(items),
+            "repos": len(groups),
+            "outdated": outdated,
+            "failed": failed,
+            "items": items,
+        },
+    }
+
+
+@router.post("/{skill_id}/update")
+async def update_skill(
+    skill_id: int,
+    _: User = Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新到远端最新版本：重新 clone 整个仓库并原子换入。
+
+    走 import_from_github 而不是 git pull：那条路已经把 staging → .backup →
+    os.replace 跑通了，而 git pull 在 --depth 1 的浅克隆上要先 --unshallow，
+    本地若被手工改过还会冲突——把一个已解决的问题换成两个新问题。
+
+    **副作用要如实报出来**：整目录替换意味着同仓库的其它技能记录也一起被重装，
+    做不到只换其中一个子目录。
+    """
+    skill = await db.get(Skill, skill_id)
+    if not skill:
+        raise NotFoundError("技能不存在")
+    if skill.source != "github" or not skill.source_url:
+        raise BadRequestError("本地导入的技能没有远端来源，无法更新；请重新用「本地导入」上传新版本")
+
+    before = skill.commit_sha
+    siblings = (
+        await db.execute(
+            select(Skill.name).where(
+                Skill.source_url == skill.source_url, Skill.id != skill.id
+            )
+        )
+    ).scalars().all()
+
+    result = await import_from_github(GithubImport(url=skill.source_url), _, db)
+    # 先 flush 再 refresh：refresh 是从事务里重读，未 flush 的改动会被它**覆盖回旧值**。
+    # 导入内部虽然自己 flush 过，但把这个前提留给被调方等于埋一颗雷。
+    await db.flush()
+    await db.refresh(skill)
+
+    return {
+        "code": 200,
+        "message": result.get("message") or "已更新",
+        "data": {
+            "id": skill.id,
+            "name": skill.name,
+            "from": before,
+            "to": skill.commit_sha,
+            "updated": bool(before and skill.commit_sha and before != skill.commit_sha),
+            # 同仓库被连带重装的其它技能，前端要把这句话摊给用户看
+            "also_reinstalled": list(siblings),
+            "status": skill.status,
+            "status_reason": skill.status_reason,
+        },
+    }
+
 
 
 @router.delete("/{skill_id}")
@@ -552,7 +831,12 @@ async def list_artifacts(
     _: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
 ):
-    """产物列表，可按技能/会话过滤。含技能名、来源（auto 为 Skill 运行自动生成）。"""
+    """产物列表，可按技能/会话过滤。含技能名、来源（auto 为 Skill 运行自动生成）。
+
+    `file_exists` 逐行 `os.path.exists`：删除确认框要据此决定还该不该问"源文件一起删吗"
+    ——文件本来就不在时问这句是句空话。产物库是人工浏览的小表（一屏几十行），
+    这点 stat 开销换的是确认框不说假话。
+    """
     stmt = select(SkillArtifact).order_by(SkillArtifact.id.desc())
     if skill_id is not None:
         stmt = stmt.where(SkillArtifact.skill_id == skill_id)
@@ -581,6 +865,7 @@ async def list_artifacts(
                 "size_bytes": a.size_bytes,
                 "content_type": a.content_type,
                 "generation_duration_ms": a.generation_duration_ms,
+                "file_exists": bool(a.file_path) and os.path.exists(a.file_path),
                 "source": (
                     "auto"
                     if a.session_id is not None or a.generation_duration_ms is not None
@@ -658,7 +943,14 @@ async def upload_artifact(
     # 覆盖会让两条产物记录指向同一个文件，先上传的那条下载下来是别人的内容）
     display_name = safe_filename(file.filename, fallback="artifact")
     file_path = safe_join(art_dir, f"art_{secrets.token_hex(4)}_{display_name}")
-    raw = await file.read()
+    try:
+        raw = await read_upload_limited(
+            file, settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+        )
+    except UploadTooLargeError as exc:
+        raise BadRequestError(
+            f"文件超过限制（最大 {settings.MAX_UPLOAD_SIZE_MB}MB）"
+        ) from exc
     with open(file_path, "wb") as f:
         f.write(raw)
 
@@ -697,16 +989,53 @@ async def download_artifact(
 @router.delete("/artifacts/{artifact_id}")
 async def delete_artifact(
     artifact_id: int,
+    delete_file: bool = Query(
+        True, description="是否连磁盘上的源文件一起删除；False 只删库里的记录"
+    ),
     _: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
 ):
+    """删除一条产物记录，`delete_file` 决定磁盘上的源文件是删还是留。
+
+    默认 `True` 是**刻意保持历史行为**（此前无条件删文件）：默认值只兜直接打接口的
+    老调用方，前端两个按钮各自显式传值，不靠默认值表达用户的选择。
+
+    返回三个事实位而不是只回一句"已删除"：`file_deleted` / `file_kept` / `file_missing`。
+    只回"已删除"时人分不清源文件是被留下了、还是本来就已经不在了——而这两种情况
+    下一步动作完全不同（去磁盘上找它 vs 别找了）。
+    删文件失败（占用中/权限）也如实回 `file_deleted=False`：记录已经删了，
+    谎报成删掉会让磁盘上留一份谁也不知道的孤儿文件。
+    """
     art = await db.get(SkillArtifact, artifact_id)
     if not art:
         raise NotFoundError("产物不存在")
-    if art.file_path and os.path.exists(art.file_path):
+
+    has_file = bool(art.file_path) and os.path.exists(art.file_path)
+    file_deleted = False
+    if delete_file and has_file:
         try:
             os.remove(art.file_path)
+            file_deleted = True
         except OSError:
+            # 记录照删（人要的是它从库里消失），但不谎报文件也删了
             pass
     await db.delete(art)
-    return {"code": 200, "message": "已删除", "data": {"id": artifact_id}}
+
+    if file_deleted:
+        message = "已删除产物记录与源文件"
+    elif not has_file:
+        message = "已删除产物记录（源文件此前已不在磁盘上）"
+    elif delete_file:
+        message = "已删除产物记录，但源文件删除失败（可能被占用或无权限）"
+    else:
+        message = "已删除产物记录，源文件保留在磁盘上"
+    return {
+        "code": 200,
+        "message": message,
+        "data": {
+            "id": artifact_id,
+            "file_deleted": file_deleted,
+            "file_kept": has_file and not file_deleted,
+            "file_missing": not has_file,
+        },
+    }

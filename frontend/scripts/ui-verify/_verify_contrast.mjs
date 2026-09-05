@@ -1,6 +1,6 @@
 /**
- * UI-12 对比度取证：次级文字（muted-foreground / 表头 th / eyebrow）与「合成后的
- * 真实底色」对比度是否 ≥ 4.5:1。实色（solid，§6 v2 默认档）与玻璃（glass）两档都测。
+ * UI-12 对比度取证：次级文字（muted-foreground / 表头 th / eyebrow / 侧栏导航行）与
+ * 「合成后的真实底色」对比度是否 ≥ 4.5:1。实色（solid，§6 v2 默认档）与玻璃（glass）两档都测。
  *
  * 为什么必须截图取样：玻璃面是 backdrop-filter 合成层，getComputedStyle 只能拿到
  * 半透明的 background-color，取不到模糊叠加后的真实底色。这里对每个候选文字元素
@@ -18,6 +18,8 @@ const URL = "http://localhost:3066";
 const API = "http://localhost:3088/api/v1";
 const OUT = "./shots_glass";
 const MIN_RATIO = 4.5;
+/** 字色解析不出来的样本（收尾时报出来并判红，见 measurePage 里的注释） */
+const unparsed = [];
 
 /**
  * 拿真 token：后端在跑时 401 会被 axios 拦截器重定向到 /login，
@@ -65,9 +67,25 @@ function contrast(a, b) {
   const lo = Math.min(la, lb);
   return (hi + 0.05) / (lo + 0.05);
 }
-/** "rgb(a) / rgba(...)" → [r,g,b,a] */
+/** "rgb() / rgba()" → [r,g,b,a]；也吃 `color(srgb r g b / a)`（0~1 浮点） */
 function parseColor(css) {
-  const m = String(css).match(/rgba?\(([^)]+)\)/);
+  const s = String(css);
+  /* Chromium 把 color-mix() 的计算值序列化成 `color(srgb 0.11 0.31 0.74)` 而不是 rgb()。
+     侧栏命中项的字色正是 color-mix 算出来的（§5.38，浅色压深 38% / 暗色提亮 28%），
+     只认 rgb() 的话这里返回 null，下游那句 `if (!fg) continue` 会把整个样本**静默丢掉** ——
+     门禁看着全绿，实际上全站唯一一处主色压主色淡底的组合从来没量过。 */
+  const srgb = s.match(/color\(\s*srgb\s+([^)]+)\)/i);
+  if (srgb) {
+    const p = srgb[1].split(/[\s/]+/).filter(Boolean).map(Number);
+    if (p.length < 3 || p.some((n) => Number.isNaN(n))) return null;
+    return [
+      Math.round(p[0] * 255),
+      Math.round(p[1] * 255),
+      Math.round(p[2] * 255),
+      p.length > 3 ? p[3] : 1,
+    ];
+  }
+  const m = s.match(/rgba?\(([^)]+)\)/);
   if (!m) return null;
   const parts = m[1].split(/[,\s/]+/).filter(Boolean).map(Number);
   return [parts[0], parts[1], parts[2], parts.length > 3 ? parts[3] : 1];
@@ -192,6 +210,20 @@ const COLLECT = () => {
   document
     .querySelectorAll("[class*='text-faint-foreground']")
     .forEach((el) => push(el, "faint-foreground"));
+
+  /* 侧栏导航行（§5.38 起纳入取样）。此前一直漏在外面：侧栏文字走的是 `[data-shell-deep]`
+     那套局部变量（`sidebar-deep-muted` 等），类名里没有 `text-muted-foreground`，
+     上面四条选择器一条都命中不了 —— 于是全站唯一一块深色反白的区域从来没量过。
+     本轮把命中态改成「主色淡染底 + 主色文字」，蓝字压蓝底正是最容易掉到 4.5 以下的组合，
+     必须进门禁。
+     命中态单独算一类：`perKind` 每类只取 4 个，混在一起会被十几个未命中行挤掉。
+     文字有时在行自己身上（抽屉档是直接文本节点）、有时在内层 `<span>`（图标轨/xl 档），
+     两个都试着 push —— `push()` 自己会把「有带文字的子元素」的那层滤掉，不会重复计。 */
+  document.querySelectorAll("[data-nav-item]").forEach((el) => {
+    const kind = el.hasAttribute("data-nav-item-active") ? "nav-active" : "nav-item";
+    push(el, kind);
+    el.querySelectorAll("span").forEach((s) => push(s, kind));
+  });
   return out;
 };
 
@@ -265,7 +297,12 @@ async function measurePage(browser, { theme, material, path, label, perKind = 4,
       const px = await analyzePng(page, shot.toString("base64"));
       if (!px) continue;
       const fg = parseColor(c.color);
-      if (!fg) continue;
+      if (!fg) {
+        // 认不出的字色不许静默跳过：跳过一个样本 = 少一条断言，而输出仍是全绿。
+        // 记下来，收尾时连同判定一起报（上面 color(srgb …) 那条就是这么补上的）。
+        unparsed.push({ page: label, theme, material, kind: c.kind, color: c.color, text: c.text });
+        continue;
+      }
       const { bg, bgN, textCluster } = splitFgBg(px.top, fg);
       const fgOnBg = composite(fg, bg);
       rows.push({
@@ -334,6 +371,7 @@ async function measurePage(browser, { theme, material, path, label, perKind = 4,
     measuredAt: new Date().toISOString(),
     samples: all.length,
     gatedSamples: gated.length,
+    unparsed,
     failures: failed,
     worstGated: gated.length
       ? gated.reduce((a, b) => (a.ratio <= b.ratio ? a : b))
@@ -342,6 +380,13 @@ async function measurePage(browser, { theme, material, path, label, perKind = 4,
   };
   writeFileSync(`${OUT}/ui12-contrast.json`, JSON.stringify(report, null, 2));
   console.log(`\n产物：${OUT}/ui12-contrast.json`);
+
+  if (unparsed.length) {
+    console.log(`\n✗ ${unparsed.length} 个样本的字色解析不出来（这些行等于没量）：`);
+    for (const u of unparsed.slice(0, 8)) {
+      console.log(`   ${u.theme}/${u.material}/${u.page} ${u.kind} color=${u.color} "${u.text}"`);
+    }
+  }
 
   if (!gated.length) {
     console.log("未取到可判定样本（页面是否加载成功？）");
@@ -352,7 +397,7 @@ async function measurePage(browser, { theme, material, path, label, perKind = 4,
       ? `全部通过，最低 ${report.worstGated.ratio}:1（${report.worstGated.theme}/${report.worstGated.material}/${report.worstGated.page} ${report.worstGated.kind}）`
       : `${failed.length} 项低于 ${MIN_RATIO}:1`,
   );
-  process.exit(failed.length === 0 ? 0 : 1);
+  process.exit(failed.length === 0 && unparsed.length === 0 ? 0 : 1);
 })().catch((e) => {
   console.error("ERR", e.message);
   process.exit(1);

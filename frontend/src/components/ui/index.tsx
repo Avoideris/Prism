@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Search as SearchIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -243,15 +244,6 @@ export function Card({
   );
 }
 
-/** 区块分隔 —— 无背景、仅上下发丝线，用于 Minimal 的 section 切分。 */
-export function DividerBlock({ children }: { children: React.ReactNode }) {
-  return (
-    <div className="border-y border-border">
-      <div className="py-6">{children}</div>
-    </div>
-  );
-}
-
 /** 状态徽章 C9 —— macOS 药丸：rounded-full + 状态色圆点 + 低饱和底，替代方形 tag。
  *  running 仍走朱砂生命色：圆点保留脉冲（既是状态色又显"活着"），其余状态圆点静止。
  *  底色降到 /8 tint，药丸在密集表格里不抢列宽。 */
@@ -265,6 +257,9 @@ export function StatusBadge({ status }: { status: string }) {
     已完成: "bg-success/8 text-success",
     failed: "bg-destructive/8 text-destructive",
     失败: "bg-destructive/8 text-destructive",
+    // error = 跑挂了（非断言失败），与 failed 分色：notify 那边同样是 ⚠️ vs ❌
+    error: "bg-warning/8 text-warning",
+    错误: "bg-warning/8 text-warning",
     running: "bg-vermilion/8 text-vermilion",
     运行中: "bg-vermilion/8 text-vermilion",
     processing: "bg-vermilion/8 text-vermilion",
@@ -284,6 +279,8 @@ export function StatusBadge({ status }: { status: string }) {
     已完成: "bg-success",
     failed: "bg-destructive",
     失败: "bg-destructive",
+    error: "bg-warning",
+    错误: "bg-warning",
     running: "bg-vermilion",
     运行中: "bg-vermilion",
     processing: "bg-vermilion",
@@ -299,6 +296,10 @@ export function StatusBadge({ status }: { status: string }) {
     installed: "已安装",
     completed: "已完成",
     failed: "失败",
+    // error 此前没进这张表：`labels[status] ?? status` 会把它原样渲染成英文 `error`，
+    // 而且落到灰色兜底色上——一个跑挂了的执行显示成中性灰，语言和严重度一起错。
+    // 执行记录的状态枚举是 pending / running / passed / failed / error（见后端模型注释）。
+    error: "错误",
     running: "运行中",
     processing: "处理中",
     pending: "待完成",
@@ -685,6 +686,7 @@ export function Modal({
   children,
   footer,
   width = "max-w-lg",
+  fill = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -692,24 +694,51 @@ export function Modal({
   children: React.ReactNode;
   footer?: React.ReactNode;
   width?: string;
+  /**
+   * 正文改成纵向 flex：让唯一的子元素能**跟着弹窗一起变矮**（自己带滚动区的面板用）。
+   *
+   * 为什么不是让子元素写 `h-full`：弹窗本体是 `max-h` + 高度 auto，也就是"高度由内容决定"，
+   * 于是子元素的 `height:100%` 按 CSS 规则退化成 auto —— 实测面板在矮视口下仍是天然高度
+   * 625px，把正文顶出 46px 的第二个滚动条（`_verify_builtins_panel.mjs` 量过）。
+   * 正文变成 flex 容器后，子元素靠 flex-shrink 收到正文的实际高度，不依赖百分比解析。
+   *
+   * 默认关：正文里若有固定高度的东西（Monaco 之类），`flex` 下会被压扁而不是溢出滚动。
+   */
+  fill?: boolean;
 }) {
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!open) return;
-    const onEsc = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      // 弹窗套弹窗时，两层的监听都挂在 document 上、同一阶段触发，一次 Esc 会关掉两层
+      // ——外层那些没保存的编辑跟着没了。判据取"文档顺序里的最后一个面板"：所有面板
+      // 同为 z-50，等 z-index 下正是后出现的那个盖在上面，所以这条规则跟**看到的**
+      // 层序是同一个（stopPropagation 治不了这种同节点同阶段的两个监听）。
+      const panels = document.querySelectorAll("[data-modal-panel]");
+      if (panels.length && panels[panels.length - 1] !== panelRef.current) return;
+      onClose();
+    };
     document.addEventListener("keydown", onEsc);
     return () => document.removeEventListener("keydown", onEsc);
   }, [open, onClose]);
 
   if (!open || !mounted) return null;
-  return (
+  // 挂到 body 上，不留在声明处：`position:fixed` 会被祖先的 `overflow:hidden` 裁掉，
+  // 而玻璃档下 `[data-surface="overlay"]` 带 `backdrop-filter`——它会给 fixed 后代
+  // 新建包含块，于是嵌套的弹窗按外层面板定位，直接被裁进面板里。主题选择器全都挂在
+  // html 上（`data-material` / `.dark`），portal 到 body 不影响取色。
+  return createPortal(
     <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4">
       <div
         className="absolute inset-0 bg-foreground/25 transition-opacity"
         onClick={onClose}
       />
       <div
+        ref={panelRef}
+        data-modal-panel
         data-surface="overlay"
         role="dialog"
         aria-modal="true"
@@ -729,7 +758,12 @@ export function Modal({
             ✕
           </button>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-5">
+        <div
+          className={cn(
+            "min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-5",
+            fill && "flex flex-col"
+          )}
+        >
           {children}
         </div>
         {footer && (
@@ -738,7 +772,8 @@ export function Modal({
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
 

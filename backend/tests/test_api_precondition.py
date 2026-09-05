@@ -130,6 +130,8 @@ def test_step_sends_api_asset_query_params(monkeypatch):
     class FakeResp:
         status_code = 200
         headers: dict = {}
+        # 空 cookie jar：runner 会读 resp.cookies（cookie 来源的提取器靠它），真 httpx 响应必有
+        cookies: dict = {}
 
         def json(self):
             return {}
@@ -156,3 +158,58 @@ def test_step_sends_api_asset_query_params(monkeypatch):
 
     assert seen.get("params") == {"page": "1"}, "接口资产的 query 参数必须真正下发"
     assert seen["url"] == "http://x/s"
+
+
+# ==================== 沙箱数据通道：非 ASCII 与 print ====================
+# 以下几条**故意真起子进程**（上面那些都打桩了沙箱）。这个 Bug 只存在于父子进程之间的
+# 编码协商上，任何打桩都会把它掩掉：中文 Windows 上管道 stdin 的编码是 gbk +
+# surrogateescape，父进程写的 UTF-8 字节被解成孤立代理项，脚本里有一个汉字就死在
+# compile() 上，传进去的中文变量值则静默变成一串问号。
+
+
+def test_python_sandbox_takes_non_ascii_script():
+    """脚本里有汉字（哪怕只在注释里）也要能跑。
+
+    本仓的界面、变量名、备注全是中文，这条不成立等于 Python 前置脚本对本仓不可用。
+    """
+    from app.runner.precondition import run_pre_python
+
+    res = run_pre_python("# 取一个订单号\nset_var('订单号', '中文值')", {})
+
+    assert res["ok"], res
+    assert res["variables"]["订单号"] == "中文值", f"值坏了：{res['variables']}"
+
+
+def test_python_sandbox_passes_non_ascii_variables_in_and_out():
+    """传进去的中文变量值必须原样可读——这条坏掉时脚本照样"成功"，最难发现。"""
+    from app.runner.precondition import run_pre_python
+
+    res = run_pre_python("set_var('out', variables['in'] + '后缀')", {"in": "中文入参"})
+
+    assert res["ok"], res
+    assert res["variables"]["out"] == "中文入参后缀", f"入参被改写了：{res['variables']}"
+
+
+def test_python_sandbox_error_message_keeps_chinese():
+    """报错原文也要能读：诊断信息坏了就等于没有诊断信息。"""
+    from app.runner.precondition import run_pre_python
+
+    res = run_pre_python("raise RuntimeError('准备数据失败')", {})
+
+    assert res["ok"] is False
+    assert res["error"] == "RuntimeError: 准备数据失败", res["error"]
+
+
+def test_python_sandbox_print_does_not_break_the_json_channel():
+    """print 在内置白名单里（调试全靠它），但它和回传 JSON 共用 stdout。
+
+    不把它接走，一个 print 就让父进程报"子进程输出解析失败"——跟 print 毫无关系。
+    """
+    from app.runner.precondition import run_pre_python
+
+    res = run_pre_python("print('调试输出'); set_var('k', '1')", {})
+
+    assert res["ok"], res
+    assert res["variables"]["k"] == "1"
+    assert res["output"] == "调试输出\n", f"print 的内容没被收上来：{res.get('output')!r}"
+

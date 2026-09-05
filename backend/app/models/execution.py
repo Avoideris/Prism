@@ -1,9 +1,11 @@
-"""测试执行模型：执行记录、报告、性能测试、通知配置、CI 触发。"""
+"""测试执行模型：执行记录、报告、性能测试、通知配置、CI 触发、定时任务。"""
+from datetime import datetime
+
 from sqlalchemy import Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
-from app.models.mixins import IDMixin, TimestampMixin
+from app.models.mixins import IDMixin, TimestampMixin, UTCDateTime
 
 
 class ExecutionRecord(IDMixin, TimestampMixin, Base):
@@ -26,13 +28,26 @@ class ExecutionRecord(IDMixin, TimestampMixin, Base):
     duration_ms: Mapped[int] = mapped_column(Integer, default=0)
     triggered_by: Mapped[str] = mapped_column(String(32), default="manual")  # manual / ci / schedule
     logs: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # HTML 报告（§3.14）。存的是**可直接访问的 URL**（形如 /html-reports/record-1/report.html），
+    # 不是磁盘路径——前端拿到就能开，不用自己拼前缀。老库由 main._heal_missing_columns 补列。
+    report_html: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # 报告来源：xhtml = 真 pytest-xhtml 产物；builtin = 平台自绘兜底页（这次没经 pytest）。
+    # 必须区分：两者观感相近，不标注用户会把自绘页当 pytest 的产物读。
+    report_html_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # 计划期提示（JSON 数组）：参数化展开条数、数据集截断、装载了几个接口夹具。
+    # **必须落库**：这些提示原先只在 /execution/run 的即时响应里，可人看一次失败执行
+    # 最常见的姿态是事后点开那条记录（含铃铛深链），一进来提示就没了——而"装载了几个
+    # 夹具"恰恰是把"夹具没装载"和"装载了但没生效"分开的唯一线索。老库由
+    # main._heal_missing_columns 补列。
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class TestReport(IDMixin, TimestampMixin, Base):
-    """测试报告（Allure）。"""
+    """测试报告（Allure / pytest-xhtml / JSON 摘要）。"""
     __tablename__ = "test_reports"
 
     record_id: Mapped[int] = mapped_column(ForeignKey("execution_records.id", ondelete="CASCADE"), index=True)
+    # json / allure / xhtml（pytest-xhtml 产物）/ builtin（平台自绘兜底页）
     report_type: Mapped[str] = mapped_column(String(16), default="allure")
     report_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON
@@ -79,6 +94,10 @@ class PerfResult(IDMixin, TimestampMixin, Base):
     avg_rt_ms: Mapped[int] = mapped_column(Integer, default=0)
     tps: Mapped[int] = mapped_column(Integer, default=0)
     error_rate: Mapped[float] = mapped_column(Float, default=0.0)  # 百分比（0~100），与 metrics 内 error_rate 一致
+    # 刻意**不**建 PerfPlan.results 关系：那需要 lazy="selectin" 才能在 async 下级联删除
+    # （否则删计划时懒加载炸 MissingGreenlet），而计划列表 `select(PerfPlan)` 会因此把
+    # 每个计划的所有结果 JSON 一起拉出来。删计划时由 perf.delete_plan 显式清这张表，
+    # 与 project_purge 的做法一致；ondelete 在 SQLite 上是死的（没开 foreign_keys pragma）。
 
 
 class NotifyConfig(IDMixin, TimestampMixin, Base):
@@ -102,3 +121,50 @@ class CiTrigger(IDMixin, TimestampMixin, Base):
     target_type: Mapped[str] = mapped_column(String(16), default="suite")
     target_id: Mapped[int] = mapped_column(Integer)
     enabled: Mapped[int] = mapped_column(Integer, default=1)
+
+
+class ScheduleTask(IDMixin, TimestampMixin, Base):
+    """定时任务：按随机时间重复执行用例/套件。
+
+    为何不用 cron 表达式：需求是「随机范围」而 cron 只能表达确定时刻。两种模式共用一张表：
+    ``interval`` 用 min/max_minutes，``daily`` 用 daily_time + jitter_max_minutes，两组字段互不干扰。
+    拆两张表会把「同一个定时任务换个调度方式」变成删了重建，而目标/浏览器/环境那几列是共用的。
+    """
+    __tablename__ = "schedule_tasks"
+
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(128))
+
+    # —— 调度语义 ——
+    # interval：下次 = now + random(min_minutes, max_minutes)
+    # daily：下次 = 今/明日 daily_time + random(0, jitter_max_minutes)
+    mode: Mapped[str] = mapped_column(String(16), default="interval")
+    min_minutes: Mapped[int] = mapped_column(Integer, default=30)
+    max_minutes: Mapped[int] = mapped_column(Integer, default=60)
+    # 本地声明时间 "HH:mm"（服务器时区）。存字符串而不存分钟数：页面上填的就是这个形状，
+    # 转成分钟数存会让「库里到底约定的是几点」靠反推，跳时区时无法自查。
+    daily_time: Mapped[str] = mapped_column(String(5), default="02:00")
+    jitter_max_minutes: Mapped[int] = mapped_column(Integer, default=30)
+
+    # —— 执行目标（二选一，与 CiTrigger 同一心智模型）——
+    # cases：case_ids 生效；suite：suite_id 生效。
+    target_type: Mapped[str] = mapped_column(String(16), default="cases")
+    case_ids: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON 整数数组
+    suite_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    env_id: Mapped[int | None] = mapped_column(ForeignKey("environments.id"), nullable=True)
+
+    # —— 浏览器（多选，每个各跑一遍）——
+    # JSON 字符串数组，元素取值 edge / chrome / none（none = 不启动本地浏览器，走无头 chromium）。
+    # 存数组而不是三个布尔列：执行侧要的是「按勾选顺序依次跑」，布尔列抽不出顺序。
+    browsers: Mapped[str] = mapped_column(Text, default='["none"]')
+    workers: Mapped[int] = mapped_column(Integer, default=1)
+    enabled: Mapped[int] = mapped_column(Integer, default=1)
+
+    # —— 调度状态（由调度循环回写）——
+    # next_run_at 建索引：调度循环每轮都按它 + enabled 抓到期任务。
+    next_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True, index=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    # 不建外键：执行记录可以被删（DELETE /execution/records/{id}），而定时任务不应跟着消失。
+    last_record_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

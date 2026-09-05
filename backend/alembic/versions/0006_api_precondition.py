@@ -18,6 +18,8 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
+from app.migration_guard import add_missing_columns
+
 
 revision: str = "0006_api_precondition"
 down_revision: Union[str, None] = "0005_case_postcond"
@@ -26,13 +28,16 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    with op.batch_alter_table("apis", schema=None) as batch_op:
-        batch_op.add_column(sa.Column("pre_language", sa.String(length=16), nullable=True))
-        batch_op.add_column(sa.Column("pre_script", sa.Text(), nullable=True))
+    add_missing_columns(
+        "apis",
+        sa.Column("pre_language", sa.String(length=16), nullable=True),
+        sa.Column("pre_script", sa.Text(), nullable=True),
         # JSON 数组字符串，仅记录依赖不自动安装
-        batch_op.add_column(sa.Column("pre_dependencies", sa.Text(), nullable=True))
+        sa.Column("pre_dependencies", sa.Text(), nullable=True),
+    )
 
-    # pre_language 对存量行补默认（与模型 default=python 对齐），避免 NOT NULL 语义残留
+    # pre_language 对存量行补默认（与模型 default=python 对齐），避免 NOT NULL 语义残留。
+    # 不加判据：重跑一次得到的还是同一个值。
     op.execute("UPDATE apis SET pre_language = 'python' WHERE pre_language IS NULL")
 
 

@@ -1,27 +1,24 @@
 /**
  * P1 验收的 DOM 断言（UI-10 大屏感 / C8 ButtonGroup / 嵌套玻璃治理 / 浮层无 transform）。
  * 需先起 `npm run dev`（3066），然后 `node _verify_p1.mjs`。
+ *
+ * 登录态走 _auth.mjs 的真登录：原先写死假 token，后端一起就 401 → 跳登录页，
+ * 五条断言全挂（指标卡 0 张 / 无分档按钮 / StatusBadge 找不到），排查时极易误判成 UI 回退。
  */
 import { chromium } from "playwright-core";
+import { realToken, seedScript } from "./_auth.mjs";
 
 const URL = "http://localhost:3066";
 
-const auth = `(function(){try{
-  localStorage.setItem('atp_token','fake-dev-token');
-  localStorage.setItem('atp_user',JSON.stringify({id:1,username:'admin',nickname:'Admin',roles:[],permissions:['*']}));
-}catch(e){}})();`;
-
 (async () => {
+  const token = await realToken();
   const browser = await chromium.launch();
   let fail = 0;
   const bad = (m) => { console.log("  ✗", m); fail++; };
   const ok = (m) => console.log("  ✓", m);
 
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-  await ctx.addInitScript(
-    auth +
-      `localStorage.setItem('material','glass');localStorage.setItem('material-touched','1');`,
-  );
+  await ctx.addInitScript(seedScript({ token, material: "glass" }));
 
   // 拦截后端 API，回灌一张带状态行的执行记录表，让 StatusBadge 真实渲染（后端下载时页面全空态）。
 
@@ -33,8 +30,11 @@ const auth = `(function(){try{
     await p.waitForTimeout(1500);
 
     const r = await p.evaluate(() => {
+      // 指标卡 = 带海拔的面 + 内含 tnum 等宽数字（`components/ui/index.tsx` 的 StatCard）。
+      // 原先按 `[data-stat], .text-[32px], svg` 认卡，两处都过期了：指标字号早从 32px
+      // 调到 28px，且只有带同比的卡才有趋势 svg —— 4 张真卡只数到 2 张，报的是假回退。
       const cards = [...document.querySelectorAll("[data-surface='panel'][data-lift]")]
-        .filter((el) => el.querySelector("[data-stat], .text-\\[32px\\], svg"));
+        .filter((el) => el.querySelector(".tnum"));
       const nums = [...document.querySelectorAll(".tnum")]
         .map((el) => parseFloat(getComputedStyle(el).fontSize))
         .filter((n) => !Number.isNaN(n));
@@ -91,10 +91,7 @@ const auth = `(function(){try{
   // —— C9 StatusBadge 药丸化：拦 API 回一张 passed 行，量圆角 + 查圆点 ——
   {
     const c = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-    await c.addInitScript(
-      auth +
-        `localStorage.setItem('material','glass');localStorage.setItem('material-touched','1');`,
-    );
+    await c.addInitScript(seedScript({ token, material: "glass" }));
     await c.route("**/api/v1/execution/records", (route) =>
       route.fulfill({
         status: 200,

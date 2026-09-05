@@ -11,6 +11,7 @@ import asyncio
 from app.api.v1.ai import (
     LLM_PROVIDER_PRESETS,
     ProviderMatchIn,
+    _MATCH_CANDIDATES,
     match_provider,
     match_provider_by_input,
 )
@@ -85,6 +86,36 @@ def test_every_preset_declares_both_shape_fields():
     for p in LLM_PROVIDER_PRESETS:
         assert p.get("auth_header"), p["value"]
         assert p.get("api_format"), p["value"]
+
+
+def test_non_matchable_presets_stay_out_of_the_candidate_set():
+    """`matchable=False` 的预设不得参与反查——否则新增一条就会削弱已有匹配。
+
+    2026-08-19 加的 claude_compatible / ccswitch_proxy 都是 x-api-key + v1/messages
+    形态。若它们进了候选集，上面两条"单标识唯一命中"用例的 `len(hits) == 1` 立刻不成立，
+    只填 `x-api-key` 会从"认出 claude"退化成兜底——而兜底会把 protocol 判成 openai，
+    用户拿 Anthropic 的 Key 去打 `/chat/completions`，报错停在 404/400 上，
+    完全看不出是反查退化导致的。
+    """
+    values = {p["value"] for p in _MATCH_CANDIDATES}
+    assert "custom" not in values
+    assert "claude_compatible" not in values
+    assert "ccswitch_proxy" not in values
+    assert "claude" in values and "openai" in values
+
+
+def test_ccswitch_proxy_localhost_does_not_hijack_ollama():
+    """cc-switch 代理的 127.0.0.1 不参与域名命中，本地 Ollama 仍按 Ollama 认。
+
+    两条预设都指向本机，一旦 ccswitch_proxy 进了候选集，`_host_of` 拿 host 比对时
+    `localhost` 与 `127.0.0.1` 虽不相等，但任何一方端口/子域写法变化都可能互相命中，
+    而两者 protocol 一个是 anthropic 一个是 openai，判错就是整条调用分支走错。
+    """
+    m = match_provider_by_input(base_url="http://localhost:11434/v1")
+    assert m["value"] == "ollama" and m["protocol"] == "openai"
+
+    proxy = match_provider_by_input(base_url="http://127.0.0.1:15721")
+    assert proxy["value"] == "custom", "127.0.0.1 没有可识别指纹，应老实兜底而不是猜"
 
 
 def test_endpoint_forwards_all_four_inputs():

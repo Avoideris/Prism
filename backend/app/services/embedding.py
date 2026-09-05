@@ -1,21 +1,151 @@
 """轻量文本嵌入服务。
 
-设计目标：在无外部 API / 无重型依赖的环境下也能提供语义检索能力。策略：
-1. 默认 local-hash + n-gram 词袋的确定性嵌入，零依赖、可离线。
-2. 若配置了 OpenAI key 且 model 以 "text-embedding" 开头，走真实 OpenAI embeddings API
-   （httpx 同步调用，按 kb.embedding_model 派发）。
+两条向量化通道：
+1. `local-hash`：n-gram 词袋 + 符号哈希的确定性嵌入，256 维、零依赖、可离线。
+2. **绑定到某条大模型配置**的远端 embeddings 接口（OpenAI 兼容 `POST {base_url}/embeddings`），
+   base_url / api_key 全部取自库里那条 LLMConfig，见 `app.services.knowledge.resolve_kb_provider`。
 
-向量统一为固定维度 float 列表，便于存 JSON 到 SQLite。
-注意：同一知识库的 chunk 与 query 必须用同一 model，否则维度不匹配 cosine 返 0。
+远端失败**不再静默回退 local-hash**。旧实现回退过：表面上"向量化成功"，实际库里混进了
+256 维的本地向量，而查询侧一旦用回远端（1536 维），`cosine_similarity` 因长度不等直接返 0 —
+检索永远零命中，且没有任何一处报错。所以这里改成抛 `EmbeddingError`，让调用方把文档标 failed、
+把原因显式回给用户。
+
+向量统一为定长 float 列表，JSON 存 SQLite。**同一知识库的 chunk 与 query 必须同模型同维度**，
+换模型必须重新向量化（见 `POST /knowledge/bases/{id}/revectorize`）。
 """
 from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass
+
+from app.core.httpclient import trust_env_for
+
+# 单次远端请求最多塞多少条文本：OpenAI 兼容接口普遍支持 input 数组，
+# 但整包过大容易触发网关的 body 上限，切成小批更稳。
+_REMOTE_BATCH = 32
+_REMOTE_TIMEOUT = 60
+
+LOCAL_MODEL = "local-hash"
+
+
+class EmbeddingError(RuntimeError):
+    """向量化失败（远端不可用、返回体不合规、维度不一致等）。
+
+    刻意是"响亮的失败"：调用方必须据此把文档标 failed 或拒绝这次检索，
+    绝不能兜成 local-hash —— 混维度的索引是静默零命中，事后极难定位。
+    """
+
+
+@dataclass(frozen=True)
+class EmbeddingProvider:
+    """一次向量化用到的完整参数。`kind="local"` 时其余字段无意义。"""
+
+    kind: str  # "local" | "remote"
+    model: str
+    base_url: str = ""
+    api_key: str = ""
+    label: str = ""  # 给用户看的来源名，如 "HYB GLM 5.2 · text-embedding-3-small"
+
+    @property
+    def tag(self) -> str:
+        """写进 KBChunk.embedding_model 的来源指纹。
+
+        远端带上 base_url 主机：同名模型换了网关，向量空间就不是一个，必须算"变了"。
+        """
+        if self.kind == "local":
+            return LOCAL_MODEL
+        host = ""
+        if self.base_url:
+            from urllib.parse import urlparse
+
+            host = (urlparse(self.base_url).hostname or "").lower()
+        return f"remote:{host}:{self.model}"
+
+
+def local_provider() -> EmbeddingProvider:
+    return EmbeddingProvider(kind="local", model=LOCAL_MODEL, label="内置 local-hash")
+
+
+def _embed_remote_batch(provider: EmbeddingProvider, texts: list[str]) -> list[list[float]]:
+    """调一次 OpenAI 兼容 embeddings 接口，按 index 还原顺序。"""
+    import httpx
+
+    headers = {"Content-Type": "application/json"}
+    if provider.api_key:
+        headers["Authorization"] = f"Bearer {provider.api_key}"
+    try:
+        # trust_env：本机/内网网关（Ollama、vLLM、one-api、LM Studio）必须绕开系统代理，
+        # 否则 Windows 的注册表代理会把 127.0.0.1 一起代走，用户只看到一个不指向任何
+        # 东西的 502。详见 app/core/httpclient.py。
+        with httpx.Client(
+            timeout=_REMOTE_TIMEOUT, trust_env=trust_env_for(provider.base_url)
+        ) as client:
+            resp = client.post(
+                f"{provider.base_url.rstrip('/')}/embeddings",
+                headers=headers,
+                json={"input": texts, "model": provider.model},
+            )
+        # 不用 raise_for_status()：它只写状态码与 URL，把响应体丢了 —— 而中转网关真正的
+        # 原因全在响应体里（`no available channels ... model=bge-m3`、`invalid_auth`）。
+        # 丢了它，向量化失败在页面上就只是一个 "HTTPStatusError: Client error '401'"。
+        if resp.status_code >= 400:
+            detail = " ".join(resp.text.split())[:400]
+            raise EmbeddingError(
+                f"embeddings 接口返回 HTTP {resp.status_code}"
+                + (f"：{detail}" if detail else "")
+            )
+        payload = resp.json()
+    except EmbeddingError:
+        raise
+    except Exception as exc:  # noqa: BLE001  httpx 的异常族很杂，统一收成可读原因
+        raise EmbeddingError(f"{type(exc).__name__}: {exc}") from exc
+
+    rows = payload.get("data")
+    if not isinstance(rows, list) or len(rows) != len(texts):
+        raise EmbeddingError(
+            f"embeddings 接口返回 {len(rows) if isinstance(rows, list) else '非数组'} 条，"
+            f"与请求的 {len(texts)} 条不符"
+        )
+    # 返回顺序不保证与请求一致，OpenAI 规范用 index 标序；缺 index 时退回原序。
+    ordered = sorted(rows, key=lambda r: r.get("index", 0) if isinstance(r, dict) else 0)
+    out: list[list[float]] = []
+    for row in ordered:
+        vec = row.get("embedding") if isinstance(row, dict) else None
+        if not isinstance(vec, list) or not vec:
+            raise EmbeddingError("embeddings 接口返回了空向量")
+        try:
+            out.append([float(x) for x in vec])
+        except (TypeError, ValueError) as exc:
+            raise EmbeddingError(f"embeddings 接口返回的向量不是数值数组：{exc}") from exc
+    return out
+
+
+def embed_batch(provider: EmbeddingProvider, texts: list[str]) -> list[list[float]]:
+    """按 provider 批量向量化。远端失败抛 EmbeddingError，绝不回退本地。"""
+    if not texts:
+        return []
+    if provider.kind == "local":
+        return [embed_text(t, model=LOCAL_MODEL) for t in texts]
+
+    if not provider.base_url:
+        raise EmbeddingError("这条大模型配置没有 base_url，无法调用 embeddings 接口")
+    vectors: list[list[float]] = []
+    for start in range(0, len(texts), _REMOTE_BATCH):
+        vectors.extend(_embed_remote_batch(provider, texts[start : start + _REMOTE_BATCH]))
+    dims = {len(v) for v in vectors}
+    if len(dims) > 1:
+        # 同一模型同一次任务里维度都不一致，说明网关在混发不同模型：宁可整批失败。
+        raise EmbeddingError(f"同一批文本返回了多种维度 {sorted(dims)}，向量空间不一致")
+    return vectors
 
 
 def _is_remote_embedding_model(model: str) -> bool:
-    """是否走真实 OpenAI Embeddings API（需 settings.OPENAI_API_KEY 配置）。"""
+    """是否走真实 OpenAI Embeddings API（需 settings.OPENAI_API_KEY 配置）。
+
+    仅为兼容"没绑大模型配置、但在 .env 里配了 OPENAI_API_KEY"的老用法保留。
+    新链路请用 EmbeddingProvider + embed_batch。
+    """
     from app.config import settings
 
     return bool(
@@ -38,7 +168,12 @@ def _embed_openai(text: str, model: str) -> list[float]:
         json={"input": text, "model": model},
         timeout=30,
     )
-    resp.raise_for_status()
+    # 同 `_embed_remote_batch`：带上响应体，别让真因停在一个只有状态码的异常名上
+    if resp.status_code >= 400:
+        detail = " ".join(resp.text.split())[:400]
+        raise EmbeddingError(
+            f"embeddings 接口返回 HTTP {resp.status_code}" + (f"：{detail}" if detail else "")
+        )
     data = resp.json().get("data") or []
     return list(data[0].get("embedding", [])) if data else []
 

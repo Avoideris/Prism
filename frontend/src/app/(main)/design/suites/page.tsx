@@ -31,6 +31,7 @@ import {
   useSuiteCases,
   useCases,
   useEnvironments,
+  useDefaultEnv,
   createSuite,
   updateSuite,
   deleteSuite,
@@ -61,7 +62,8 @@ export default function SuitesPage() {
   const [saving, setSaving] = useState(false);
 
   const [running, setRunning] = useState(false);
-  const [envId, setEnvId] = useState<number | null>(null);
+  // 默认选第一个环境：默认「不指定环境」时没有 base_url，接口的相对路径拼不出完整地址。
+  const [envId, setEnvId] = useDefaultEnv(activeProject, envs);
   const [result, setResult] = useState<{
     status: string;
     total: number;
@@ -163,6 +165,7 @@ export default function SuitesPage() {
               onChange={(e) => {
                 setProjectId(Number(e.target.value));
                 setActiveSuiteId(null);
+                setEnvId(null);
               }}
             >
               {projects?.map((p) => (

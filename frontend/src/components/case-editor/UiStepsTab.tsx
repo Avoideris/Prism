@@ -1,11 +1,33 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronUp, Copy, Plus, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronUp, Copy, Loader2, Plus, Trash2, Wand2 } from "lucide-react";
 import { Button, Card, EmptyState, Input, Select } from "@/components/ui";
+import { BuiltinsButton } from "@/components/builtins/BuiltinsButton";
 import { useElementPages } from "@/lib/hooks";
 import api from "@/lib/api";
 import { UI_ACTIONS, type UiStep } from "./types";
+
+/**
+ * 步骤内联选择器的类型。顺序就是下拉顺序，xpath 在首位因为手写选择器的场景里它占绝大多数。
+ *
+ * 必须与后端 ui_runner._build_locator 的分支同步：这里多列一个它不认的类型，会默默
+ * 落进 css 兜底分支，症状是「选了却恒不命中」——placeholder 就真踩过这个坑。
+ */
+const STEP_SELECTOR_TYPES = [
+  "xpath",
+  "css",
+  "id",
+  "name",
+  "text",
+  "placeholder",
+  "role",
+  "label",
+  "test_id",
+  "title",
+  "alt",
+  "playwright",
+];
 
 interface FlatElement {
   id: number;
@@ -18,10 +40,16 @@ export function UiStepsTab({
   value,
   onChange,
   projectId,
+  refreshToken = 0,
+  recorder,
 }: {
   value: UiStep[];
   onChange: (v: UiStep[]) => void;
   projectId: number;
+  /** 变化即重拉元素列表：重新解析录制脚本会新增元素，不重拉的话元素下拉是空的。 */
+  refreshToken?: number;
+  /** 该用例带录制脚本时提供，用于「按脚本重新生成步骤」。 */
+  recorder?: { onReparse: () => void; busy: boolean; disabledReason?: string };
 }) {
   const { data: pages } = useElementPages(projectId);
   const [elements, setElements] = useState<FlatElement[]>([]);
@@ -58,7 +86,7 @@ export function UiStepsTab({
     return () => {
       cancelled = true;
     };
-  }, [pages]);
+  }, [pages, refreshToken]);
 
   const elementById = useMemo(
     () => new Map(elements.map((element) => [element.id, element])),
@@ -67,6 +95,25 @@ export function UiStepsTab({
 
   function update(index: number, patch: Partial<UiStep>) {
     onChange(value.map((step, current) => (current === index ? { ...step, ...patch } : step)));
+  }
+
+  /**
+   * 各步骤值输入框最后一次失焦时的选区，按步骤下标存。
+   *
+   * 为什么是 onBlur 而不是 ref：`components/ui` 的 `Input` 不是 forwardRef（React 18.3
+   * 下 ref 传不进去），而且弹窗一开就把焦点抢走，那时再读 `selectionStart` 已经是 null。
+   * 点 fx 会先触发输入框的 blur，时序正好——这里存下来的就是用户离开时的光标位置。
+   */
+  const [caret, setCaret] = useState<Record<number, [number, number]>>({});
+
+  /** 把写法插到该步骤值的光标处（没记录过光标就追加到末尾）。 */
+  function insertAt(index: number, usage: string) {
+    const current = value[index]?.value ?? "";
+    const [start, end] = caret[index] ?? [current.length, current.length];
+    update(index, { value: current.slice(0, start) + usage + current.slice(end) });
+    // 插完把光标记到写法之后：连点两次 fx 才会一个接一个插，而不是第二个把第一个盖掉。
+    const next = start + usage.length;
+    setCaret((prev) => ({ ...prev, [index]: [next, next] }));
   }
 
   function add() {
@@ -96,6 +143,20 @@ export function UiStepsTab({
     onChange(value.filter((_, current) => current !== index));
   }
 
+  // 「按脚本重新生成」在页签顶部和空状态各出现一次：用户发现「步骤是空的」正是在空状态上，
+  // 那里给不出入口就只能重录一遍。
+  const reparseButton = recorder ? (
+    <Button
+      variant="default"
+      onClick={recorder.onReparse}
+      disabled={recorder.busy || !!recorder.disabledReason}
+      title={recorder.disabledReason || "用「录制脚本」页签里的脚本重新生成步骤（覆盖现有步骤）"}
+    >
+      {recorder.busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Wand2 className="h-4 w-4" />}
+      按录制脚本生成步骤
+    </Button>
+  ) : null;
+
   return (
     <div className="space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -105,17 +166,33 @@ export function UiStepsTab({
             操作与 Playwright expect 断言统一按步骤编排；元素步骤直接引用元素管理定位器。
           </p>
         </div>
-        <Button onClick={add}>
-          <Plus className="h-4 w-4" /> 添加步骤
-        </Button>
+        <div className="flex items-center gap-2">
+          {reparseButton}
+          <Button onClick={add}>
+            <Plus className="h-4 w-4" /> 添加步骤
+          </Button>
+        </div>
       </div>
 
+      {recorder?.disabledReason ? (
+        <p className="text-small text-warning">{recorder.disabledReason}</p>
+      ) : null}
+
       {value.length === 0 ? (
-        <EmptyState title="还没有 UI 步骤" action={<Button onClick={add}>添加第一个步骤</Button>} />
+        <EmptyState
+          title={recorder ? "还没有 UI 步骤 —— 该用例有录制脚本，可直接按脚本生成" : "还没有 UI 步骤"}
+          action={
+            <div className="flex items-center gap-2">
+              {reparseButton}
+              <Button onClick={add}>添加第一个步骤</Button>
+            </div>
+          }
+        />
       ) : (
         <div className="space-y-2.5">
           {value.map((step, index) => {
             const meta = UI_ACTIONS.find((action) => action.value === step.action) ?? UI_ACTIONS[0];
+            const showElement = meta.needsElement || !!meta.optionalElement;
             const element = step.element_id ? elementById.get(step.element_id) : undefined;
             const selectedPageId = step.page_id ?? element?.pageId ?? null;
             const pageElements = elements.filter((item) => item.pageId === selectedPageId);
@@ -172,9 +249,16 @@ export function UiStepsTab({
                         value={step.action}
                         onChange={(event) => {
                           const nextMeta = UI_ACTIONS.find((action) => action.value === event.target.value);
+                          const nextKeepsElement =
+                            !!nextMeta?.needsElement || !!nextMeta?.optionalElement;
                           update(index, {
                             action: event.target.value,
-                            ...(nextMeta?.needsElement ? {} : { page_id: null, element_id: null }),
+                            // 换到用不上元素的动作时清掉引用，免得留下看不见却仍会保存的脏值
+                            ...(nextKeepsElement ? {} : { page_id: null, element_id: null }),
+                            // 目标状态是下拉（勾选/取消勾选），沿用上一个动作的自由文本会落在两个选项之外
+                            ...(nextMeta?.valueOptions && !nextMeta.valueOptions.some((o) => o.value === step.value)
+                              ? { value: nextMeta.valueOptions[0].value }
+                              : {}),
                           });
                         }}
                       >
@@ -184,10 +268,12 @@ export function UiStepsTab({
                       </Select>
                     </div>
 
-                    {meta.needsElement ? (
+                    {showElement ? (
                       <>
                         <div>
-                          <label className="mb-1.5 block text-small text-muted-foreground">元素页面</label>
+                          <label className="mb-1.5 block text-small text-muted-foreground">
+                            元素页面{meta.optionalElement ? "（可选）" : ""}
+                          </label>
                           <Select
                             className="w-full"
                             value={selectedPageId ?? ""}
@@ -205,7 +291,9 @@ export function UiStepsTab({
                           </Select>
                         </div>
                         <div>
-                          <label className="mb-1.5 block text-small text-muted-foreground">元素</label>
+                          <label className="mb-1.5 block text-small text-muted-foreground">
+                            元素{meta.optionalElement ? "（留空则作用于整个页面）" : ""}
+                          </label>
                           <Select
                             className="w-full"
                             value={step.element_id ?? ""}
@@ -222,20 +310,83 @@ export function UiStepsTab({
                             ))}
                           </Select>
                         </div>
+                        {/* 内联选择器：没选元素才出现。两者同时可见会让人以为能叠加，
+                            而后端是元素优先、内联直接被忽略 —— 那就成了“改了不生效”的坑。 */}
+                        {!step.element_id ? (
+                          <div className="md:col-span-2">
+                            <label className="mb-1.5 block text-small text-muted-foreground">
+                              或直接写选择器（不必先去元素管理建元素）
+                            </label>
+                            <div className="flex gap-2">
+                              <Select
+                                className="w-32 shrink-0"
+                                value={step.selector_type ?? "xpath"}
+                                onChange={(event) => update(index, { selector_type: event.target.value })}
+                              >
+                                {STEP_SELECTOR_TYPES.map((t) => (
+                                  <option key={t} value={t}>{t}</option>
+                                ))}
+                              </Select>
+                              <Input
+                                className="flex-1"
+                                value={step.selector ?? ""}
+                                onChange={(event) => update(index, { selector: event.target.value })}
+                                placeholder={
+                                  (step.selector_type ?? "xpath") === "xpath"
+                                    ? '//input[@id="username"]（支持 ${变量}）'
+                                    : "选择器值（支持 ${变量}）"
+                                }
+                              />
+                            </div>
+                          </div>
+                        ) : null}
                       </>
                     ) : null}
 
                     {meta.needsValue ? (
-                      <div className={meta.needsElement ? "md:col-span-2" : ""}>
+                      <div className={showElement ? "md:col-span-2" : ""}>
                         <label className="mb-1.5 block text-small text-muted-foreground">
-                          {step.action === "wait" ? "等待时长（毫秒）" : step.action === "goto" ? "页面地址" : "输入/期望值"}
+                          {meta.valueLabel ?? "输入/期望值"}
                         </label>
-                        <Input
-                          className="w-full"
-                          value={step.value ?? ""}
-                          onChange={(event) => update(index, { value: event.target.value })}
-                          placeholder={step.action === "wait" ? "例如：1000" : "填写值或期望文本"}
-                        />
+                        {meta.valueOptions ? (
+                          <Select
+                            className="w-full"
+                            value={step.value ?? ""}
+                            onChange={(event) => update(index, { value: event.target.value })}
+                          >
+                            {meta.valueOptions.map((option) => (
+                              <option key={option.value} value={option.value}>{option.label}</option>
+                            ))}
+                          </Select>
+                        ) : (
+                          /* 只有自由文本值挂 fx：valueOptions 那支是枚举下拉（勾选框状态、
+                             断言算子），插变量进去只会得到一个非法值。后端本来就对
+                             step.value 做变量替换（ui_runner 里那一句 render_vars），
+                             缺的只是界面上的入口——varsub 的报错文案还一直指着
+                             「参数编辑器上的『变量/函数』」，而这张表单里没有。 */
+                          <div className="flex items-center gap-1.5">
+                            <Input
+                              className="w-full"
+                              value={step.value ?? ""}
+                              onChange={(event) => update(index, { value: event.target.value })}
+                              onBlur={(event) =>
+                                setCaret((prev) => ({
+                                  ...prev,
+                                  [index]: [
+                                    event.target.selectionStart ?? (step.value ?? "").length,
+                                    event.target.selectionEnd ?? (step.value ?? "").length,
+                                  ],
+                                }))
+                              }
+                              placeholder={meta.valuePlaceholder ?? "填写值或期望文本"}
+                            />
+                            <BuiltinsButton
+                              projectId={projectId}
+                              label="变量/函数"
+                              onPick={(usage) => insertAt(index, usage)}
+                            />
+                          </div>
+                        )}
                       </div>
                     ) : null}
 

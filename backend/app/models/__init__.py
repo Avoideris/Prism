@@ -4,6 +4,7 @@ from app.models.project import (  # noqa: F401
     Project,
     Environment,
     Variable,
+    ParamDataset,
     DBConnection,
 )
 from app.models.testdesign import (  # noqa: F401
@@ -12,9 +13,11 @@ from app.models.testdesign import (  # noqa: F401
     ElementPage,
     Element,
     TestScript,
+    ApiFixture,
     TestCase,
     Suite,
     SuiteItem,
+    RecordingSession,
 )
 from app.models.execution import (  # noqa: F401
     ExecutionRecord,
@@ -24,6 +27,7 @@ from app.models.execution import (  # noqa: F401
     PerfResult,
     NotifyConfig,
     CiTrigger,
+    ScheduleTask,
 )
 from app.models.ai import (  # noqa: F401
     LLMConfig,
@@ -35,14 +39,16 @@ from app.models.ai import (  # noqa: F401
     Skill,
     SkillArtifact,
 )
+from app.models.notification import Notification  # noqa: F401
 
 __all__ = [
     "User", "Role", "user_role", "Menu",
-    "Project", "Environment", "Variable", "DBConnection",
+    "Project", "Environment", "Variable", "ParamDataset", "DBConnection",
     "ApiModule", "Api", "ElementPage", "Element", "TestScript",
-    "TestCase", "Suite", "SuiteItem",
+    "ApiFixture", "TestCase", "Suite", "SuiteItem", "RecordingSession",
     "ExecutionRecord", "TestReport", "PerfPlan", "PerfThreadGroup",
-    "PerfResult", "NotifyConfig", "CiTrigger",
+    "PerfResult", "NotifyConfig", "CiTrigger", "ScheduleTask",
     "LLMConfig", "ChatSession", "ChatMessage", "KnowledgeBase",
     "KBDocument", "KBChunk", "Skill", "SkillArtifact",
+    "Notification",
 ]

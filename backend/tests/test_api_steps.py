@@ -69,8 +69,16 @@ def test_multistep_runs_each_step_with_own_assertions():
 
 
 def test_multistep_variable_passes_between_steps():
-    """第1步 extractor 提取的变量注入 self.variables，第2步 url 的 ${uid} 被渲染替换。"""
-    runner = ApiCaseRunner(base_url="http://x", apis={})
+    """第1步按**接口资产**上的提取器提到变量并注入 self.variables，第2步 url 的 ${uid} 被替换。
+
+    提取器挂在接口上而不是步骤上（§5.35 单源，2026-08-21 用户定夺）：步骤里写
+    extractors 不再有任何作用，见 test_extractors.py::test_step_level_extractors_are_ignored。
+    """
+    runner = ApiCaseRunner(base_url="http://x", apis={
+        41: {"id": 41, "name": "login", "method": "GET", "path": "/login",
+             "headers": {}, "params": {}, "body": None,
+             "extractors": [{"name": "uid", "expr": "$.data.uid"}]},
+    })
     _patch_do_request(runner, [
         {"status": "passed", "sc": 200, "body": {"data": {"uid": "u7"}}},
         {"status": "passed", "sc": 200, "body": {"ok": True}},
@@ -78,31 +86,38 @@ def test_multistep_variable_passes_between_steps():
     case = {
         "id": 2, "name": "ms-var", "case_type": "api",
         "api_steps": [
-            {"title": "login", "api_ids": [], "request": {"method": "GET", "url": "/login"},
-             "assertions": [{"type": "status_code", "expected": 200}],
-             "extractors": [{"name": "uid", "expr": "$.data.uid"}]},
+            {"title": "login", "api_id": 41,
+             "assertions": [{"type": "status_code", "expected": 200}]},
             # 第2步用 ${uid} 引用上一步提取的变量
             {"title": "getUser", "api_ids": [], "request": {"method": "GET", "url": "/users/${uid}"},
              "assertions": [{"type": "status_code", "expected": 200}]},
         ],
     }
-    runner.run(case)
+    res = runner.run(case)
     # 第1步提取已并入 variables
     assert runner.variables.get("uid") == "u7"
+    # 明细也在步骤上（报告要按行显示"提取到没有"）
+    assert res.steps[0].extractions == [
+        {"name": "uid", "source": "body", "expr": "$.data.uid", "ok": True, "value": "u7"}
+    ]
 
 
 def test_multistep_without_api_steps_falls_back_to_single_request():
-    """无 api_steps 时回退为既有单请求路径（method/url/request/assertions/extractors 在用例级）。"""
+    """无 api_steps 时回退为既有单请求路径（method/url/request/assertions 在用例级）。
+
+    这条路**没有提取**：它不引用任何接口资产，而提取器只在接口上维护（§5.35）。
+    """
     runner = ApiCaseRunner(base_url="http://x")
     _patch_do_request(runner, [{"status": "passed", "sc": 200, "body": {}}])
     case = {
         "id": 3, "name": "single", "case_type": "api", "method": "GET", "url": "/p",
         "assertions": [{"type": "status_code", "expected": 200}],
-        "extractors": [], "request": {}, "api_steps": [],
+        "request": {}, "api_steps": [],
     }
     res = runner.run(case)
     assert len(res.steps) == 1
     assert res.status == "passed"
+    assert res.extracted == {}
 
 
 def test_multistep_uses_api_template_when_no_step_request_override():

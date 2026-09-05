@@ -13,7 +13,7 @@ import {
   Eye,
   X,
 } from "lucide-react";
-import { PageHeader, Button, Card, EmptyState } from "@/components/ui";
+import { PageHeader, Button, Card, EmptyState, Modal } from "@/components/ui";
 import {
   useSkillArtifacts,
   deleteSkillArtifact,
@@ -24,6 +24,7 @@ import {
   type SkillArtifactItem,
   type SkillArtifactDetail,
 } from "@/lib/hooks";
+import { formatDateTime } from "@/lib/utils";
 
 function humanSize(bytes: number) {
   if (!bytes) return "—";
@@ -115,7 +116,20 @@ export default function SkillsArtifactsPage() {
   const [downloadingId, setDownloadingId] = useState<number | null>(null);
   const [previewing, setPreviewing] = useState<SkillArtifactDetail | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  /** 待确认删除的那一条（null = 确认框关着） */
+  const [deleting, setDeleting] = useState<SkillArtifactItem | null>(null);
+  /** 正在删哪一种：record = 只删记录，both = 连源文件一起 */
+  const [deleteBusy, setDeleteBusy] = useState<"record" | "both" | null>(null);
+  /** 删完的回执文案。两个分支的结果不同，不说清楚人就不知道源文件还在不在。 */
+  const [notice, setNotice] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  // 回执自己退场：留着不走会一直占着表格上方那条，而它只对刚做完的那次删除有意义。
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(null), 8000);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   async function handleUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -140,12 +154,23 @@ export default function SkillsArtifactsPage() {
     }
   }
 
-  async function handleDelete(id: number, filename: string) {
-    if (!confirm(`删除产物「${filename}」？`)) return;
+  /**
+   * 删除只负责把确认框叫出来。**刻意不用 `confirm()`**：原生 confirm 只有确定/取消两个格子，
+   * 装不下「记录和源文件是两件事」这个选择，而这里问的恰恰是那件事。
+   */
+  async function confirmDelete(withFile: boolean) {
+    if (!deleting) return;
+    setDeleteBusy(withFile ? "both" : "record");
     try {
-      await deleteSkillArtifact(id);
-    } catch {
-      alert("删除失败");
+      // 后端回的 message 已经写明了到底发生了什么（源文件删了/留了/本来就不在），
+      // 直接原样展示——前端另写一套文案，两边就会在"删文件失败"那种边角情形上漂开。
+      const res = await deleteSkillArtifact(deleting.id, withFile);
+      setNotice(res.message);
+      setDeleting(null);
+    } catch (err) {
+      alert("删除失败：" + (err instanceof Error ? err.message : "未知错误"));
+    } finally {
+      setDeleteBusy(null);
     }
   }
 
@@ -190,6 +215,23 @@ export default function SkillsArtifactsPage() {
           </>
         }
       />
+
+      {notice && (
+        <div
+          role="status"
+          data-artifact-notice
+          className="flex items-start justify-between gap-3 rounded-md border border-border bg-muted/50 px-4 py-2.5 text-small text-foreground"
+        >
+          <span>{notice}</span>
+          <button
+            onClick={() => setNotice(null)}
+            aria-label="关闭提示"
+            className="shrink-0 text-muted-foreground transition-colors hover:text-foreground"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
 
       {isLoading ? (
         <div className="flex items-center justify-center py-20 text-muted-foreground">
@@ -243,7 +285,7 @@ export default function SkillsArtifactsPage() {
                     <td className="px-4 py-3 tnum text-muted-foreground">
                       {humanDuration(a.generation_duration_ms)}
                     </td>
-                    <td className="px-4 py-3 text-muted-foreground">{a.created_at ?? "—"}</td>
+                    <td className="px-4 py-3 text-muted-foreground">{formatDateTime(a.created_at)}</td>
                     <td className="px-4 py-3 text-right">
                       <div className="flex items-center justify-end gap-3">
                         <button
@@ -271,7 +313,7 @@ export default function SkillsArtifactsPage() {
                           )}
                         </button>
                         <button
-                          onClick={() => handleDelete(a.id, a.filename)}
+                          onClick={() => setDeleting(a)}
                           className="text-muted-foreground transition-colors hover:text-destructive"
                           title="删除"
                         >
@@ -285,6 +327,89 @@ export default function SkillsArtifactsPage() {
             </table>
           </div>
         </Card>
+      )}
+
+      {deleting && (
+        <Modal
+          open
+          // 删除请求在飞的时候不许关：点了「同时删除源文件」再关掉窗口，人就看不到
+          // 那条写着源文件到底删没删的回执了。
+          onClose={() => deleteBusy === null && setDeleting(null)}
+          title="删除产物"
+          width="max-w-md"
+          footer={
+            <>
+              <Button
+                variant="default"
+                onClick={() => setDeleting(null)}
+                disabled={deleteBusy !== null}
+              >
+                取消
+              </Button>
+              {deleting.file_exists ? (
+                <>
+                  <Button
+                    variant="default"
+                    onClick={() => confirmDelete(false)}
+                    disabled={deleteBusy !== null}
+                  >
+                    {deleteBusy === "record" && (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    )}
+                    仅删除记录
+                  </Button>
+                  <Button
+                    variant="danger"
+                    onClick={() => confirmDelete(true)}
+                    disabled={deleteBusy !== null}
+                  >
+                    {deleteBusy === "both" ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-4 w-4" />
+                    )}
+                    同时删除源文件
+                  </Button>
+                </>
+              ) : (
+                /* 源文件已经不在磁盘上：这时候还摆两个按钮就是让人在一个假选择上纠结 */
+                <Button
+                  variant="danger"
+                  onClick={() => confirmDelete(false)}
+                  disabled={deleteBusy !== null}
+                >
+                  {deleteBusy !== null ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Trash2 className="h-4 w-4" />
+                  )}
+                  删除记录
+                </Button>
+              )}
+            </>
+          }
+        >
+          <div className="space-y-3">
+            <p className="text-body text-foreground">
+              确定删除产物「
+              <span className="font-medium">{deleting.filename}</span>」（
+              {humanSize(deleting.size_bytes)}）？
+            </p>
+            {deleting.file_exists ? (
+              <p className="text-small text-muted-foreground">
+                产物库里的<strong className="font-medium text-foreground">记录</strong>和服务器磁盘上的
+                <strong className="font-medium text-foreground">源文件</strong>是两份东西：
+                选「仅删除记录」，源文件会留在服务器的产物目录里（之后只能手工清理）；
+                选「同时删除源文件」，两份一起消失，<strong className="font-medium text-foreground">不可恢复</strong>。
+              </p>
+            ) : (
+              <p className="text-small text-muted-foreground">
+                磁盘上已经找不到这个产物的源文件了（早先被清理过，或产物目录被搬走），
+                所以这次只会删掉库里的记录，没有「源文件一起删」这个选项。
+              </p>
+            )}
+          </div>
+        </Modal>
       )}
 
       {previewing && (

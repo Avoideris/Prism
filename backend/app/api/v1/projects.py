@@ -17,6 +17,7 @@ from app.schemas.project import (
     ProjectOut,
     ProjectUpdate,
 )
+from app.services.project_purge import collect_impact, purge_project
 
 router = APIRouter(prefix="/projects", tags=["项目管理"])
 
@@ -98,18 +99,39 @@ async def update_project(
     return proj
 
 
+@router.get("/{project_id}/delete-impact")
+async def project_delete_impact(
+    project_id: int,
+    _: User = Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除前的影响预览：这个项目名下有哪些数据会被一起删掉。
+
+    删除弹窗里的清单必须是**查出来的事实**而不是一句"将删除相关数据"：用例、接口、
+    执行记录、报告文件都不可恢复，用户得先看见数量才做得了决定。预览与真正删除
+    共用 services/project_purge 的同一份定义，不会出现"预览 3 条实删 2 条"。
+    """
+    impact = await collect_impact(db, project_id)
+    return {"code": 200, "message": "success", "data": impact.as_dict()}
+
+
 @router.delete("/{project_id}")
 async def delete_project(
     project_id: int,
     _: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
 ):
-    """删除项目（级联删除环境）。"""
-    proj = await db.get(Project, project_id)
-    if not proj:
-        raise NotFoundError("项目不存在")
-    await db.delete(proj)
-    return {"code": 200, "message": "已删除", "data": {"id": project_id}}
+    """删除项目，并级联清掉名下全部派生数据（用例 / 接口 / 报告 / 磁盘产物…）。
+
+    级联为什么必须写在代码里而不是交给外键：见 services/project_purge 模块注释
+    （SQLite 不开 foreign_keys，DB 级 ondelete 是死的，且被删的 id 会被复用）。
+    """
+    impact = await purge_project(db, project_id)
+    return {
+        "code": 200,
+        "message": f"已删除项目「{impact.project_name}」及其 {impact.total} 项关联数据",
+        "data": impact.as_dict(),
+    }
 
 
 # ==================== 环境 ====================
