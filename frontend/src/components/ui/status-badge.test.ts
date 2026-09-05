@@ -1,0 +1,49 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import { StatusBadge } from "./index";
+
+/**
+ * StatusBadge 的状态词与色档。
+ *
+ * 为什么用 `renderToStaticMarkup` 而不是渲染库：本仓没装 testing-library / jsdom，
+ * 而这里要断的东西（标签文字、命中的色 class）在静态标记里就全有了，不需要 DOM。
+ *
+ * 断言的是 `labels` 这张表**对执行记录的五个状态枚举齐不齐**——`labels[status] ?? status`
+ * 的兜底会把漏掉的键原样渲染成英文（`error` 就这么在界面上露过），而且同时落到灰色
+ * 兜底色上：语言和严重度一起错。
+ */
+const html = (status: string) => renderToStaticMarkup(createElement(StatusBadge, { status }));
+
+describe("StatusBadge", () => {
+  it("执行记录的五个状态枚举都有中文标签，且不残留枚举原值", () => {
+    // 后端 execution_records.status: pending / running / passed / failed / error
+    const expected: Record<string, string> = {
+      pending: "待完成",
+      running: "运行中",
+      passed: "通过",
+      failed: "失败",
+      error: "错误",
+    };
+    for (const [raw, zh] of Object.entries(expected)) {
+      const out = html(raw);
+      expect(out, `${raw} 没渲染成「${zh}」：${out}`).toContain(zh);
+      expect(out, `${raw} 的枚举原值漏进了渲染结果：${out}`).not.toContain(raw);
+    }
+  });
+
+  it("error 不落灰色兜底：跑挂了的执行不许显示成中性态", () => {
+    const out = html("error");
+    expect(out).toContain("text-warning");
+    expect(out).toContain("bg-warning");
+    expect(out).not.toContain("bg-muted"); // 灰兜底是给未知状态留的
+    expect(html("failed")).toContain("text-destructive"); // error 与 failed 分色（⚠️ vs ❌）
+  });
+
+  it("未收录的状态原样透出并走灰兜底（藏起来的漏译不会有人报障）", () => {
+    const out = html("archived");
+    expect(out).toContain("archived");
+    expect(out).toContain("bg-muted");
+    expect(out).toContain("text-muted-foreground");
+  });
+});

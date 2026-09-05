@@ -1,0 +1,113 @@
+{
+  "_readme": [
+    "JSONPath 方言的跨语言用例（§5.37）。两边读同一份文件：",
+    "前端 src/components/api-editor/jsonpath.test.ts 断 jsonPathOf(segments) === expr；",
+    "后端 backend/tests/test_extractors.py 断 _parse_path(expr) 解析得出、且 _jsonpath(doc, expr) === value。",
+    "只有两边都读它，'界面生成的写法'与'执行器认识的写法'才算真的对上——",
+    "各写各的用例时，前端改错了规则仍然是全绿的。加新写法请两处都加。"
+  ],
+  "doc": {
+    "code": 0,
+    "msg": "success",
+    "data": {
+      "access_token": "1d671ae259c2455fba5bec8ef92e0c3f",
+      "a.b": "dot",
+      "0": "digit-key",
+      " pad ": "padded",
+      "it's": "single-quote",
+      "say \"hi\"": "double-quote",
+      "x.y'z": "dot-and-quote",
+      "list": [{ "id": 7 }, { "id": 9 }],
+      "深层": { "名称": "中文键" }
+    }
+  },
+  "cases": [
+    {
+      "why": "根：整段响应体",
+      "segments": [],
+      "expr": "$",
+      "value": {
+        "code": 0,
+        "msg": "success",
+        "data": {
+          "access_token": "1d671ae259c2455fba5bec8ef92e0c3f",
+          "a.b": "dot",
+          "0": "digit-key",
+          " pad ": "padded",
+          "it's": "single-quote",
+          "say \"hi\"": "double-quote",
+          "x.y'z": "dot-and-quote",
+          "list": [{ "id": 7 }, { "id": 9 }],
+          "深层": { "名称": "中文键" }
+        }
+      }
+    },
+    { "why": "顶层数字值", "segments": ["code"], "expr": "$.code", "value": 0 },
+    {
+      "why": "最常见的一条：登录响应里的 token",
+      "segments": ["data", "access_token"],
+      "expr": "$.data.access_token",
+      "value": "1d671ae259c2455fba5bec8ef92e0c3f"
+    },
+    {
+      "why": "键名自带点：裸写会被切成两段，必须加引号",
+      "segments": ["data", "a.b"],
+      "expr": "$.data['a.b']",
+      "value": "dot"
+    },
+    {
+      "why": "看起来像下标的对象键：只能写 .0，写成 [0] 会被当数组下标恒取不到",
+      "segments": ["data", "0"],
+      "expr": "$.data.0",
+      "value": "digit-key"
+    },
+    {
+      "why": "首尾带空白的键：裸写会被 strip 掉，必须加引号",
+      "segments": ["data", " pad "],
+      "expr": "$.data[' pad ']",
+      "value": "padded"
+    },
+    {
+      "why": "键里有单引号但没有点：裸写反而是对的（[^.[]]+ 吃得下引号）",
+      "segments": ["data", "it's"],
+      "expr": "$.data.it's",
+      "value": "single-quote"
+    },
+    {
+      "why": "键里有双引号但没有点：裸键仍然是对的（连中间的空格一起吃）",
+      "segments": ["data", "say \"hi\""],
+      "expr": "$.data.say \"hi\"",
+      "value": "double-quote"
+    },
+    {
+      "why": "带点又带单引号：只能换成双引号包",
+      "segments": ["data", "x.y'z"],
+      "expr": "$.data[\"x.y'z\"]",
+      "value": "dot-and-quote"
+    },
+    {
+      "why": "数组下标 + 再下钻",
+      "segments": ["data", "list", 0, "id"],
+      "expr": "$.data.list[0].id",
+      "value": 7
+    },
+    {
+      "why": "负下标取最后一个",
+      "segments": ["data", "list", -1, "id"],
+      "expr": "$.data.list[-1].id",
+      "value": 9
+    },
+    {
+      "why": "取整个数组元素（值是对象）",
+      "segments": ["data", "list", 1],
+      "expr": "$.data.list[1]",
+      "value": { "id": 9 }
+    },
+    {
+      "why": "中文键：裸写即可，别被 ASCII 假设绊到",
+      "segments": ["data", "深层", "名称"],
+      "expr": "$.data.深层.名称",
+      "value": "中文键"
+    }
+  ]
+}
