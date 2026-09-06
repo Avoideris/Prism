@@ -137,6 +137,10 @@ services:
       DB_POOL_SIZE: ${DB_POOL_SIZE:-20}
       DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
       ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-1440}
+      # 登录限流的 IP 判定是否读 X-Forwarded-For。默认 false：这套编排里 frontend
+      # 代理后端请求，后端看到的对端恒为 frontend 容器，IP 维度本就退化成一个桶；
+      # 而无条件信任该头会让任何人换个假 IP 就绕过限流。详见 .env.docker.example。
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
       MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-100}
       # ---- 可选 ----
       # 下面这些都用引号包成显式空串，不能写成裸的 ${VAR:-}：

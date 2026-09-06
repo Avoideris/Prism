@@ -36,6 +36,12 @@ class ForbiddenError(AppException):
     def __init__(self, message: str = "无权限访问"):
         super().__init__(message, code=403)
 
+class TooManyRequestsError(AppException):
+    """429。登录限流用：message 里带上还需等待多久，否则前端只能干等。"""
+
+    def __init__(self, message: str = "请求过于频繁，请稍后再试"):
+        super().__init__(message, code=429)
+
 
 class ConflictError(AppException):
     def __init__(self, message: str = "资源冲突"):

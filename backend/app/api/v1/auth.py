@@ -1,10 +1,20 @@
 """认证与授权 API 路由。"""
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import ForbiddenError, UnauthorizedError
+from app.core.exceptions import (
+    ForbiddenError,
+    TooManyRequestsError,
+    UnauthorizedError,
+)
+from app.core.ratelimit import (
+    check_login_allowed,
+    client_ip,
+    record_failure,
+    record_success,
+)
 from app.core.security import (
     create_access_token,
     decode_access_token,
@@ -71,16 +81,29 @@ def require_permission(perm: str):
 
 
 @router.post("/login", response_model=TokenResp)
-async def login(data: UserLogin, db: AsyncSession = Depends(get_db)):
-    """用户登录，返回 JWT。"""
+async def login(data: UserLogin, request: Request, db: AsyncSession = Depends(get_db)):
+    """用户登录，返回 JWT。
+
+    连续失败会触发限流：没有它，这个端点就是个可以无限次尝试的口令预言机。
+    """
+    ip = client_ip(request)
+    wait = await check_login_allowed(data.username, ip)
+    if wait is not None:
+        raise TooManyRequestsError(f"登录失败次数过多，请在 {wait} 秒后重试")
+
     stmt = select(User).where(User.username == data.username)
     user = await db.scalar(stmt)
 
     if not user or not verify_password(data.password, user.hashed_password):
+        # 用户名不存在也计数：否则"不计数"本身就成了枚举有效用户名的信道。
+        await record_failure(data.username, ip)
         raise UnauthorizedError("用户名或密码错误")
     if not user.is_active:
+        # 禁用账号同样计数：口令已经猜对了，这条路不该比正常登录好走。
+        await record_failure(data.username, ip)
         raise UnauthorizedError("账号已禁用")
 
+    await record_success(data.username, ip)
     token = create_access_token(subject=user.id)
     return TokenResp(access_token=token)
 

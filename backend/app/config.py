@@ -49,6 +49,13 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24
     ALGORITHM: str = "HS256"
 
+    # 是否信任 X-Forwarded-For / X-Real-IP 来判定客户端 IP（登录限流用）。
+    # 默认 false：这两个头是请求方随手就能伪造的字段，默认信任等于给攻击者一把
+    # 绕过限流的钥匙（每次换个假 IP 即可）。只有前面确实有个会**重写**该头的反代
+    # 时才开。注意默认 compose 部署下前端容器代理后端请求，peer IP 恒为前端容器，
+    # 此时 IP 维度退化成"整个前端一个桶"，真正起作用的是 username 维度。
+    TRUST_PROXY_HEADERS: bool = False
+
     @field_validator("SECRET_KEY")
     @classmethod
     def _validate_secret(cls, v: str) -> str:
@@ -81,6 +88,17 @@ class Settings(BaseSettings):
     DEFAULT_LLM_PROVIDER: str = "openai"
     OPENAI_API_KEY: str = ""
     OPENAI_BASE_URL: str = "https://api.openai.com/v1"
+
+    # 知识库混合检索（阶段一）。URL/MODEL 任一为空 = 未配置重排，检索退回 RRF 融合序
+    # （响应里 rerank_applied=False 如实标注）。协议兼容 Jina / Cohere / SiliconFlow
+    # 的 POST {base}/rerank，实现见 services/rerank.py。
+    RERANK_API_URL: str = ""
+    RERANK_API_KEY: str = ""
+    RERANK_MODEL: str = ""
+    # RAG 上下文的地板与上限：语义路余弦低于地板的命中不进对话上下文（纯关键词强命中
+    # 走全文路，不受它影响）；上下文总字符超上限时按序截断并显式标注。
+    RAG_SEMANTIC_FLOOR: float = 0.15
+    RAG_CONTEXT_MAX_CHARS: int = 6000
 
     # 出网代理白名单：列出的主机一律直连，不读系统代理（httpx trust_env=False）。
     # 逗号分隔，条目可写裸主机名、完整地址或带端口，归一化见 core/httpclient.py。
