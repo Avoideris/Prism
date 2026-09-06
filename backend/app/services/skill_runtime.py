@@ -20,6 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.core.child_env import build_child_env
 from app.models.ai import Skill, SkillArtifact
 
 FUND_CODE = re.compile(r"^[0-9]{6}$")
@@ -234,7 +235,8 @@ async def _run_process(
     （见 uvicorn/loops/asyncio.py），那种循环上创建子进程会直接抛
     NotImplementedError。放到线程里做阻塞 readline 则不挑平台、不挑事件循环。
     """
-    env = os.environ.copy()
+    # 技能是用户从 git 导入的第三方代码：环境里不能有 SECRET_KEY / DATABASE_URL。
+    env = build_child_env()
     # Skills run as headless server jobs.  The browser override prevents an
     # imported script's optional webbrowser.open() call from launching Windows UI.
     env.update({

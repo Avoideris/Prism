@@ -29,6 +29,8 @@ import uuid
 from html import escape
 from typing import Any
 
+from app.core.child_env import build_child_env
+
 # 报告根目录（相对后端工作目录）。main.py 会把此目录挂载到 /allure-reports，
 # 因此 html_url 必须以 /allure-reports/ 前缀，否则前端打开会 404。
 ALLURE_ROOT = os.path.join("reports_output", "allure")
@@ -139,7 +141,9 @@ def _allure_env() -> dict | None:
     jh = _find_java_home()
     if not jh:
         return None
-    env = dict(os.environ)
+    # inherit_system=True：这里跑的是 allure CLI 这个可信二进制，不是用户代码。
+    # 它靠 JAVA_HOME/PATH 找 java，对环境的要求杂，逐项甄别的收益小于弄坏它的风险。
+    env = build_child_env(inherit_system=True)
     env["JAVA_HOME"] = jh
     env["PATH"] = os.path.join(jh, "bin") + os.pathsep + env.get("PATH", "")
     return env

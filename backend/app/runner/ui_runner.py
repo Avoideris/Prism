@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.config import settings
+from app.core.child_env import build_child_env
 from app.runner.varsub import join_base_url, render_vars, unresolved_error
 
 # 失败截图不继承步骤超时：会失败的步骤常故意设一两秒超时，而那恰恰最需要一张图。
@@ -769,8 +770,8 @@ def _run_recorded_pytest(
             # 一个叫空串的发行版。与 chromium.launch 同一个坑。
             if browser_channel:
                 command.append(f"--browser-channel={browser_channel}")
-            env = os.environ.copy()
-            env["PYTHONUTF8"] = "1"
+            # 用例脚本由用户写，pytest 会 import 它：环境里不能留 SECRET_KEY。
+            env = build_child_env(extra={"PYTHONUTF8": "1"})
             completed = subprocess.run(
                 command,
                 cwd=temp_dir,

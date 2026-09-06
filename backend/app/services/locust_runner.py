@@ -44,6 +44,7 @@ import sys
 import time
 from typing import Any
 
+from app.core.child_env import build_child_env
 from app.runner.builtins import apply_builtins_deep
 
 # 子进程回结果的行前缀：locust 的日志也走 stdout/stderr，不能靠"最后一行"猜
@@ -113,10 +114,13 @@ def run_with_locust(
         backend_root = os.path.dirname(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         )
-        child_env = {
-            **os.environ,
-            "PYTHONPATH": backend_root + os.pathsep + os.environ.get("PYTHONPATH", ""),
-        }
+        # 压测脚本由用户配置渲染而来，且会 import app.runner.builtins：
+        # 给它 PYTHONPATH，但不给 SECRET_KEY / DATABASE_URL。
+        child_env = build_child_env(
+            extra={
+                "PYTHONPATH": backend_root + os.pathsep + os.environ.get("PYTHONPATH", ""),
+            }
+        )
         proc = subprocess.run(  # noqa: S603
             [sys.executable, "-X", "utf8", __file__],
             input=payload,

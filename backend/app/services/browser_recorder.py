@@ -39,6 +39,8 @@ from pathlib import Path
 from threading import Lock
 from typing import IO
 
+from app.core.child_env import build_child_env
+
 # 起进程后探活多久才认为「真的开起来了」。启动失败（缺浏览器/参数不支持）通常 1 秒内就退，
 # 2 秒足够区分；这段等待在 API 层用 asyncio.to_thread 跑，不占事件循环。
 STARTUP_PROBE_SECONDS = 2.0
@@ -156,7 +158,9 @@ def start_recording(
     #   2. `install()` 里是 `recorderApp.setMode(this._mode)` —— 把 Recorder **已有的**
     #      模式推给面板显示，面板不负责开启录制；codegen 启动时 mode 已是 recording。
     # 所以 EmptyRecorderApp 只是少了个看实时代码的窗口，脚本照写。
-    child_env = dict(os.environ)
+    # inherit_system=True：跑的是 playwright codegen 这个可信二进制，命令行由我们拼；
+    # 而它要的环境格外杂（浏览器驱动路径、图形会话），删错一个就是"录制起不来"。
+    child_env = build_child_env(inherit_system=True)
     child_env["PW_CODEGEN_NO_INSPECTOR"] = "1"
 
     log_handle = io.open(log_path, "wb")
@@ -171,8 +175,8 @@ def start_recording(
             stdout=log_handle,
             stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            # 必须是 os.environ 的完整拷贝：只传一个变量会把 PATH / SystemRoot 一并抹掉，
-            # Windows 上 python 这个子进程会直接起不来。
+            # env 走 build_child_env(inherit_system=True)：这里必须是完整环境，
+            # 只传少量变量会把 PATH / SystemRoot 一并抹掉，Windows 上直接起不来。
             env=child_env,
             # Linux/macOS：让 codegen 单独开一个进程组（会话），这样停止录制时能
             # os.killpg 一次干掉「codegen 外壳 + node driver + chrome」整棵树。

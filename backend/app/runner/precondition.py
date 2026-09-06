@@ -34,6 +34,8 @@ import sys
 import time
 from typing import Any
 
+from app.core.child_env import build_child_env
+
 # 脚本 print / console 输出的回传上限。两种语言共用一个数：调试面板显示的是同一个
 # 字段，两边各写一个 4000 就会在某次改动后悄悄变成两个数。
 _OUTPUT_CAP = 4000
@@ -204,6 +206,10 @@ def run_pre_python(script: str, variables: dict[str, Any], timeout: float = 30.0
             input=payload.encode("utf-8"),
             capture_output=True,
             timeout=timeout,
+            # 不传 env 就是隐式继承父进程全量环境，SECRET_KEY / DATABASE_URL 一并
+            # 递给用户写的脚本。沙箱挡不住这件事（见本文件开头对 __globals__ 的说明），
+            # 所以从环境侧断掉。
+            env=build_child_env(),
         )
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "前置脚本执行超时", "variables": variables}
