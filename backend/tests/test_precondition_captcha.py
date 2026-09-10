@@ -22,6 +22,8 @@ import threading
 
 import pytest
 
+pytestmark = pytest.mark.real_machine
+
 import app.runner.precondition as pre_mod
 
 
@@ -182,6 +184,57 @@ def test_captcha_ocr_reads_a_real_image():
 
     assert res["ok"] is True, res
     assert isinstance(res["variables"]["code"], str), res["variables"]
+
+
+@pytest.mark.skipif(not _has("ddddocr"), reason="未安装 ddddocr（见 requirements 里的镜像装法）")
+@pytest.mark.skipif(not _has("PIL"), reason="未安装 Pillow（随 ddddocr 一起来）")
+def test_charset_whitelist_rejects_out_of_range_recognition():
+    """识别结果出了白名单就当「没认出来」，回空串交给调用方重取。
+
+    拿一个**故意只允许数字**的白名单去识别一张字母图：无论模型认成什么，
+    只要带字母就必然出界 → 空串。不抛异常，因为「认错」不是错误是要重来；
+    真正的重试循环在用户脚本里（长度不对就换图）。
+    """
+    import io
+
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (120, 44), "white")
+    ImageDraw.Draw(img).text((12, 14), "abcd", fill="black")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+
+    with serve(payload=buf.getvalue()) as url:
+        res = run(f"set_var('code', captcha_ocr({url!r}, charset='0123456789'))")
+
+    assert res["ok"] is True, res
+    assert res["variables"]["code"] == "", res["variables"]
+    assert "丢弃重取" in (res.get("output") or ""), res.get("output")
+
+
+@pytest.mark.skipif(not _has("ddddocr"), reason="未安装 ddddocr（见 requirements 里的镜像装法）")
+@pytest.mark.skipif(not _has("PIL"), reason="未安装 Pillow（随 ddddocr 一起来）")
+def test_charset_whitelist_lets_in_range_recognition_through():
+    """白名单覆盖得住时不能误伤；不传 charset 时逐字节保持旧行为。"""
+    import io
+
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (120, 44), "white")
+    ImageDraw.Draw(img).text((12, 14), "3721", fill="black")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png = buf.getvalue()
+
+    with serve(payload=png) as url:
+        # 白名单 = 模型能认出的全部小写字母+数字：无论认成哪个都在界内
+        wide = run(f"set_var('c', captcha_ocr({url!r}, charset='0123456789abcdefghijklmnopqrstuvwxyz'))")
+    with serve(payload=png) as url:
+        plain = run(f"set_var('c', captcha_ocr({url!r}))")
+
+    assert wide["ok"] is True and plain["ok"] is True, (wide, plain)
+    # 同一张图、同一个引擎：白名单覆盖得住就不应该改变结果
+    assert wide["variables"]["c"] == plain["variables"]["c"], (wide, plain)
 
 
 @pytest.mark.skipif(_has("ddddocr"), reason="本机装了 ddddocr，这条只在没装的机器上有意义")

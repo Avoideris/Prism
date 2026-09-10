@@ -122,6 +122,31 @@ def _backfill_chunk_embedding_provenance(conn):
         )
 
 
+def _backfill_test_script_source(conn):
+    """SQLite 自愈：给老脚本补「来源」（对应迁移 0031 的回填段）。
+
+    `_heal_missing_columns` 补出的 source 列全是默认 manual，于是历史录制产物
+    会以「手写脚本」身份留在前置条件的脚本库里——正是这一列要挡的东西。
+
+    幂等：只认录制写入点的命名约定（`xxx（录制脚本）`，见
+    `api/v1/testdesign/recording.py` 的 `_materialize_recording`），且只改仍为
+    manual 的行。人工改过来源的不动。
+    """
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(conn)
+    if not inspector.has_table("test_scripts"):
+        return
+    if "source" not in {c["name"] for c in inspector.get_columns("test_scripts")}:
+        return
+    conn.execute(
+        text(
+            "UPDATE test_scripts SET source = 'recording' "
+            "WHERE source = 'manual' AND name LIKE '%（录制脚本）'"
+        )
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """启动时自动建表 + 幂等自举默认菜单/默认 admin（本地开发/SQLite 降级方案）。
@@ -144,6 +169,8 @@ async def lifespan(app: FastAPI):
         await conn.run_sync(_heal_missing_columns)
         # 补列之后紧接着回填向量来源：新列默认 NULL，NULL 会被判成"来源不明需重算"
         await conn.run_sync(_backfill_chunk_embedding_provenance)
+        # 同理：新补的 source 列全是默认 manual，不回填就把历史录制产物当成手写脚本
+        await conn.run_sync(_backfill_test_script_source)
     # 幂等自举默认菜单 + 默认 admin（密码取 ADMIN_INIT_PASSWORD，留空则随机生成）
     from app.database import async_session_maker
     from app.seed import _bootstrap_defaults
@@ -156,6 +183,7 @@ async def lifespan(app: FastAPI):
         # 自举失败不阻断启动（表结构/迁移问题留到运维排查）
         print(f"[warn] bootstrap defaults failed (non-fatal): {exc}", flush=True)
     await _sweep_stuck_generations()
+    await _sweep_stuck_perf_runs()
     await _trim_notification_backlog()
 
     # 定时任务调度循环（§定时任务）。进程内常驻，是 triggered_by="schedule" 的唯一来源。
@@ -190,6 +218,41 @@ async def _trim_notification_backlog() -> None:
             print(f"[info] trimmed {removed} over-retention notification(s)", flush=True)
     except Exception as exc:  # noqa: BLE001
         print(f"[warn] trim notification backlog failed (non-fatal): {exc}", flush=True)
+
+
+async def _sweep_stuck_perf_runs() -> None:
+    """启动清扫：把遗留的 status=running 压测结果改判 failed 并写明原因。
+
+    perf_runs 的注册表是**单进程内存**（与 chat_runs 同边界）：进程重启后那些
+    "压测中"的结果行永远等不到终帧——前端对着转圈、SLA 永远不判。启动时一次
+    UPDATE 改判 failed + 原因（"后端进程重启，压测中断"），与 AI 会话清扫同口径。
+    只清本进程启动前遗留的：本进程活着的 run 不经数据库查（内存注册表是真相），
+    而 lifespan 此刻还没起任何 run，天然安全。
+    """
+    from sqlalchemy import update
+
+    from app.database import async_session_maker
+    from app.models.execution import PerfResult
+
+    try:
+        async with async_session_maker() as db:
+            result = await db.execute(
+                update(PerfResult)
+                .where(PerfResult.status == "running")
+                .values(
+                    status="failed",
+                    error="后端进程重启，这次压测中断（无完整数据）",
+                )
+            )
+            await db.commit()
+        if result.rowcount:
+            print(
+                f"[ok] swept {result.rowcount} stuck perf run(s) -> failed (process restart)",
+                flush=True,
+            )
+    except Exception as exc:  # noqa: BLE001  清扫失败不阻断启动
+        print(f"[warn] perf run sweep failed (non-fatal): {exc}", flush=True)
+
 
 
 async def _sweep_stuck_generations() -> None:

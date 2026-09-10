@@ -35,13 +35,20 @@ class Settings(BaseSettings):
     HOST: str = "0.0.0.0"
     PORT: int = 3088
 
-    # 数据库
-    DATABASE_URL: str = "mysql+aiomysql://atp:atp_pass@localhost:3306/atp?charset=utf8mb4"
+    # 数据库。**默认 SQLite（本地文件 ./atp_dev.db）**：无 Docker、无 MySQL 也能
+    # 零依赖跑起来（lifespan 自动建表 + 自举默认菜单/admin，见 main.py）。
+    # compose/生产部署在 .env 显式指回 MySQL：
+    #   DATABASE_URL=mysql+aiomysql://atp:atp_pass@mysql:3306/atp?charset=utf8mb4
+    # 密码字段（LLM Key / 被测库密码）用 SECRET_KEY 派生的 Fernet 加密，换库迁移时
+    # 密文跨库搬运不受影响（同一 SECRET_KEY 前提下）。
+    DATABASE_URL: str = "sqlite+aiosqlite:///./atp_dev.db"
     DB_POOL_SIZE: int = 20
     DB_MAX_OVERFLOW: int = 10
 
-    # Redis
-    REDIS_URL: str = "redis://localhost:6379/0"
+    # Redis（可选加速：SSE 背板 / 限流计数）。**默认空 = 不用**，消费者各自有
+    # 进程内兜底（exec_stream 的帧总线、ratelimit 的内存计数），零依赖形态不装 Redis。
+    # compose 部署在 .env 显式给 REDIS_URL=redis://redis:6379/0（先 --profile redis 起）。
+    REDIS_URL: str = ""
 
     # 认证 —— SECRET_KEY 无默认值：缺失或过弱则启动即失败（fail-fast），
     # 而不是静默用公开常量签发令牌。
@@ -99,6 +106,8 @@ class Settings(BaseSettings):
     # 走全文路，不受它影响）；上下文总字符超上限时按序截断并显式标注。
     RAG_SEMANTIC_FLOOR: float = 0.15
     RAG_CONTEXT_MAX_CHARS: int = 6000
+    # 父子分块窗口：检索/排序按子块（切片），RAG 上下文按连续 span 个切片拼成的父块
+    RAG_PARENT_SPAN: int = 3
 
     # 出网代理白名单：列出的主机一律直连，不读系统代理（httpx trust_env=False）。
     # 逗号分隔，条目可写裸主机名、完整地址或带端口，归一化见 core/httpclient.py。
@@ -107,6 +116,30 @@ class Settings(BaseSettings):
     # （实测 api.fengwind.com 走代理必现 TLSV1_ALERT_PROTOCOL_VERSION 或连接被掐，
     # 同一请求直连 3/3 返回 200），没有任何线索指向"代理"这个真因。
     PROXY_BYPASS_HOSTS: str = ""
+
+    # 性能压测的安全护栏（可选）。**默认 0 = 不限制**——并发/时长上限默认交给
+    # 压测者自己负责（阶梯场景的总并发与总时长由阶段表决定，写死上限会挡住真实场景；
+    # 施压机自己扛不扛得住是压测者的事）。需要护栏的部署在 .env 给非零值
+    # （如 PERF_MAX_USERS=500），clamp 才生效；同排 run 数闸门（CONCURRENT_RUNS）
+    # 不是容量上限，与此无关，始终生效。前端经 GET /perf/limits 读同一组数，0 显示"无限制"。
+    PERF_MAX_USERS: int = 0
+    PERF_MAX_DURATION_SEC: int = 0
+    PERF_MAX_CONCURRENT_RUNS: int = 1
+
+    # 性能压测引擎选择：
+    #   local       —— 单机 locust 子进程（默认，行为与历史完全一致）
+    #   distributed —— 容器化 master/worker：backend 容器内起 master 子进程，
+    #                  perf-worker 容器（compose profile "perf"）连 master 领配置施压。
+    #                  worker 未就绪/中途掉线时如实降级单机引擎并在 engine_note 注明。
+    PERF_ENGINE: str = "local"
+    # master 监听地址与端口。默认 127.0.0.1（本地开发/单机 compose 全适用——worker
+    # 在同一 compose 网络里经 backend 服务名 NAT 到容器口）；跨机 worker 部署才需要
+    # 改 0.0.0.0。为什么不直接 0.0.0.0：pyzmq 的 IPV6 选项开着时（locust zmqrpc 写死），
+    # 带 VPN/虚拟网卡的主机上 0.0.0.0 bind 会报 No such device（2026-09-08 真机取证）。
+    PERF_MASTER_BIND_HOST: str = "127.0.0.1"
+    PERF_MASTER_BIND_PORT: int = 5557
+    # 等 worker 就绪（连上 master 且 ack 了配置）的秒数；超时降级单机引擎
+    PERF_WORKER_WAIT_SEC: int = 30
 
     model_config = SettingsConfigDict(
         env_file=".env", case_sensitive=True, extra="ignore"

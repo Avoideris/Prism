@@ -63,6 +63,17 @@ class PerfPlan(IDMixin, TimestampMixin, Base):
     # 被测端指标采集端点（可选）。指向一个返回 {"cpu": 0~100} 的 JSON 接口，
     # 例如自建的指标网关或 node_exporter 经 Prometheus 的 `/api/v1/query`（另做适配）。
     metrics_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # —— SSH 采集通道（可选，与 metrics_url 二选一）——
+    # 被测服务器没有暴露指标接口时，直接 SSH 上去跑命令取数（top/uptime 等）。
+    # 密码必须加密存储（core/crypto，与 LLM Key/被测库密码同机制）；密钥是
+    # SECRET_KEY 派生的 Fernet，支持私钥登录时此列留空。
+    ssh_host: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    ssh_port: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ssh_username: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    ssh_password_encrypted: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # 私钥文件路径（可选，与密码二选一）：路径存**后端服务器本地**的文件路径
+    # （asyncssh client_keys 直接读），不是密钥本体——密钥文件由运维放到后端机器上。
+    ssh_key_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
     thread_groups: Mapped[list["PerfThreadGroup"]] = relationship(
         back_populates="plan", cascade="all, delete-orphan", lazy="selectin"
@@ -70,7 +81,7 @@ class PerfPlan(IDMixin, TimestampMixin, Base):
 
 
 class PerfThreadGroup(IDMixin, Base):
-    """线程组：并发用户数、加压、持续时间。"""
+    """线程组：并发用户数、加压、持续时间、目标 RPS、参数化数据集。"""
     __tablename__ = "perf_thread_groups"
 
     plan_id: Mapped[int] = mapped_column(ForeignKey("perf_plans.id", ondelete="CASCADE"), index=True)
@@ -78,8 +89,41 @@ class PerfThreadGroup(IDMixin, Base):
     users: Mapped[int] = mapped_column(Integer, default=10)
     spawn_rate: Mapped[int] = mapped_column(Integer, default=1)
     duration_sec: Mapped[int] = mapped_column(Integer, default=60)
-    # 引用接口，JSON 数组：[{"api_id":1,"weight":1}]
+    # 引用接口，JSON 两种形状（读侧兼容，见 perf._parse_group_apis）：
+    #   [1,2]                              —— 全部权重 1（旧形状，新写入仅在无自定义权重时用）
+    #   [{"api_id":1,"weight":3}, ...]     —— 加权轮转（2026-09-08 起）
     apis: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 目标 RPS（可选）：设置后压测从"全速压"切到"吞吐量目标"，均摊到每个并发用户
+    # （locust constant_throughput(rps/users)）。None = 不限速，按最快速度压。
+    rps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 参数化数据集（可选）：一个虚拟用户绑定一行（user_index % 行数），用户即账号。
+    # 刻意不建外键：数据集可被单独删除，压测配置不该被级联牵连（与 PerfResult.group_id 同心智）。
+    param_dataset_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 阶梯加压场景（可选，JMeter Custom Thread Groups 风格）。JSON 数组：
+    #   [{"users": 50, "ramp_sec": 10, "hold_sec": 60}, ...]
+    # 累计并发语义：阶段 i 先在 ramp_sec 秒内把并发从上一阶段的值爬到 users，
+    # 再持住 hold_sec 秒；总时长 = Σ(ramp+hold)。非空时优先生效，users/spawn_rate/
+    # duration_sec 退化为遗留字段（简单模式仍用它们）。回落（后段 users 更低）合法，
+    # 引擎按段表自然 ramp-down。
+    stages: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 前置条件执行时机。``on_start``（默认）= 每个虚拟用户开跑前执行一次，之后整场复用
+    # 结果；``per_request`` = 每次请求前都重跑一遍，与自动化那条路一致（接口资产级
+    # pre_script 每次被步骤引用都跑一次，见 runner/fixtures.py）。
+    #
+    # 默认必须是 on_start：既有场景多是“先登录拿 token 再压”，改成每请求重登录会性能雪崩。
+    # 一次性凭据（验证码、nonce、一次性 token）才需要 per_request——on_start 下第二个
+    # 请求起就在拿已被消费的凭据打，服务端只会回业务错误码，而 HTTP 仍是 200。
+    #
+    # 代价要说清：per_request 下每请求多付一次前置开销（验证码 OCR 实测约 107ms），
+    # 此时 TPS 天花板是**压测机的前置处理能力**，不是被测系统的能力。
+    pre_mode: Mapped[str] = mapped_column(String(16), default="on_start", server_default="on_start")
+    # —— SLA 门限（三列全空 = 不设门槛，压完即过；任一越线 → 终态判 failed 并进通知）——
+    # tps 下限：吞吐量低于它算不达标（容量回退的信号）
+    sla_tps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # P95 响应上限（ms）
+    sla_p95_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 错误率上限（百分比 0~100）
+    sla_error_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     plan: Mapped["PerfPlan"] = relationship(back_populates="thread_groups")
 
@@ -89,8 +133,17 @@ class PerfResult(IDMixin, TimestampMixin, Base):
     __tablename__ = "perf_results"
 
     plan_id: Mapped[int] = mapped_column(ForeignKey("perf_plans.id", ondelete="CASCADE"), index=True)
+    # 发起本次压测的线程组。刻意不建外键：线程组可被单独删除，历史结果不该跟着消失；
+    # 展示时组名查不到就显示 id（与 ScheduleTask.last_record_id 同一心智）。
+    group_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 运行状态: running / done / failed / stopped。/perf/run 改后台执行后，结果行在
+    # **开跑前**就落库（前端靠它挂 SSE 流），跑完由后台任务回写终态；历史行由迁移补 "done"。
+    status: Mapped[str] = mapped_column(String(16), default="done", server_default="done", index=True)
     # 指标 JSON: cpu / rt / tps / concurrency / error_rate 时序
     metrics: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 失败原因（failed 行往往没有 metrics 可读，原因必须单独有落点）。
+    # 引擎降级说明仍走 metrics.engine_note——那是「跑完了但换了个引擎」，不是失败。
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
     avg_rt_ms: Mapped[int] = mapped_column(Integer, default=0)
     tps: Mapped[int] = mapped_column(Integer, default=0)
     error_rate: Mapped[float] = mapped_column(Float, default=0.0)  # 百分比（0~100），与 metrics 内 error_rate 一致
@@ -118,8 +171,10 @@ class CiTrigger(IDMixin, TimestampMixin, Base):
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(128))
     token: Mapped[str] = mapped_column(String(64), index=True)
-    target_type: Mapped[str] = mapped_column(String(16), default="suite")
-    target_id: Mapped[int] = mapped_column(Integer)
+    target_type: Mapped[str] = mapped_column(String(16), default="suite")  # suite / case / perf
+    target_id: Mapped[int] = mapped_column(Integer)  # perf 时是 perf_thread_groups.id
+    # 压测触发时选用的执行环境（case/suite 走 build_plan 的 env 参数）。可空 = 不指定。
+    env_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     enabled: Mapped[int] = mapped_column(Integer, default=1)
 
 
@@ -146,11 +201,14 @@ class ScheduleTask(IDMixin, TimestampMixin, Base):
     daily_time: Mapped[str] = mapped_column(String(5), default="02:00")
     jitter_max_minutes: Mapped[int] = mapped_column(Integer, default=30)
 
-    # —— 执行目标（二选一，与 CiTrigger 同一心智模型）——
-    # cases：case_ids 生效；suite：suite_id 生效。
+    # —— 执行目标（三选一，与 CiTrigger 同一心智模型）——
+    # cases：case_ids 生效；suite：suite_id 生效；perf：perf_group_id 生效（定时压测）。
     target_type: Mapped[str] = mapped_column(String(16), default="cases")
     case_ids: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON 整数数组
     suite_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 定时压测的目标线程组。刻意不建外键：线程组可被单独删除，定时任务不该跟着消失
+    # （与 last_record_id 同心智）；删除时由调度器分支报 NotFoundError 写进 last_error。
+    perf_group_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     env_id: Mapped[int | None] = mapped_column(ForeignKey("environments.id"), nullable=True)
 
     # —— 浏览器（多选，每个各跑一遍）——

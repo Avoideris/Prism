@@ -1,11 +1,13 @@
 """仪表盘统计 API 路由：聚合平台核心指标。"""
+import json
+
 from fastapi import APIRouter, Depends
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import get_current_user_dep
 from app.database import get_db
-from app.models.execution import ExecutionRecord
+from app.models.execution import ExecutionRecord, PerfResult
 from app.models.project import Project
 from app.models.system import User
 from app.models.testdesign import TestCase
@@ -121,3 +123,46 @@ async def exec_trend(
             }
         )
     return {"code": 200, "message": "success", "data": series}
+
+
+@router.get("/perf-summary")
+async def perf_summary(
+    limit: int = 5,
+    _: User = Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """性能压测摘要：最近几条终态压测的关键指标（PRD DB-05）。
+
+    只取终态行（done/failed/stopped）：running 的行 metrics 还是空的，放进来只会
+    显示一排 0。展示口径以 metrics JSON 为准（反规范化的整数列会被截断，§3.15）。
+    """
+    limit = max(1, min(limit, 20))
+    rows = await db.execute(
+        select(PerfResult)
+        .where(PerfResult.status != "running")
+        .order_by(PerfResult.id.desc())
+        .limit(limit)
+    )
+    out = []
+    for r in rows.scalars().all():
+        try:
+            m = json.loads(r.metrics) if r.metrics else {}
+        except Exception:  # noqa: BLE001
+            m = {}
+        out.append(
+            {
+                "id": r.id,
+                "plan_id": r.plan_id,
+                "group_id": r.group_id,
+                "status": r.status,
+                "tps": m.get("tps", r.tps),
+                "avg_rt_ms": m.get("avg_rt_ms", r.avg_rt_ms),
+                "p95_ms": m.get("p95_ms"),
+                "error_rate": float(r.error_rate),
+                "concurrency": m.get("concurrency"),
+                "engine": m.get("engine"),
+                "sla_violations": m.get("sla_violations"),
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+        )
+    return {"code": 200, "message": "success", "data": out}

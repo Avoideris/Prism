@@ -29,9 +29,13 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import queue
 import subprocess
 import sys
+import threading
 import time
+from collections import deque
 from typing import Any
 
 from app.core.child_env import build_child_env
@@ -44,12 +48,11 @@ _OUTPUT_CAP = 4000
 # 用字符串把代码寄生子进程，避免依赖额外文件。
 # `__OUTPUT_CAP__` 是占位符（见文件末尾的 replace）——这段源码里有 f-string 的花括号，
 # 不能用 str.format。
-_PY_RUNNER = '''
+# 沙箱核心：受限内置 + 注入能力 + 每请求执行体 `_run_once`。一次性模式（_PY_RUNNER）
+# 与常驻模式（_PY_RUNNER_LOOP）共用这一份——沙箱语义只此一处定义，否则两条路
+# 会各自漂移，而“压测跑的沙箱和调试面板跑的沙箱不是同一个”是最难查的一类偏差。
+_SANDBOX_CORE = '''
 import io, json, sys, builtins
-
-data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-variables = data.get("variables", {})
-pre_script = data.get("script", "")
 
 # 受限内置白名单：屏蔽 open/exec/eval/__import__/compile/globals/locals 等危险项。
 # 用 builtins 模块显式取属性，避免 __builtins__ 在子进程为 module/dict 的歧义。
@@ -88,6 +91,7 @@ def set_var(key, value):
 _HTTP_TIMEOUT_CAP = 15.0
 _HTTP_BODY_CAP = 5 * 1024 * 1024
 _OCR_ENGINE = []
+_HTTP_CLIENT = []
 
 
 def _prism_uuid4():
@@ -118,12 +122,22 @@ def _prism_check_url(url):
     return str(url)
 
 
-def _prism_captcha_ocr(url, timeout=10):
+def _prism_captcha_ocr(url, timeout=10, charset=None):
     """GET 一张验证码图 → ddddocr 识别 → 回字符串。
 
     失败一律抛异常（前置失败的语义由调用方定：接口级只让该步 error，
     用例级整例 error）。错误话术里**不带响应正文**：带了就等于把这个函数
     变成内网响应回显口。
+
+    ``charset``：可选的字符白名单（如 ``"0123456789abcdefghijklmnopqrstuvwxyz"``）。
+    给了就检查识别结果——**出现白名单外的字符即判定这张图没认出来，回空串**，
+    由调用方的重试循环换一张图重取；不抛异常，因为「认错」不是错误，是要重来。
+
+    为什么值得多这一道：模型的字符库有 8000+ 个字（含汉字、标点），而验证码通常只用
+    小写字母+数字。2026-09-10 真机取证 150 张图，4 次误识别里有 2 次是 ``zb-u``（连
+    字符）、``户efd``（汉字）——这类出界结果 100% 是错的，服务端必回「验证码错误」，
+    但旧实现只校验长度，照样把它送出去当答案。剩下的「界内但认错」（如把 q 认成 g）
+    客户端判不了，那部分是模型精度的天花板。
     """
     target = _prism_check_url(url)
     import httpx
@@ -132,9 +146,15 @@ def _prism_captcha_ocr(url, timeout=10):
         limit = min(float(timeout), _HTTP_TIMEOUT_CAP)
     except Exception:
         limit = 10.0
+    # 客户端复用（同 _OCR_ENGINE 的理由，但省得更多）：httpx.Client() 构造要初始化 SSL
+    # 上下文（读解整个 CA 包），实测 **1.7 秒/次**——即使目标是 http:// 也照付。
+    # 而真正取图只要 83ms、推理 19ms。旧写法每次 with 新建，于是一个带重试的
+    # 脚本（本仓默认验证码脚本最多重试 3 次）要白付 3 遍，自动化与压测两条路同时受害。
+    # 超时改成逐请求传：客户端长命后不能再把 timeout 绑在构造上。
     # 不跟跳转：验证码接口正常直接回图，一旦 302 就说明地址写错了（或被引到别处）
-    with httpx.Client(timeout=limit, follow_redirects=False) as client:
-        resp = client.get(target)
+    if not _HTTP_CLIENT:
+        _HTTP_CLIENT.append(httpx.Client(follow_redirects=False))
+    resp = _HTTP_CLIENT[0].get(target, timeout=limit)
     if resp.status_code != 200:
         raise RuntimeError("取验证码图失败：HTTP " + str(resp.status_code))
     body = resp.content
@@ -158,37 +178,85 @@ def _prism_captcha_ocr(url, timeout=10):
         # show_ad=False 必须给：那条广告是 print 到 stdout 的，而 stdout 在本进程里
         # 同时是 JSON 回传通道（exec 期间虽已被 _captured 接走，但不值得赌这一手）。
         _OCR_ENGINE.append(ddddocr.DdddOcr(show_ad=False))
-    return _OCR_ENGINE[0].classification(body)
+    text = _OCR_ENGINE[0].classification(body)
+    if charset:
+        allow = set(str(charset))
+        stray = [ch for ch in text if ch not in allow]
+        if stray:
+            # print 走脚本的 output（exec 期间 stdout 已被接走），排查时能看到丢了什么
+            print("识别出白名单外的字符", "".join(stray), "，丢弃重取：", text)
+            return ""
+    return text
 
-_locals = {
-    "set_var": set_var,
-    "variables": variables,
-    "uuid4": _prism_uuid4,
-    "captcha_ocr": _prism_captcha_ocr,
-}
+def _run_once(pre_script, vars_in):
+    """跑一段前置脚本，回 {ok, variables, output, set_keys, error?}。
 
-restricted_globals = {"__builtins__": _builtins, "__name__": "__sandbox__"}
+    ``variables`` / ``_set_keys`` 必须是**模块级**名字：set_var 按全局名查它们，
+    每请求在这里重绑一次，常驻模式下上一请求的变量就不会漏到下一请求。
+    """
+    global variables, _set_keys
+    variables = vars_in
+    _set_keys = []
+    _locals = {
+        "set_var": set_var,
+        "variables": variables,
+        "uuid4": _prism_uuid4,
+        "captcha_ocr": _prism_captcha_ocr,
+    }
+    restricted_globals = {"__builtins__": _builtins, "__name__": "__sandbox__"}
 
-# print 在白名单里（脚本调试全靠它），但它写的是 sys.stdout —— 而 stdout 同时是
-# 本进程回传 JSON 的通道。不接走的话，一个 print 就把 JSON 前面拼上一段脏数据，
-# 父进程只会报"子进程输出解析失败"，跟 print 毫无关系。
-_captured = io.StringIO()
-_real_stdout = sys.stdout
-sys.stdout = _captured
-try:
-    exec(compile(pre_script, "<precondition>", "exec"), restricted_globals, _locals)
-    out = {"ok": True, "variables": variables}
-except Exception as e:
-    out = {"ok": False, "error": f"{type(e).__name__}: {e}", "variables": variables}
-finally:
-    sys.stdout = _real_stdout
-out["output"] = _captured.getvalue()[:__OUTPUT_CAP__]
-# 报错分支也要带 set_keys：脚本可能先 set 了两个变量、第三句才炸，
-# 调试面板得能显示"炸之前已经赋了这些"。
-out["set_keys"] = _set_keys
+    # print 在白名单里（脚本调试全靠它），但它写的是 sys.stdout —— 而 stdout 同时是
+    # 本进程回传 JSON 的通道。不接走的话，一个 print 就把 JSON 前面拼上一段脏数据，
+    # 父进程只会报"子进程输出解析失败"，跟 print 毫无关系。
+    _captured = io.StringIO()
+    _real_stdout = sys.stdout
+    sys.stdout = _captured
+    try:
+        exec(compile(pre_script, "<precondition>", "exec"), restricted_globals, _locals)
+        out = {"ok": True, "variables": variables}
+    except Exception as e:
+        out = {"ok": False, "error": f"{type(e).__name__}: {e}", "variables": variables}
+    finally:
+        sys.stdout = _real_stdout
+    out["output"] = _captured.getvalue()[:__OUTPUT_CAP__]
+    # 报错分支也要带 set_keys：脚本可能先 set 了两个变量、第三句才炸，
+    # 调试面板得能显示"炸之前已经赋了这些"。
+    out["set_keys"] = _set_keys
+    return out
+'''
+
+# 一次性尾巴：读整个 stdin → 跑一次 → 写裸 JSON 后退出（自动化/调试面板走这条）。
 # 回传也走二进制：子进程的 sys.stdout 在中文 Windows 上是 gbk，非 ASCII 会再坏一次。
+_ONESHOT_TAIL = '''
+data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+out = _run_once(data.get("script", ""), data.get("variables", {}))
 sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False, default=str).encode("utf-8"))
-'''.replace("__OUTPUT_CAP__", str(_OUTPUT_CAP))
+'''
+
+# 常驻尾巴：逐行收请求、逐行回结果，进程不退。收益全在 `_OCR_ENGINE` 跨请求复用：
+# 一次性模式每次都要重付“解释器启动 + import ddddocr + 载 onnx 模型”（实测 3.8s），
+# 常驻后只剩“取图 + 推理”（实测 126ms）。
+# 协议故意用行分隔：json.dumps 会把脚本/输出里的换行转义掉，单行不会被撞碎。
+# 用显式 readline 而不是 `for _line in sys.stdin.buffer`：后者带预读缓冲，会探下一块
+# 数据而阻塞，把一问一答变成半死锁。
+_LOOP_TAIL = '''
+while True:
+    _line = sys.stdin.buffer.readline()
+    if not _line:
+        break
+    _line = _line.strip()
+    if not _line:
+        continue
+    _req = json.loads(_line.decode("utf-8"))
+    out = _run_once(_req.get("script", ""), _req.get("variables", {}))
+    sys.stdout.buffer.write(
+        (json.dumps(out, ensure_ascii=False, default=str) + "\\n").encode("utf-8")
+    )
+    sys.stdout.buffer.flush()
+'''
+
+_PY_RUNNER = (_SANDBOX_CORE + _ONESHOT_TAIL).replace("__OUTPUT_CAP__", str(_OUTPUT_CAP))
+_PY_RUNNER_LOOP = (_SANDBOX_CORE + _LOOP_TAIL).replace("__OUTPUT_CAP__", str(_OUTPUT_CAP))
 
 
 def run_pre_python(script: str, variables: dict[str, Any], timeout: float = 30.0) -> dict:
@@ -225,6 +293,185 @@ def run_pre_python(script: str, variables: dict[str, Any], timeout: float = 30.0
         return json.loads(proc.stdout.decode("utf-8"))
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": f"子进程输出解析失败: {e}", "variables": variables}
+
+
+class PreconditionPool:
+    """常驻前置 worker 池（只给压测用）。
+
+    ``run_pre_python`` 每次调用都要重开一个解释器并重载 onnx 模型（实测 3.8s/次）。
+    功能测试一个用例只跑一两次，这个代价无所谓；压测要每请求跑一次，它就是死刑。
+    池里的 worker 进程不退，模型只载一次，每请求只剩“取图 + 推理”（实测 126ms）。
+
+    为什么是多进程而不是进程内执行：OCR 是 CPU 密集（实测 25ms/次）。locust 跑在
+    gevent 单线程里，进程内推理会把 hub 阻住，全场上限就是 1/25ms；散到多进程
+    反而能吃满多核。同时保住了子进程隔离与 ``build_child_env`` 的环境剥离。
+
+    并发模型：空闲 worker 放在 ``queue.Queue`` 里。该队列底层是 threading 原语，gevent
+    monkey patch 后自动变成协程原语（等待时让出），没 patch 时就是普通线程安全队列——
+    两边都对，所以本模块不需要 ``import gevent``（自动化路径也 import 本模块，
+    挂上 gevent 依赖等于把压测的包塞给功能测试）。
+
+    超时语义沿用 ``locust_runner`` 已有的看门狗路子：readline 是阻塞的，子进程卡死
+    不出行时只有 kill 能让它 EOF。（Windows 上 select 盯不了管道，别改成 select。）
+    """
+
+    def __init__(self, size: int = 0, timeout: float = 30.0) -> None:
+        self._size = max(1, int(size or (os.cpu_count() or 4)))
+        self._timeout = timeout
+        self._free: queue.Queue = queue.Queue()
+        self._all: list[subprocess.Popen] = []
+        self._tails: dict[int, deque] = {}
+        self._lock = threading.Lock()
+        self._closed = False
+
+    # ---- worker 生命周期 ----
+
+    def _spawn(self) -> subprocess.Popen:
+        proc = subprocess.Popen(  # noqa: S603
+            [sys.executable, "-c", _PY_RUNNER_LOOP],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=build_child_env(),
+        )
+        # stderr 必须有人持续读：常驻进程一旦把管道写满就写阻塞，表现成“卡死”。
+        # 只留尾巴做诊断（与 locust_runner._drain_stderr 同口径）。
+        tail: deque = deque(maxlen=20)
+        self._tails[id(proc)] = tail
+
+        def _drain() -> None:
+            try:
+                for ln in proc.stderr:  # type: ignore[union-attr]
+                    tail.append(ln.decode("utf-8", "replace").rstrip())
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=_drain, daemon=True).start()
+        return proc
+
+    def _discard(self, proc: subprocess.Popen) -> None:
+        """干掉一个不可信的 worker。不往 _free 里放，下次 acquire 会重建。"""
+        with self._lock:
+            if proc in self._all:
+                self._all.remove(proc)
+        self._tails.pop(id(proc), None)
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _acquire(self) -> subprocess.Popen:
+        try:
+            return self._free.get_nowait()
+        except queue.Empty:
+            pass
+        with self._lock:
+            if len(self._all) < self._size:
+                proc = self._spawn()
+                self._all.append(proc)
+                return proc
+        # 池满且全忙：等一个。等待上限沿用单次执行超时，不另立一个旋钮。
+        return self._free.get(timeout=self._timeout)
+
+    # ---- 对外接口 ----
+
+    def run(
+        self, script: str, variables: dict[str, Any], timeout: float | None = None
+    ) -> dict:
+        """跑一段前置脚本。返回结构与 :func:`run_pre_python` 完全对齐。"""
+        if self._closed:
+            return {"ok": False, "error": "前置 worker 池已关闭", "variables": variables}
+        limit = self._timeout if timeout is None else timeout
+        try:
+            proc = self._acquire()
+        except queue.Empty:
+            return {"ok": False, "error": "前置 worker 池繁忙超时", "variables": variables}
+
+        payload = json.dumps(
+            {"script": script, "variables": variables}, ensure_ascii=False, default=str
+        )
+        # 看门狗：readline 阻塞，kill 才能造出 EOF 让它返回。
+        watchdog = threading.Timer(limit, proc.kill)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            proc.stdin.write((payload + "\n").encode("utf-8"))  # type: ignore[union-attr]
+            proc.stdin.flush()  # type: ignore[union-attr]
+            line = proc.stdout.readline()  # type: ignore[union-attr]
+        except Exception as e:  # noqa: BLE001
+            self._discard(proc)
+            return {
+                "ok": False,
+                "error": f"前置 worker 通信失败: {e}",
+                "variables": variables,
+            }
+        finally:
+            watchdog.cancel()
+
+        if not line:
+            # EOF：worker 被看门狗 kill 了，或自己死了。两者都不能再用。
+            detail = " | ".join(self._tails.get(id(proc)) or ()) or "无 stderr"
+            self._discard(proc)
+            return {
+                "ok": False,
+                "error": f"前置脚本执行超时或 worker 异常退出（{detail[:300]}）",
+                "variables": variables,
+            }
+        try:
+            out = json.loads(line.decode("utf-8"))
+        except Exception as e:  # noqa: BLE001
+            # 协议失同步后该 worker 的后续回包全会错位，只能丢掉重建。
+            self._discard(proc)
+            return {
+                "ok": False,
+                "error": f"前置 worker 输出解析失败: {e}",
+                "variables": variables,
+            }
+        self._free.put(proc)
+        return out
+
+    def close(self) -> None:
+        """收工：关 stdin 让 worker 自然退出，死不退的 kill。重复调用无害。"""
+        self._closed = True
+        with self._lock:
+            procs, self._all = list(self._all), []
+        for proc in procs:
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            except Exception:  # noqa: BLE001
+                pass
+        for proc in procs:
+            try:
+                proc.wait(timeout=3)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+        self._tails.clear()
+
+    def __enter__(self) -> PreconditionPool:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+
+def run_pre_python_pooled(
+    script: str,
+    variables: dict[str, Any],
+    pool: PreconditionPool | None,
+    timeout: float = 30.0,
+) -> dict:
+    """走常驻池执行 Python 前置脚本；``pool`` 为 None 时退回一次性子进程。
+
+    退回而不报错是故意的：调用方（引擎）可能在没建池的路径上调到这里，此时慢一点
+    总比整条压测失败强。两条路的返回结构完全一致。
+    """
+    if pool is None:
+        return run_pre_python(script, variables, timeout=timeout)
+    return pool.run(script, variables, timeout=timeout)
 
 
 def _quickjs_available() -> bool:

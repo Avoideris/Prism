@@ -404,6 +404,189 @@ def _per_api_table(m: dict[str, Any]) -> str:
     )
 
 
+
+
+def _request_samples_section(m: dict[str, Any]) -> str:
+    """请求历史区（View Results Tree 对标）：每条请求的名称/请求头/参数/体/状态码/
+    响应体/断言明细——"成没成功"与"为什么失败"在这张表里自己说话。
+
+    metrics.request_samples 每条 = {ts, name, method, url, req_headers, req_params,
+    req_body, status_code, resp_body, rt_ms, ok, err?, assertions?}。
+    上限 100 条（采集侧），这里折叠成交互式 <details>：默认收起、点开看单条详情；
+    失败请求排前面并标红。无样本（历史记录）诚实跳过。
+    """
+    rows = m.get("request_samples") or []
+    if not rows:
+        return ""
+    ordered = sorted(rows, key=lambda r: (1 if r.get("ok") else 0, -(r.get("rt_ms") or 0)))
+    items: list[str] = []
+    for i, r in enumerate(ordered[:50]):  # 报告页面渲染上限（明细已截断，50 条可读性优先）
+        ok = bool(r.get("ok"))
+        badge = "<span style='color:#188038;font-weight:600'>✔ 成功</span>" if ok             else "<span style='color:#e5484d;font-weight:600'>✘ 失败</span>"
+        err_html = (
+            f"<div class='rs-line'><b>错误：</b>"
+            f"<span style='color:#e5484d'>{escape(str(r.get('err')))}</span></div>"
+            if r.get("err") else ""
+        )
+        assertions = r.get("assertions") or []
+        a_rows = "".join(
+            "<tr>"
+            f"<td>{escape(str(a.get('type') or ''))}</td>"
+            f"<td>{escape(str(a.get('expected')))}</td>"
+            f"<td>{escape(str(a.get('actual')))}</td>"
+            f"<td style='color:{'#188038' if a.get('status') == 'passed' else '#e5484d'};"
+            f"font-weight:600'>{a.get('status') or ''}</td>"
+            f"<td>{escape(str(a.get('error') or ''))}</td>"
+            "</tr>"
+            for a in assertions
+        )
+        a_block = (
+            "<div class='rs-line'><b>断言明细：</b>"
+            "<table style='width:100%;margin-top:4px;border-collapse:collapse'>"
+            "<tr style='text-align:left;color:#6b7686'>"
+            "<th style='padding:2px 6px'>类型</th><th style='padding:2px 6px'>期望</th>"
+            "<th style='padding:2px 6px'>实际</th><th style='padding:2px 6px'>结果</th>"
+            "<th style='padding:2px 6px'>说明</th></tr>"
+            f"{a_rows}</table></div>"
+            if assertions else ""
+        )
+        title = (
+            f"{'✘' if not ok else '✔'} {escape(str(r.get('name', '')))} · "
+            f"{escape(str(r.get('method', '')))} · {r.get('status_code') or '—'} · "
+            f"{r.get('rt_ms') or 0}ms"
+        )
+        color = "#e5484d" if not ok else "#20242b"
+        items.append(
+            f"<details{' open' if not ok and i < 3 else ''}>"
+            f"<summary style='color:{color};cursor:pointer;padding:4px 0'>{title} {badge}</summary>"
+            f"<div style='padding:6px 10px;background:#f8f9fa;border-radius:6px;margin:4px 0'>"
+            f"<div class='rs-line'><b>请求头：</b>"
+            f"<pre class='rs-pre'>{escape(json_dump_pretty(r.get('req_headers')))}</pre></div>"
+            f"<div class='rs-line'><b>参数：</b>"
+            f"<pre class='rs-pre'>{escape(json_dump_pretty(r.get('req_params')))}</pre></div>"
+            f"<div class='rs-line'><b>请求体：</b><pre class='rs-pre'>{escape(str(r.get('req_body') or ''))}</pre></div>"
+            f"<div class='rs-line'><b>响应体：</b><pre class='rs-pre'>{escape(str(r.get('resp_body') or ''))}</pre></div>"
+            f"{err_html}{a_block}"
+            f"</div></details>"
+        )
+    return (
+        "<section class='pf-table' id='request-history'><h3>请求历史（前 50 条，失败优先）</h3>"
+        "<p style='color:#6b7686;font-size:12px;margin:4px 0 8px'>"
+        "点开任意一条看请求头/参数/请求体/响应体与断言明细——成功与失败都留了样本。</p>"
+        f"{chr(10).join(items)}</section>"
+    )
+
+
+def json_dump_pretty(v: Any) -> str:
+    """请求历史的 dict 字段美化为缩进 JSON（读起来像日志而不是一行挤一起）。"""
+    import json as _json
+
+    try:
+        return _json.dumps(v, ensure_ascii=False, indent=2) if not isinstance(v, str) else v
+    except Exception:  # noqa: BLE001
+        return str(v)
+
+
+def json_dump_cn(v: Any) -> str:
+    import json as _json
+
+    try:
+        return _json.dumps(v, ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        return str(v)
+
+
+def _cpu_timeline_chart(m: dict[str, Any]) -> str:
+    """被测端 CPU 曲线（SSH 周期采样）：metrics.cpu_timeline = [{sec, cpu}]。
+
+    与 RPS 时序图同款视觉；无数据（没配 SSH/采样失败/历史记录）诚实跳过。
+    """
+    pts = m.get("cpu_timeline") or []
+    if not pts:
+        return ""
+    width, height, pad = 720, 160, 28
+    n = len(pts)
+    max_cpu = max(100.0, max((p.get("cpu") or 0) for p in pts))
+    step = (width - pad * 2) / max(n - 1, 1)
+    def _x(i: int) -> float:
+        return pad + i * step
+    def _y(v: float) -> float:
+        return height - pad - (v / max_cpu) * (height - pad * 2)
+    poly_pts = " ".join(f"{_x(i):.1f},{_y(p.get('cpu') or 0):.1f}" for i, p in enumerate(pts))
+    # 60% 建议线（虚线）：被测端 CPU 常用告警水位
+    return (
+        f"<section class='pf-chart'><h3>被测端 CPU（SSH 周期采样，{n} 点）</h3>"
+        f"<svg viewBox='0 0 {width} {height}' role='img' aria-label='CPU timeline'>"
+        f"<line x1='{pad}' y1='{_y(60):.1f}' x2='{width - pad}' y2='{_y(60):.1f}' "
+        f"stroke='#e5a13d' stroke-dasharray='4 3' stroke-width='1'/>"
+        f"<text x='{width - pad - 64}' y='{_y(60) - 4:.1f}' font-size='10' fill='#e5a13d'>60% 水位</text>"
+        f"<polyline fill='none' stroke='#3b82f6' stroke-width='1.5' points='{poly_pts}'/>"
+        f"<line x1='{pad}' y1='{height - pad}' x2='{width - pad}' y2='{height - pad}' "
+        f"stroke='#d8dde3' stroke-width='1'/>"
+        f"<text x='{pad}' y='{height - 8}' font-size='10' fill='#9aa4b2'>0s</text>"
+        f"<text x='{width - pad - 40}' y='{height - 8}' font-size='10' fill='#9aa4b2'>"
+        f"{pts[-1].get('sec', 0)}s</text>"
+        f"</svg></section>"
+    )
+
+
+def _top_errors_table(m: dict[str, Any]) -> str:
+    """高频错误榜：断言失败/连接失败的消息摘要（summarize 聚的 top_errors）。
+
+    只在 metrics 带非空 `top_errors` 时才画——历史记录/未启用断言的压测没有这块，
+    诚实跳过（与 per_api 同口径）。错误率为 0 时没有失败样本，自然也是空表不画。
+    """
+    rows = m.get("top_errors") or []
+    if not rows:
+        return ""
+    total = sum(int(r.get("count", 0) or 0) for r in rows)
+    trs: list[str] = []
+    for r in rows:
+        cnt = int(r.get("count", 0) or 0)
+        share = cnt / total * 100 if total else 0
+        trs.append(
+            "<tr>"
+            f"<td class='err'>{escape(str(r.get('msg', '')))}</td>"
+            f"<td class='num'>{_num(cnt, 0)}</td>"
+            f"<td class='num'>{_num(share)}%</td>"
+            "</tr>"
+        )
+    return (
+        "<section class='pf-table'><h3>高频错误</h3>"
+        "<table><thead><tr>"
+        "<th>错误（截前 5 类）</th><th class='num'>次数</th><th class='num'>占失败比</th>"
+        f"</tr></thead><tbody>{''.join(trs)}</tbody></table></section>"
+    )
+
+
+def _error_samples_table(m: dict[str, Any]) -> str:
+    """错误样本表（对标错误钻取的"错在哪"）：前 N 条失败请求的报文细节。
+
+    只有 metrics 带非空 `error_samples` 才画（历史记录/断言全过的压测没有这块）。
+    body 已在采集侧截断到 300 字符，这里再防一道 XSS（escape）。
+    """
+    rows = m.get("error_samples") or []
+    if not rows:
+        return ""
+    trs: list[str] = []
+    for r in rows:
+        sc = r.get("status_code")
+        trs.append(
+            "<tr>"
+            f"<td>{escape(str(r.get('msg', '')))}</td>"
+            f"<td>{escape(_short_api_name(str(r.get('name', ''))))}</td>"
+            f"<td class='num'>{sc if sc is not None else '—'}</td>"
+            f"<td class='mono'>{escape(str(r.get('body', '')))}</td>"
+            "</tr>"
+        )
+    return (
+        "<section class='pf-table'><h3>错误样本（前 20 条）</h3>"
+        "<table><thead><tr>"
+        "<th>错误</th><th>接口</th><th class='num'>状态码</th><th>响应体片段</th>"
+        f"</tr></thead><tbody>{''.join(trs)}</tbody></table></section>"
+    )
+
+
 def render_perf_document(
     *,
     result_id: int,
@@ -438,7 +621,11 @@ def render_perf_document(
         f"{_cards(m)}"
         f"{_charts(m)}"
         f"{_distribution_charts(m)}"
+        f"{_cpu_timeline_chart(m)}"
+        f"{_request_samples_section(m)}"
         f"{_per_api_table(m)}"
+        f"{_top_errors_table(m)}"
+        f"{_error_samples_table(m)}"
         "<p class='pf-foot'>本报告由 Prism 平台按压测结果生成 · 自包含单文件，可下载、可转发</p>"
         "</main></body></html>"
     )
@@ -508,5 +695,12 @@ _PERF_CSS = (
     ".pf-table td{color:#20242b;font-variant-numeric:tabular-nums;word-break:break-all}"
     ".pf-table .num{text-align:right}"
     ".pf-table td.err{color:#e5484d;font-weight:600}"
+    # 错误样本的响应体片段：等宽小字 + 灰底，读起来像日志而不是表格文本
+    ".pf-table td.mono{font-family:ui-monospace,Consolas,monospace;font-size:11px;"
+    "color:#5b6472;background:#f6f7f9;max-width:420px}"
+    # 请求历史的报文块：等宽可换行 + 高度上限内滚动，完整内容都在（截断只在采集侧）
+    "pre.rs-pre{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:#3d4550;"
+    "background:#f6f7f9;border-radius:4px;padding:6px 8px;margin:4px 0 0;"
+    "white-space:pre-wrap;word-break:break-all;max-height:220px;overflow-y:auto}"
     ".pf-foot{color:#9aa4b2;font-size:12px;text-align:center;margin:22px 0 0}"
 )

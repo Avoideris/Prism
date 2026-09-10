@@ -126,8 +126,12 @@ def expand_browsers(browsers: list[str], *, has_ui: bool) -> list[tuple[str, boo
     ]
 
 
+# 目标类型。perf = 定时压测（目标线程组 task.perf_group_id）。
+TARGET_TYPES = ("cases", "suite", "perf")
+
+
 def plan_kwargs(task: ScheduleTask) -> dict[str, Any]:
-    """执行目标 → `build_plan` 入参（二选一，与 CiTrigger 同一模型）。"""
+    """执行目标 → `build_plan` 入参（与 CiTrigger 同一模型）。perf 目标不走这里。"""
     if task.target_type == "suite":
         return {"suite_id": task.suite_id, "env_id": task.env_id}
     try:
@@ -143,6 +147,16 @@ async def run_task_once(db, task: ScheduleTask) -> list[dict]:
     串行而非并发：多浏览器是为了同一批 UI 用例在不同内核上各验一遍，并发起两个有头
     浏览器会互抢焦点，截图与 hover 类步骤会莫名失败。
     """
+    if task.target_type == "perf":
+        # 定时压测：目标线程组，等跑完拿终态。压测没有"浏览器"概念，
+        # SLA 判定在引擎落库时已做（status 已含越线判 failed），这里只透传。
+        from app.services import perf_runs
+
+        out = await perf_runs.run_perf_group_sync(
+            db, task.perf_group_id or 0, env_id=task.env_id, triggered_by="schedule"
+        )
+        return [out]
+
     kwargs = plan_kwargs(task)
     # 先建一份用来判断「目标里有没有 UI 用例」。第一轮复用它，后续轮次重建：
     # run_plan 会改写 plan.workers / plan.notes，复用同一对象会串味。
@@ -187,9 +201,13 @@ def apply_outcome(task: ScheduleTask, outs: list[dict]) -> None:
 
     多浏览器时状态取最差的那个：有一遍红就该报红，否则页面会因为最后一遍恰好绿了
     而把前面的失败盖掉。
+
+    perf 目标 outs 只有单项，且没有 record_id 概念（结果是 perf_results.id，
+    last_record_id 列名沿用但语义是"该次压测的 result_id"——页面上"打开上次记录"
+    对 perf 行不生效，详情去性能页的压测历史看）。
     """
     last = outs[-1] if outs else {}
-    task.last_record_id = last.get("record_id")
+    task.last_record_id = last.get("record_id") or last.get("result_id")
     task.last_status = (
         "failed" if any(o.get("status") == "failed" for o in outs) else last.get("status")
     )

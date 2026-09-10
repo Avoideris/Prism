@@ -28,14 +28,15 @@ router = APIRouter(prefix="/ci", tags=["CI 触发"])
 # 页面上印给用户去 curl 的地址就是这一份，写死了改前缀时它会静默变成假话。
 WEBHOOK_PATH = f"{settings.API_V1_PREFIX}{router.prefix}/trigger"
 
-TARGET_TYPES = ("suite", "case")
+TARGET_TYPES = ("suite", "case", "perf")
 
 
 class CiTriggerIn(BaseModel):
     project_id: int
     name: str
-    target_type: str = "suite"  # suite / case
+    target_type: str = "suite"  # suite / case / perf（perf 时 target_id = 线程组 id）
     target_id: int
+    env_id: int | None = None
     enabled: bool = True
 
 
@@ -51,13 +52,14 @@ class CiTriggerUpdate(BaseModel):
     name: str | None = None
     target_type: str | None = None
     target_id: int | None = None
+    env_id: int | None = None
     enabled: bool | None = None
 
 
 def _check_target_type(value: str) -> str:
-    """`target_type` 只认 suite / case。
+    """`target_type` 只认 suite / case / perf。
 
-    Webhook 端点是 `if target_type == "suite": … else: 按用例跑`，写错值不会报错、
+    Webhook 端点按 target_type 分支执行，写错值不会报错、
     会静默落到用例分支，拿套件 id 当用例 id 去执行——所以在写入口就挡住。
     """
     if value not in TARGET_TYPES:
@@ -87,6 +89,7 @@ async def list_triggers(
                 "token": t.token,
                 "target_type": t.target_type,
                 "target_id": t.target_id,
+                "env_id": t.env_id,
                 "enabled": bool(t.enabled),
                 # 前端那一列「Webhook 地址」读的就是这个字段。以前后端不回它，
                 # 于是页面上显示的是 `undefined`、点「复制地址」复制到的是
@@ -113,6 +116,7 @@ async def create_trigger(
         token=secrets.token_urlsafe(24),
         target_type=_check_target_type(data.target_type),
         target_id=data.target_id,
+        env_id=data.env_id,
         enabled=1 if data.enabled else 0,
     )
     db.add(t)
@@ -153,6 +157,8 @@ async def update_trigger(
         t.target_id = data.target_id
     if data.enabled is not None:
         t.enabled = 1 if data.enabled else 0
+    if "env_id" in data.model_fields_set:
+        t.env_id = data.env_id
     await db.flush()
     await db.refresh(t)
     # token 不在返回里：改配置不该顺手把凭据再抄一遍给调用方（列表端点已经给了，
@@ -165,6 +171,7 @@ async def update_trigger(
             "name": t.name,
             "target_type": t.target_type,
             "target_id": t.target_id,
+            "env_id": t.env_id,
             "enabled": bool(t.enabled),
         },
     }
@@ -228,10 +235,24 @@ async def webhook_trigger(
     # 解析待执行对象 → 统一交给 exec_engine 执行（与手动执行同一实现）。
     # build_plan 内部处理套件展开、顺序、环境 base_url、项目变量、UI 元素
     # 预加载与套件 on_failure 策略，因此 CI 不再有自己的简化分支。
+    env_id = payload.env_id if payload.env_id is not None else trigger.env_id
+    if trigger.target_type == "perf":
+        # 性能触发：目标线程组，同步等跑完（CI 要拿终态当退出码）。
+        # SLA 越线在引擎落库时已判成 status="failed"，这里原样透传——
+        # 调 CI 的流水线看 HTTP 200 + data.status 就能做性能门禁。
+        from app.services import perf_runs
+
+        out = await perf_runs.run_perf_group_sync(
+            db, trigger.target_id, env_id=env_id, triggered_by="ci"
+        )
+        out["trigger"] = trigger.name
+        message = "CI 压测完成" if out["status"] != "failed" else "CI 压测未达标（SLA 越线或执行失败）"
+        return {"code": 200, "message": message, "data": out}
+
     if trigger.target_type == "suite":
-        plan = await build_plan(db, suite_id=trigger.target_id, env_id=payload.env_id)
+        plan = await build_plan(db, suite_id=trigger.target_id, env_id=env_id)
     else:
-        plan = await build_plan(db, case_ids=[trigger.target_id], env_id=payload.env_id)
+        plan = await build_plan(db, case_ids=[trigger.target_id], env_id=env_id)
 
     data = await run_execution(
         db,

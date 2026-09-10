@@ -19,8 +19,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 import pytest
 
-from app.api.v1.perf import _httpx_kwargs, _run_load, _shared_ssl_context
+pytestmark = pytest.mark.real_machine
+
 from app.services import locust_runner
+from app.services.perf_httpx import _httpx_kwargs, _run_load, _shared_ssl_context
 
 
 class _Echo(BaseHTTPRequestHandler):
