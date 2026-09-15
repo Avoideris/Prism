@@ -44,7 +44,13 @@ from app.api.v1 import (
 import app.models  # noqa: F401  确保所有模型注册到 metadata
 from app.config import settings
 from app.core.exceptions import register_exception_handlers
+from app.core.logging import RequestContextMiddleware, setup_logging
 from app.database import Base, engine
+
+# 结构化日志装配（§1.12a）。这里先调一次，覆盖"导入期 → lifespan 之间"的日志；
+# lifespan 里还会再调一次 —— 那时 uvicorn 已经配好自己的 logging，后调的一次才压得住
+# （`setup_logging` 是幂等的，重复调用只替换自己那一个 handler）。
+setup_logging()
 
 
 def _heal_missing_columns(conn):
@@ -161,7 +167,18 @@ async def lifespan(app: FastAPI):
 
     启动时还会清扫上次进程遗留的「处理中」AI 会话：进程被杀时流式生成器不会跑完，
     终态永远写不进库，会话就永久卡在 processing。启动清扫把它改判为事实原因。
+
+    同一条道理适用于异步执行（§1.3）：任务状态落库之后，上个进程遗留的 `running`
+    记录由 `exec_queue.recover_on_startup` 重新排队或判死，随后常驻的消费循环接手。
+
+    另外还会把**存量明文 LLM Key** 就地加密（§1.4）：读侧兼容明文是"迁移没跑完也不宕"
+    的保险，但保险本身不能变成常态。
     """
+    # 再装一次结构化日志（§1.12a）：uvicorn 在导入 app 之前/之后会按自己的
+    # LOGGING_CONFIG 配一遍 handler（且 `propagate=False`），把日志截走。
+    # lifespan 此刻已经跑在 uvicorn 的 logging 之后，这一次调用才真正定下格式。
+    setup_logging()
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         # create_all 只建新表，不会给已存在的表补列。开发期模型加字段后
@@ -185,6 +202,18 @@ async def lifespan(app: FastAPI):
     await _sweep_stuck_generations()
     await _sweep_stuck_perf_runs()
     await _trim_notification_backlog()
+    # 存量明文 LLM Key 就地加密（§1.4）。放在清扫族里：都是"启动时把上个版本留下的
+    # 不一致收口一次"，失败一律不阻断启动。
+    await _encrypt_legacy_llm_keys()
+
+    # 异步执行的持久化队列（§1.3）。**顺序不能反**：先恢复、再起消费循环。循环一起来
+    # 就可能认领，而恢复要改判的正是"被上个进程认领后卡在 running"的那些行——反过来
+    # 就会把本进程刚认领、正在跑的任务判死。
+    from app.services import exec_queue
+
+    queue_tasks: list[asyncio.Task] = []
+    if exec_queue.queue_enabled():
+        await exec_queue.recover_on_startup()
 
     # 定时任务调度循环（§定时任务）。进程内常驻，是 triggered_by="schedule" 的唯一来源。
     # 起在 yield 之前、关在 yield 之后：放到 yield 之后起就永远起不来，
@@ -192,14 +221,26 @@ async def lifespan(app: FastAPI):
     from app.services.scheduler import scheduler_loop
 
     schedule_task = asyncio.create_task(scheduler_loop())
+    if exec_queue.queue_enabled():
+        # EXEC_QUEUE_WORKERS 默认 1（串行）：认领用条件 UPDATE 做乐观锁，调高也不会
+        # 重复跑同一条，但多场 pytest 并发只会互相抢资源（见 config.py 的说明）。
+        queue_tasks = [
+            asyncio.create_task(exec_queue.worker_loop())
+            for _ in range(max(1, int(settings.EXEC_QUEUE_WORKERS)))
+        ]
     try:
         yield
     finally:
         schedule_task.cancel()
-        # 等它真正收尾：不 await 的话进程退出时会留下 "Task was destroyed but it is
+        for task in queue_tasks:
+            task.cancel()
+        # 等它们真正收尾：不 await 的话进程退出时会留下 "Task was destroyed but it is
         # pending" 的噪音，掩盖真正的关停异常。
         with suppress(asyncio.CancelledError):
             await schedule_task
+        for task in queue_tasks:
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 async def _trim_notification_backlog() -> None:
@@ -218,6 +259,42 @@ async def _trim_notification_backlog() -> None:
             print(f"[info] trimmed {removed} over-retention notification(s)", flush=True)
     except Exception as exc:  # noqa: BLE001
         print(f"[warn] trim notification backlog failed (non-fatal): {exc}", flush=True)
+
+
+async def _encrypt_legacy_llm_keys() -> None:
+    """启动回填：把存量**明文** LLM API Key 就地加密（§1.4，对应迁移 0034 的回填段）。
+
+    新建 / 更新 / cc-switch 导入早已统一走 Fernet，读侧也兼容明文；但"兼容"正是明文能
+    一直躺在库里的原因——它能被正常读取，所以功能上看起来没问题，直到有人 dump 一次库，
+    那时泄露的是可以直接拿去花钱的第三方 Key。
+
+    **为什么不能只写迁移**：开发库由 `create_all` + `_heal_missing_columns` 长出来，
+    `alembic_version` 里一行都没有，**永远不跑 alembic**（与
+    `_backfill_chunk_embedding_provenance` / `_backfill_test_script_source` 同理）。
+
+    幂等（结构上已是密文的一律跳过），失败不阻断启动。密钥轮换导致解不开的行只告警不动，
+    理由见 `services/llm_credentials.migrate_plaintext_keys` 的 docstring。
+    """
+    from app.database import async_session_maker
+    from app.services.llm_credentials import migrate_plaintext_keys
+
+    try:
+        async with async_session_maker() as db:
+            counts = await migrate_plaintext_keys(db)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] llm key encryption backfill failed (non-fatal): {exc}", flush=True)
+        return
+    if counts["encrypted"]:
+        print(
+            f"[info] encrypted {counts['encrypted']} legacy plaintext LLM key(s)",
+            flush=True,
+        )
+    if counts["unreadable"]:
+        print(
+            f"[warn] {counts['unreadable']} LLM key(s) are ciphertext the current SECRET_KEY "
+            f"cannot decrypt (rotated?). Left untouched — re-enter them in 大模型配置.",
+            flush=True,
+        )
 
 
 async def _sweep_stuck_perf_runs() -> None:
@@ -317,6 +394,15 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+)
+
+# 请求链路（§1.12a）：分配/沿用 X-Request-Id → 注入日志上下文 → 响应结束时打访问日志。
+# **注册顺序有讲究**：`add_middleware` 是往栈顶插的，所以后注册的在外层。
+# 这里排在 CORS 之后 → 本中间件在 CORS 外层 → 连"预检被 CORSMiddleware 直接短路"
+# 的响应也带上 X-Request-Id。
+app.add_middleware(
+    RequestContextMiddleware,
+    skip_paths=[p.strip() for p in settings.LOG_ACCESS_SKIP_PATHS.split(",") if p.strip()],
 )
 
 # 注册异常处理

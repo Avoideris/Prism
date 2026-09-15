@@ -5,6 +5,8 @@ from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from app.core.logging import REQUEST_ID_HEADER, log_event
+
 logger = logging.getLogger(__name__)
 
 
@@ -78,13 +80,25 @@ def register_exception_handlers(app: FastAPI) -> None:
         # backend.error.log，见 scripts/project.ps1 的 -RedirectStandardError）。
         # 这里再来一次 exception() 就是同一个堆栈打两遍。留一行带路径的摘要，
         # 用来把日志里的堆栈和"哪个请求炸的"对上。
-        logger.error(
-            "未处理异常 %s %s -> %s: %s",
-            request.method,
-            request.url.path,
-            type(exc).__name__,
-            exc,
+        # 结构化事件（§1.12a）：事件名稳定、字段机器可读，可以直接写告警规则
+        # （`event=http.unhandled`），不必靠正则去啃一句拼好的中文。
+        # `detail` 里带 `str(exc)` 是**刻意**的：异常消息只在日志里给运维看，
+        # 上面响应体那段注释说的是"不许回给浏览器"，不是"不许记下来"。
+        # logfmt 渲染会对含空格/等号/换行的值加引号并转义，不会把一行拆散。
+        log_event(
+            logger,
+            logging.ERROR,
+            "http.unhandled",
+            method=request.method,
+            path=request.url.path,
+            error=type(exc).__name__,
+            detail=str(exc),
         )
+        # 把 request id 补回响应头（§1.12a）：500 是本层发的 —— 它在中间件栈的
+        # **最外层**（Starlette 固定如此），`RequestContextMiddleware` 那层的
+        # send 包装看不到这次响应，加不上头。而 500 恰恰是最需要 id 去对日志的。
+        # id 由中间件写进 `scope["state"]`，所以这里读得到（contextvar 读不到）。
+        request_id = getattr(request.state, "request_id", "")
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={
@@ -95,4 +109,5 @@ def register_exception_handlers(app: FastAPI) -> None:
                 ),
                 "data": None,
             },
+            headers={REQUEST_ID_HEADER: request_id} if request_id else None,
         )

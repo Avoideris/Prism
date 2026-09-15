@@ -9,6 +9,7 @@ from app.core.exceptions import (
     TooManyRequestsError,
     UnauthorizedError,
 )
+from app.core.logging import user_id_var
 from app.core.ratelimit import (
     check_login_allowed,
     client_ip,
@@ -44,6 +45,11 @@ async def get_current_user_dep(
     user = await db.get(User, int(user_id))
     if not user or not user.is_active:
         raise UnauthorizedError("用户不存在或已禁用")
+    # 把认证结果写进日志上下文（§1.12a）：访问日志那一行因此能带上"是谁"。
+    # 写在这里而不是中间件里 —— 中间件在认证之前跑，那时还不知道用户；
+    # 而它是**纯 ASGI** 中间件、与这里同一个 task，所以这个写回得去（见 core/logging.py）。
+    # 只放 id 不放用户名：日志是长期留存物，用户名改了以后对不上，id 才是稳定主键。
+    user_id_var.set(str(user.id))
     return user
 
 
@@ -71,6 +77,9 @@ def require_permission(perm: str):
             return current
         raise ForbiddenError(f"无权限：{perm}")
 
+    # 把权限点挂回检查函数：路由覆盖审计（tests/test_rbac_guards.py）与排障时
+    # 能直接从 app.routes 读出"这条路由到底要什么权限"，不必反推闭包。
+    _checker.required_permission = perm  # type: ignore[attr-defined]
     return _checker
 
 

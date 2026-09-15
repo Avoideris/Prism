@@ -96,6 +96,14 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str = ""
     OPENAI_BASE_URL: str = "https://api.openai.com/v1"
 
+    # 知识库向量后端。当前只注册了 `json`（切片向量以 JSON 存 kb_chunks.embedding，
+    # 进程内 numpy 矩阵化打分，零迁移）。这个键存在的意义是**换后端时不用改调用方**：
+    # 新增 pgvector / SQLite-vec / 外部向量库 = 实现 `vector_index.VectorBackend`
+    # 并注册进 `BACKENDS`，再把这里改成对应的名字。
+    # 认不出的值**响亮报错**（`vector_index.backend()`），不静默回退——静默回退会让
+    # "我明明配了 pgvector"变成"实际还在全量扫描"，且没有任何一处报错。
+    VECTOR_BACKEND: str = "json"
+
     # 知识库混合检索（阶段一）。URL/MODEL 任一为空 = 未配置重排，检索退回 RRF 融合序
     # （响应里 rerank_applied=False 如实标注）。协议兼容 Jina / Cohere / SiliconFlow
     # 的 POST {base}/rerank，实现见 services/rerank.py。
@@ -140,6 +148,72 @@ class Settings(BaseSettings):
     PERF_MASTER_BIND_PORT: int = 5557
     # 等 worker 就绪（连上 master 且 ack 了配置）的秒数；超时降级单机引擎
     PERF_WORKER_WAIT_SEC: int = 30
+
+    # ── Skills 执行沙箱（§1.2）──────────────────────────────────────────────
+    # 技能是用户从 git 导入的第三方代码，由 services/skill_runtime.py 以**后端同权限**
+    # 跑在子进程里。这组配置给它套上资源上限与文件系统边界（实现见 core/skill_sandbox.py）：
+    # CPU/内存/进程数/单文件上限 + 一次性 scratch 目录（TEMP 与 HOME 都指过去，
+    # 第三方代码因此读不到 ~/.ssh、~/.aws、~/.netrc）。
+    #
+    # 默认开启。OS 不给能力时自动降级、**不阻断执行**——沙箱是加固而非前置条件。
+    # 上限给得宽松是刻意的：技能要装依赖、要跑 pandas，卡太紧会把正常技能误杀，
+    # 而这类误杀的现场（"技能莫名其妙失败了"）极难归因。
+    #
+    # 注意 SKILL_SANDBOX_ALLOW_NETWORK：进程级没有可移植的网络隔离，置 False 只是把
+    # 代理指向黑洞端口，挡得住守规矩的 HTTP 客户端、挡不住裸 socket。真正的网络白名单
+    # 与低权限用户需要容器部署（--network none / 非 root），见任务清单 §1.2。
+    SKILL_SANDBOX_ENABLED: bool = True
+    SKILL_SANDBOX_CPU_SECONDS: int = 3600
+    SKILL_SANDBOX_MEMORY_MB: int = 4096
+    SKILL_SANDBOX_MAX_PROCESSES: int = 64
+    SKILL_SANDBOX_MAX_FILE_MB: int = 512
+    SKILL_SANDBOX_ALLOW_NETWORK: bool = True
+
+    # ── 异步执行的持久化队列（§1.3）──────────────────────────────────────────
+    # `POST /execution/run-async` 此前用 `asyncio.create_task` 把执行丢到后台，那是
+    # **单进程内存态**：进程一重启任务就没了，记录永远停在 running。现在「待跑的任务」
+    # 落进 execution_records（status=queued），由进程内消费循环认领，重启能恢复。
+    # 实现与取舍见 services/exec_queue.py 的模块 docstring。
+    #
+    # 为什么不是 Celery/RQ：本平台默认零依赖（SQLite、REDIS_URL 默认空），后端是单进程
+    # uvicorn（main.py 末尾的 uvicorn.run 没有 workers=N）。引入外部 broker 会把
+    # "装完依赖就能 python -m app.main" 这条底线破掉。
+    #
+    # 置 False 会退回改动前的行为（端点自己 create_task 就地起后台任务）：仅用于
+    # 排障与"消费循环不该在测试里跑"的场景。**关掉它不会丢任务**——入队照旧落库，
+    # 只是由端点自己就地跑（见 api/v1/execution.run_tests_async 的退路分支）。
+    EXEC_QUEUE_ENABLED: bool = True
+    # 消费循环的并发度。**默认 1 = 串行**：一次 pytest 执行本身就吃满 CPU（还可能开有头
+    # 浏览器），并发起多场只会互相抢资源、把各自的耗时都拉长。认领用条件 UPDATE 做乐观
+    # 锁，调高也不会重复跑同一条。
+    EXEC_QUEUE_WORKERS: int = 1
+    # 空转轮询间隔（秒）。2 秒是「点了执行几乎立刻开跑」与「没任务时别空转刷库」的折中。
+    EXEC_QUEUE_POLL_SECONDS: float = 2.0
+    # 基础设施失败（**不是**断言失败）的重试上限。默认 2 = 首次 + 重试 1 次。
+    # 为什么重试的是基础设施失败而不是用例失败：用例断言挂了重跑一遍只会得到同样的红，
+    # 还多烧一遍资源、多发一轮通知；而"进程重启 / 连库瞬断"这类失败重跑一次常常就好了。
+    EXEC_QUEUE_MAX_ATTEMPTS: int = 2
+    # 退避基数（秒）：第 n 次失败后等 BASE * 2^(n-1) 秒再试。避免基础设施刚坏就原地疯狂
+    # 重试，把日志刷满、把数据库压住。
+    EXEC_QUEUE_BACKOFF_SECONDS: int = 10
+
+    # ── 可观测性：结构化日志与请求链路（§1.12a · PRD OBS-01）────────────────
+    # 改动前整个后端**没配置过 logging**（root 无 handler，全仓一处 logger.error），
+    # uvicorn 的 access log 是纯文本且不带请求 id。这组配置把 root 接到结构化
+    # formatter 上，并让每条记录自动带上 request_id / user_id / trace_id。
+    # 实现与两个坑（纯 ASGI 中间件、contextvar 传不回 BaseHTTPMiddleware）见
+    # core/logging.py 的模块 docstring。
+    #
+    # LOG_FORMAT 只有两个合法值，都是**机器可解析**的：
+    #   logfmt（默认）—— `k=v`，人眼可读、grep/awk 得动，适合本机与 compose 直接看；
+    #   json          —— 一行一个对象，投喂 ELK / Loki / 云日志用。
+    # 不提供"纯文本"选项：那正是这条要修的东西。
+    LOG_FORMAT: str = "logfmt"
+    LOG_LEVEL: str = "INFO"
+    # 访问日志要跳过的路径（逗号分隔）。默认只跳 /health：compose 的 healthcheck 与
+    # 本机探活每几秒一次，全记会把真正的请求淹掉。**跳过的只是那一行访问日志**，
+    # X-Request-Id 响应头照给、上下文照设 —— 不是"这段请求没有链路"。
+    LOG_ACCESS_SKIP_PATHS: str = "/health"
 
     model_config = SettingsConfigDict(
         env_file=".env", case_sensitive=True, extra="ignore"
