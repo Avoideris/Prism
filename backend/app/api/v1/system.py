@@ -1,9 +1,17 @@
-"""系统管理 API：用户 + 角色 + 菜单 CRUD。"""
-from fastapi import APIRouter, Depends, HTTPException
+"""系统管理 API：用户 + 角色 + 菜单 CRUD。
+
+写操作**全部**打操作审计（§1.12b）：这一域改的是"谁能做什么"，是审计里最该有的
+那类记录。`mark_audit` 只补语义字段（action / target / summary / detail），
+落库由 `core.audit.AuditMiddleware` 统一做 —— 端点里**不要**自己 `db.add(AuditLog)`。
+`detail` 里只放**字段名**，绝不放字段值（`UserCreate` / `UserUpdate` 带着口令）。
+"""
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import get_current_user_dep, require_permission
+from app.config import settings
+from app.core.audit import mark_audit
 from app.core.exceptions import ForbiddenError, NotFoundError
 from app.core.security import hash_password
 from app.database import get_db
@@ -15,6 +23,7 @@ from app.schemas.system import (
     RoleCreate,
     RoleOut,
     RoleUpdate,
+    UploadLimits,
     UserCreate,
     UserOut,
     UserRoleIn,
@@ -46,6 +55,7 @@ async def list_users(
     dependencies=[Depends(require_permission("user:manage"))])
 async def create_user(
     data: UserCreate,
+    request: Request,
     _: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
 ):
@@ -54,6 +64,13 @@ async def create_user(
         select(User).where((User.username == data.username) | (User.email == data.email))
     )
     if exists:
+        mark_audit(
+            request,
+            action="user.create",
+            target_type="user",
+            summary=f"新建用户被拒（用户名或邮箱已存在）：{data.username}",
+            detail={"reason": "duplicate", "username": data.username},
+        )
         raise HTTPException(status_code=409, detail="用户名或邮箱已存在")
     obj = User(
         username=data.username,
@@ -64,6 +81,15 @@ async def create_user(
     db.add(obj)
     await db.flush()
     await db.refresh(obj)
+    mark_audit(
+        request,
+        action="user.create",
+        target_type="user",
+        target_id=obj.id,
+        summary=f"新建用户：{obj.username}",
+        # 只记字段名不记值：`data` 里带着明文口令。
+        detail={"username": obj.username},
+    )
     return obj
 
 
@@ -72,6 +98,7 @@ async def create_user(
 async def update_user(
     user_id: int,
     payload: UserUpdate,
+    request: Request,
     current: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
 ):
@@ -88,6 +115,14 @@ async def update_user(
         raise NotFoundError("用户不存在")
 
     if obj.is_superuser and not current.is_superuser:
+        mark_audit(
+            request,
+            action="user.update",
+            target_type="user",
+            target_id=user_id,
+            summary=f"改超管被拒（操作者非超管）：{obj.username}",
+            detail={"reason": "not_superuser"},
+        )
         raise ForbiddenError("无权修改超级管理员")
 
     data = payload.model_dump(exclude_unset=True)
@@ -102,6 +137,16 @@ async def update_user(
         obj.hashed_password = hash_password(data["password"])
     await db.flush()
     await db.refresh(obj)
+    mark_audit(
+        request,
+        action="user.update",
+        target_type="user",
+        target_id=obj.id,
+        summary=f"更新用户：{obj.username}",
+        # 只记**改了哪些字段**。口令本身绝不入审计，但"改过口令"这件事必须留痕 ——
+        # 它是"账号是不是被人动过"最直接的线索。
+        detail={"fields": sorted(data.keys()), "username": obj.username},
+    )
     return obj
 
 
@@ -109,6 +154,7 @@ async def update_user(
     dependencies=[Depends(require_permission("user:manage"))])
 async def delete_user(
     user_id: int,
+    request: Request,
     current: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
 ):
@@ -119,8 +165,29 @@ async def delete_user(
     if not obj:
         raise NotFoundError("用户不存在")
     if obj.is_superuser and not current.is_superuser:
+        mark_audit(
+            request,
+            action="user.delete",
+            target_type="user",
+            target_id=user_id,
+            summary=f"删超管被拒（操作者非超管）：{obj.username}",
+            detail={"reason": "not_superuser"},
+        )
         raise ForbiddenError("无权删除超级管理员")
+    # 先取名字再删：删完 ORM 对象上的属性就读不到了（expire_on_commit 虽为 False，
+    # 但 `db.delete` + 后续 commit 会把它变成已删除状态，取属性会抛）。
+    username = obj.username
     await db.delete(obj)
+    mark_audit(
+        request,
+        action="user.delete",
+        target_type="user",
+        target_id=user_id,
+        summary=f"删除用户：{username}",
+        # 用户名进审计：用户行删掉之后，`actor_name` / `detail` 是唯一还能告诉人
+        # "被删的是谁"的地方（审计刻意不给 actor_id / target_id 加外键）。
+        detail={"username": username},
+    )
     return {"code": 200, "message": "已删除", "data": {"id": user_id}}
 
 
@@ -145,6 +212,7 @@ async def list_user_roles(
 async def set_user_roles(
     user_id: int,
     payload: UserRoleIn,
+    request: Request,
     current: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
 ):
@@ -153,13 +221,27 @@ async def set_user_roles(
     权限点统一为 user:manage（原 system:user:write 不在前端可分配清单里，
     手写的内联校验等价于"仅超管"，已改为复用 require_permission 工厂）。
     超管的角色仅超管可改。
+
+    这是**最该被审计**的一条：它直接改"谁能做什么"。`detail` 里同时记
+    `before` / `after` 两组角色 id —— 只记 after 的话，"他把谁提上来了"读不出来。
     """
     user = await db.get(User, user_id)
     if not user:
         raise NotFoundError("用户不存在")
 
     if user.is_superuser and not current.is_superuser:
+        mark_audit(
+            request,
+            action="user.set_roles",
+            target_type="user",
+            target_id=user_id,
+            summary=f"改超管角色被拒（操作者非超管）：{user.username}",
+            detail={"reason": "not_superuser"},
+        )
         raise ForbiddenError("无权修改超级管理员的角色")
+
+    # 覆盖式：先清旧绑定，再插新绑定。改动前的绑定要在删之前取出来（见 detail 注释）。
+    before = sorted(r.id for r in (user.roles or []))
 
     # 校验 role_ids 都存在
     valid_ids: set[int] = set()
@@ -167,7 +249,6 @@ async def set_user_roles(
         rows = await db.execute(select(Role).where(Role.id.in_(payload.role_ids)))
         valid_ids = {r.id for r in rows.scalars().all()}
 
-    # 覆盖式：先清旧绑定，再插新绑定
     from sqlalchemy import delete as sa_delete, insert as sa_insert
 
     await db.execute(sa_delete(user_role).where(user_role.c.user_id == user_id))
@@ -180,6 +261,15 @@ async def set_user_roles(
 
     # 重新加载角色返回（清掉 identity map 里的旧关系）
     await db.refresh(user, attribute_names=["roles"])
+    after = sorted(r.id for r in (user.roles or []))
+    mark_audit(
+        request,
+        action="user.set_roles",
+        target_type="user",
+        target_id=user_id,
+        summary=f"设置用户角色：{user.username}",
+        detail={"username": user.username, "before": before, "after": after},
+    )
     return user.roles or []
 
 
@@ -198,17 +288,34 @@ async def list_roles(
     dependencies=[Depends(require_permission("role:manage"))])
 async def create_role(
     data: RoleCreate,
+    request: Request,
     _: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
 ):
     """新建角色。需 role:manage —— 否则任意用户可自建角色赋任意权限串。"""
     exists = await db.scalar(select(Role).where(Role.code == data.code))
     if exists:
+        mark_audit(
+            request,
+            action="role.create",
+            target_type="role",
+            summary=f"新建角色被拒（编码已存在）：{data.code}",
+            detail={"reason": "duplicate", "code": data.code},
+        )
         raise HTTPException(status_code=409, detail="角色编码已存在")
     obj = Role(**data.model_dump())
     db.add(obj)
     await db.flush()
     await db.refresh(obj)
+    mark_audit(
+        request,
+        action="role.create",
+        target_type="role",
+        target_id=obj.id,
+        summary=f"新建角色：{obj.name}",
+        # 权限串进审计：新建一个"带哪些权限点"的角色，本身就是权限变更动作。
+        detail={"code": obj.code, "permissions": obj.permissions},
+    )
     return obj
 
 
@@ -217,6 +324,7 @@ async def create_role(
 async def update_role(
     role_id: int,
     payload: RoleUpdate,
+    request: Request,
     _: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
 ):
@@ -225,11 +333,26 @@ async def update_role(
     if not obj:
         raise NotFoundError("角色不存在")
     data = payload.model_dump(exclude_unset=True)
+    # 改动前的权限串先取出来：只记 after 的话，"这个角色原来有什么权限"读不出来，
+    # 而"权限被悄悄加了一项"正是这类审计要回答的问题。
+    permissions_before = obj.permissions
     for key in ("name", "description", "permissions"):
         if key in data and data[key] is not None:
             setattr(obj, key, data[key])
     await db.flush()
     await db.refresh(obj)
+    mark_audit(
+        request,
+        action="role.update",
+        target_type="role",
+        target_id=obj.id,
+        summary=f"更新角色：{obj.name}",
+        detail={
+            "fields": sorted(data.keys()),
+            "permissions_before": permissions_before,
+            "permissions_after": obj.permissions,
+        },
+    )
     return obj
 
 
@@ -237,6 +360,7 @@ async def update_role(
     dependencies=[Depends(require_permission("role:manage"))])
 async def delete_role(
     role_id: int,
+    request: Request,
     _: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
 ):
@@ -244,7 +368,17 @@ async def delete_role(
     obj = await db.get(Role, role_id)
     if not obj:
         raise NotFoundError("角色不存在")
+    # 先取名字与权限再删：删完 ORM 对象上的属性会变成不可读（见 delete_user 同款注释）。
+    code, name, permissions = obj.code, obj.name, obj.permissions
     await db.delete(obj)
+    mark_audit(
+        request,
+        action="role.delete",
+        target_type="role",
+        target_id=role_id,
+        summary=f"删除角色：{name}",
+        detail={"code": code, "permissions": permissions},
+    )
     return {"code": 200, "message": "已删除", "data": {"id": role_id}}
 
 
@@ -537,3 +671,16 @@ async def move_menu(
         required_permission=obj.required_permission, is_visible=obj.is_visible,
         children=[],
     )
+
+
+# ==================== 运行时上限 ====================
+@router.get("/upload-limits", response_model=UploadLimits)
+async def get_upload_limits(_: User = Depends(get_current_user_dep)):
+    """上传上限，供前端上传前预检（**登录即可读，刻意不接权限守卫**）。
+
+    四个上传入口（AI 对话 / 知识库文档 / 技能产物 / 技能包）都只要求登录，
+    消费这个值的也是同一批人；挂上 `user:manage` 只会把真正要上传的人 403 掉。
+    这里只是把 `settings.MAX_UPLOAD_SIZE_MB` 读出来，**不引入第二个上限来源**。
+    """
+    mb = settings.MAX_UPLOAD_SIZE_MB
+    return UploadLimits(max_upload_size_mb=mb, max_upload_size_bytes=mb * 1024 * 1024)

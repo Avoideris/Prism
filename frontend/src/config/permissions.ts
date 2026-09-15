@@ -36,12 +36,26 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
     ],
   },
   {
+    // §1.1b：AI 生态 + 通知 + 知识库此前"登录即可调用"（词表缺位）。
+    // 这四个点是那三域的收口依据，与 seed.DEFAULT_MENUS 的 required_permission 一一对应。
+    module: "AI 生态",
+    perms: [
+      { key: "ai:manage", label: "AI 对话与模型" },
+      { key: "skill:manage", label: "Skills 管理" },
+      { key: "kb:manage", label: "知识库管理" },
+      { key: "notify:manage", label: "通知配置" },
+    ],
+  },
+  {
     module: "系统管理",
     perms: [
       { key: "user:manage", label: "用户管理" },
       { key: "role:manage", label: "角色管理" },
       { key: "menu:read", label: "查看菜单" },
       { key: "menu:manage", label: "管理菜单" },
+      // §1.12b：操作审计的读权限。审计里全是"谁改了权限 / 谁动了哪把钥匙"，
+      // 读它本身就是受控动作，因此**不挂给任何默认角色**，由管理员显式勾。
+      { key: "audit:view", label: "查看操作审计" },
     ],
   },
 ];

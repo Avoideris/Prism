@@ -60,6 +60,8 @@ __all__ = [
     "sanitize_request_id",
     "setup_logging",
     "unbind_trace",
+    "user_id_var",
+    "user_name_var",
 ]
 
 REQUEST_ID_HEADER = "X-Request-Id"
@@ -69,6 +71,12 @@ REQUEST_ID_HEADER = "X-Request-Id"
 request_id_var: ContextVar[str] = ContextVar("atp_request_id", default="")
 user_id_var: ContextVar[str] = ContextVar("atp_user_id", default="")
 trace_id_var: ContextVar[str] = ContextVar("atp_trace_id", default="")
+
+#: 当前用户名（§1.12b）。**刻意不在 `_CONTEXT_FIELDS` 里**：日志行只放 id
+#: （id 是稳定主键，改名后仍对得上），而审计表要的是**当时的名字快照** ——
+#: 用户改名或删号之后，那条审计记录仍得让人读得懂。两个消费者要的东西不同，
+#: 所以同一个值在日志里不出现、在审计里落库。
+user_name_var: ContextVar[str] = ContextVar("atp_user_name", default="")
 
 _CONTEXT_FIELDS: tuple[tuple[str, ContextVar[str]], ...] = (
     ("request_id", request_id_var),
@@ -256,7 +264,9 @@ class RequestContextMiddleware:
         request_id = sanitize_request_id(incoming) or new_request_id()
         request_token = request_id_var.set(request_id)
         # user_id 每请求清空：同一 task 复用 context 时不会串上一个请求的用户。
+        # `user_name_var` 同理 —— 它比 id 更危险，串了就是"字段真、人错"。
         user_token = user_id_var.set("")
+        user_name_token = user_name_var.set("")
         # **同时写进 `scope["state"]`**（= `request.state`）。contextvar 只在"本中间件
         # 以内"可见，而 500 是由 `ServerErrorMiddleware` 处理的 —— 它在中间件栈的**更外层**
         # （Starlette 把它固定放在最外面，`add_middleware` 挤不进去），读不到这里的
@@ -293,5 +303,6 @@ class RequestContextMiddleware:
                     status=status_code,
                     duration_ms=duration_ms,
                 )
+            user_name_var.reset(user_name_token)
             user_id_var.reset(user_token)
             request_id_var.reset(request_token)

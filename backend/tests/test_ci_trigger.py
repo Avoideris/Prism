@@ -28,6 +28,7 @@ import pytest
 import pytest_asyncio
 from pydantic_core import PydanticUndefined
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from starlette.requests import Request
 
 from app.api.v1.ci import (
     WEBHOOK_PATH,
@@ -38,6 +39,17 @@ from app.api.v1.ci import (
     update_trigger,
     webhook_trigger,
 )
+
+
+def _fake_request() -> Request:
+    """一个最小可用的 `Request`，供直接调端点的用例传参。
+
+    §1.12b 给 `webhook_trigger` 加了 `request: Request` —— 端点要调 `mark_audit`
+    把"是哪条流水线在打"记进审计。直接调端点（不走 ASGI 中间件）时
+    `mark_audit` 会因为 `request.state.audit` 不是 `AuditMark` 而静默跳过，
+    所以这里只要求 scope 里有 `state` 字典。
+    """
+    return Request({"type": "http", "method": "POST", "path": "/", "headers": [], "state": {}})
 from app.config import settings
 from app.core.exceptions import BadRequestError, NotFoundError, UnauthorizedError
 from app.database import Base
@@ -136,11 +148,13 @@ async def test_disabled_trigger_refused_by_webhook(session):
         trigger_id=tid, data=CiTriggerUpdate(enabled=False), _=None, db=session
     )
     with pytest.raises(UnauthorizedError) as ei:
-        await webhook_trigger(payload=None, x_ci_token=token, db=session)
+        await webhook_trigger(payload=None, request=_fake_request(), x_ci_token=token, db=session)
     assert "禁用" in str(ei.value.message if hasattr(ei.value, "message") else ei.value)
 
     with pytest.raises(UnauthorizedError):
-        await webhook_trigger(payload=None, x_ci_token="不存在的令牌", db=session)
+        await webhook_trigger(
+            payload=None, request=_fake_request(), x_ci_token="不存在的令牌", db=session
+        )
 
 
 @pytest.mark.asyncio

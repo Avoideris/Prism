@@ -23,6 +23,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 from app.api.v1 import (
     ai,
+    audit,
     auth,
     ci,
     config as config_api,
@@ -43,6 +44,7 @@ from app.api.v1 import (
 )
 import app.models  # noqa: F401  确保所有模型注册到 metadata
 from app.config import settings
+from app.core.audit import AuditMiddleware
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import RequestContextMiddleware, setup_logging
 from app.database import Base, engine
@@ -202,6 +204,10 @@ async def lifespan(app: FastAPI):
     await _sweep_stuck_generations()
     await _sweep_stuck_perf_runs()
     await _trim_notification_backlog()
+    # 审计保留期清理（§1.12b）。`AUDIT_RETENTION_DAYS` 默认 180 天、设 0 则不删。
+    # 放在清扫族里而不是常驻循环：它与上面几条同性质（把上个版本留下的超额数据
+    # 收口一次）。代价是**进程长跑不重启就不会重跑**，这一条如实记在任务清单 §22.5。
+    await _purge_expired_audits()
     # 存量明文 LLM Key 就地加密（§1.4）。放在清扫族里：都是"启动时把上个版本留下的
     # 不一致收口一次"，失败一律不阻断启动。
     await _encrypt_legacy_llm_keys()
@@ -259,6 +265,27 @@ async def _trim_notification_backlog() -> None:
             print(f"[info] trimmed {removed} over-retention notification(s)", flush=True)
     except Exception as exc:  # noqa: BLE001
         print(f"[warn] trim notification backlog failed (non-fatal): {exc}", flush=True)
+
+
+async def _purge_expired_audits() -> None:
+    """启动清理：删掉超过 `AUDIT_RETENTION_DAYS` 的审计行（§1.12b）。
+
+    审计表是唯一一张**只增不减**的表：不设保留期，它最终会把库撑爆，而"因为审计
+    把服务拖垮"比"没有审计"更糟。保留期默认 180 天；设 0 则一行不删（要不要自动删
+    审计数据是部署方的决定，不能靠默认值悄悄发生）。
+
+    真正的删除逻辑（分批、留痕、失败不抛）在 `core.audit.purge_expired_audits`，
+    这里只负责"启动时调一次"与兜住异常 —— 与 `_trim_notification_backlog` 同形。
+    """
+    from app.core.audit import purge_expired_audits
+
+    try:
+        removed = await purge_expired_audits()
+        if removed:
+            # flush=True 同 _trim_notification_backlog：这行的用途就是让运维当场看到删了多少
+            print(f"[info] purged {removed} expired audit log(s)", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] purge expired audits failed (non-fatal): {exc}", flush=True)
 
 
 async def _encrypt_legacy_llm_keys() -> None:
@@ -396,6 +423,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# 操作审计（§1.12b）：写方法兜底 + 端点显式标注，响应结束后落一行 audit_logs。
+# **注册顺序有讲究**：`add_middleware` 往栈顶插，所以后注册的在外层。这里排在
+# `RequestContextMiddleware` **之前** → 审计中间件在它的**内层**。必须如此：
+#   ① 审计要读 `request_id_var`（外层那个中间件写的）来关联请求链路；
+#   ② 审计要读 `user_id_var` / `user_name_var`（认证依赖在**更内层**写的），
+#      而它是在 `await self.app(...)` 之后读的 —— 只有在内层才拿得到本次请求的用户。
+# 反过来注册（审计在外层）的现场是：每条审计的 actor 都是 anonymous、
+# request_id 全空 —— 记录在、链路断，且不会有任何报错。
+app.add_middleware(AuditMiddleware, enabled=settings.AUDIT_ENABLED)
+
 # 请求链路（§1.12a）：分配/沿用 X-Request-Id → 注入日志上下文 → 响应结束时打访问日志。
 # **注册顺序有讲究**：`add_middleware` 是往栈顶插的，所以后注册的在外层。
 # 这里排在 CORS 之后 → 本中间件在 CORS 外层 → 连"预检被 CORSMiddleware 直接短路"
@@ -410,6 +447,7 @@ register_exception_handlers(app)
 
 # 注册路由
 app.include_router(auth.router, prefix=settings.API_V1_PREFIX)
+app.include_router(audit.router, prefix=settings.API_V1_PREFIX)
 app.include_router(projects.router, prefix=settings.API_V1_PREFIX)
 app.include_router(dashboard.router, prefix=settings.API_V1_PREFIX)
 app.include_router(testdesign.router, prefix=settings.API_V1_PREFIX)

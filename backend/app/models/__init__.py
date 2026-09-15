@@ -40,6 +40,7 @@ from app.models.ai import (  # noqa: F401
     SkillArtifact,
 )
 from app.models.notification import Notification  # noqa: F401
+from app.models.audit import AuditLog  # noqa: F401
 
 __all__ = [
     "User", "Role", "user_role", "Menu",
@@ -51,4 +52,5 @@ __all__ = [
     "LLMConfig", "ChatSession", "ChatMessage", "KnowledgeBase",
     "KBDocument", "KBChunk", "Skill", "SkillArtifact",
     "Notification",
+    "AuditLog",
 ]

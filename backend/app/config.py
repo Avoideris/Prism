@@ -215,6 +215,21 @@ class Settings(BaseSettings):
     # X-Request-Id 响应头照给、上下文照设 —— 不是"这段请求没有链路"。
     LOG_ACCESS_SKIP_PATHS: str = "/health"
 
+    # ── 可观测性：操作审计（§1.12b · PRD OBS-01）────────────────────────────
+    # 改动前全仓**没有审计表**、没有写入钩子、没有查询接口：谁改了权限、谁轮换了
+    # CI token、谁登录失败了，库里都查不到。这组配置管的是审计的**开关**与**保留期**。
+    # 实现（中间件兜底 + 端点标注、独立会话、脱敏、响亮失败）见 core/audit.py。
+    #
+    # 关掉它只停"写入"，表与查询接口照旧 —— 排障时能静默掉审计噪声，
+    # 且不会让历史审计消失（那是不可逆的）。
+    AUDIT_ENABLED: bool = True
+    # 审计保留天数。**默认 180 天**；设 0 = 永久保留（不自动删）。
+    # 为什么要有这个开关：审计表是唯一一张**只增不减**的表，不设保留期，
+    # 它最终会把库撑爆——而"因为审计把服务拖垮"比"没有审计"更糟。
+    # 删审计数据本身是敏感动作，所以这里的取舍必须显式写出来，不能靠默认值悄悄发生。
+    # 清理在启动时按批执行（见 core/audit.purge_expired_audits）。
+    AUDIT_RETENTION_DAYS: int = 180
+
     model_config = SettingsConfigDict(
         env_file=".env", case_sensitive=True, extra="ignore"
     )
