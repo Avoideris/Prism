@@ -84,6 +84,11 @@ shots_*/
 frontend/scripts/ui-verify/screens/
 
 # ==== 归档与一次性命令输出 ====
+# vite/vitest 每次加载配置都会在配置旁边落一个打包临时文件
+# （`vitest.config.mts.timestamp-<毫秒>-<hash>.mjs`），不忽略的话每次跑单测都脏一次工作区。
+vitest.config.*.timestamp-*.mjs
+# 本地 scratch（放随手脚本与中间产物）
+frontend/tmp/
 # 旧版登录页立方体的归档 tar.gz，代码已由 git 历史保留，不必再存二进制
 .archive/
 .landing-out.txt

@@ -11,19 +11,25 @@
 | `_shoot_landing.mjs` | 门面页人工验收图：**明暗两档各一套** = 视频 4 时刻 + 登录盒子 + 窄屏（含盒子）+ 无视频兜底，共 14 张（产 `shots_landing/`） | §6.4 v4 |
 | `_verify_p0.mjs` | P0 批次断言（默认主题、首屏无闪色、玻璃排除清单、**枚举列中文化**） | UI-01/02/03/07、§5.42 |
 | `_verify_p1.mjs` | P1 批次断言 | UI-10/12 |
-| `_verify_contrast.mjs` | 对比度截图取样实测（50 样本，明暗 × 3 页，产 `ui12-contrast.json`） | UI-12 |
+| `_verify_contrast.mjs` | 对比度截图取样实测（172 样本：明暗 × solid/glass × 3 页；默认只测默认方案，`--schemes=all` 覆盖 8 套，产 `ui12-contrast.json`） | UI-12 |
 | `_check_glass_p2.mjs` | P2 实测：磨砂元素计数、深色玻璃、三通道降级、长表格 fps | UI-11/13/16 |
 | `_verify_landing.mjs` | 门面页（`/login`）8 节：结构文案、色号、**真实像素**对比度（明暗各一遍）、reduced-motion 静止、**只吃明暗不吃配色/材质**（两个方向都断言）、登录盒子（模态语义 + Esc/遮罩 + 焦点回归）、窄屏、明暗开关真生效 | §6.4 v4、UI-12 |
 | `_verify_shell_landing.mjs` | 外壳（侧栏/顶栏）对齐门面页设计语言：选中态三姿态几何、字号字重、顶栏圆角与弹层、抽屉、**命中态字色 8 套配色 × 明暗逐套量对比度** | UI-08 v3、UI-09 v3、UI-12、§5.38 |
 | `_analyze.mjs` | 截图分析辅助 | — |
+| `_shoot_artifact_preview.mjs` | Excel / XMind（新版 + 老版）产物预览真实截图（产 `shots_preview/`） | §5.30 产物库 |
+| `_shoot_kb_rag.mjs` | AI 对话 RAG「引用来源」展开态截图（产 `shots_kb/`） | §3.2 / §1.8 |
+| `_shoot_kb_search.mjs` | 知识库检索测试面板：混合 / 语义 / 全文三模式 + 双路分数（产 `shots_kb/`） | §3.2 / §1.8 |
 
 ## 功能门禁（按报障轮次追加）
 
 这类脚本验的不是视觉，而是**只有在真浏览器里才看得出来**的功能语义（弹层、悬停/聚焦态、
 输入框的 value、SSE 面板、矮视口姿态）——本仓 vitest 是 `environment: "node"`、没有 jsdom。
 
-下表是**带 npm 别名**的那些；目录里还有十几支只用 `node scripts/ui-verify/_verify_xxx.mjs`
-直接跑的（`ls scripts/ui-verify/_verify_*.mjs` 一览），本表不是全集。
+下表是**带 npm 别名**的那些，与 `package.json` 的 `ui:verify:*` 一一对应（21 支）。
+**新增 / 改名别名时必须同步本表**——`src/lib/uiVerifyInventory.test.ts` 会红：
+它从 `package.json` 反查别名指向的脚本是否存在、链上引用的别名是否存在、以及本表是否漏列。
+目录里另有一批只直接 `node scripts/ui-verify/_verify_*.mjs` 跑的一次性取证脚本（`ls` 一览），
+本表不覆盖。
 
 | 脚本 | npm 别名 | 用途 | 对应条目 |
 |------|----------|------|-----------|
@@ -37,6 +43,11 @@
 | `_verify_script_debug.mjs` | `ui:verify:scriptdebug` | 脚本「调试」：成功/失败/**跳过**三判定、中文变量状态、旧结果声明、只报变量名不报值、矮屏够得着、**不落库**；**JS 真的在跑**（quickjs）与**用例级前置那个入口** | §5.44 + §5.46 |
 | `_verify_api_entry.mjs` | `ui:verify:apientry` | 接口管理三条新增入口（工具条／空态／模块行悬停 ＋）＋ 新建态不带上一个接口的残留 | §5.44 |
 | `_verify_login_diag.mjs` | `ui:verify:logindiag` | 登录失败那句提示要指得到层：后端没起／后端内部炸／密码真错／连不上前端，四种各一句；密码错时**不许整页刷新**；**后端回信封时不再探测** + **30 秒超时**（这一节真等满 30 秒） | §5.45 + §5.46 |
+| `_verify_perf_page.mjs` | `ui:verify:perf` | 性能测试页：线程组三个入参在界面上都是活的（并发/持续时间能拖、每秒启动按并发夹住）、加压比持续时间长时当场告警、界面填的参数真落库并读回、点「开始压测」指标区真出数且带上「引擎/加压」那行 | 性能测试（后端侧门禁 `backend/scripts/e2e_perf_run.py`） |
+| `_verify_xhtml_report.mjs` | `ui:verify:xhtml` | pytest-xhtml 报告：报告链接在 :3066 真能点开（靠 `next.config.js` 的 `/html-reports/:path*` rewrite）、**中文用例名在渲染后 DOM 里真能读**（`data-jsonblob` 的两层转义）、兜底页自报家门 | §3.14 / §5.35 |
+| `_verify_native_report.mjs` | `ui:verify:native` | 平台自绘 HTML 报告：能生成能打开、内联筛选脚本真在跑（点「失败」藏通过用例）、并发/降级路径也出得来报告 | §3.14 B3 |
+| `_verify_ci_trigger.mjs` | `ui:verify:citrigger` | CI 触发页：Webhook 地址真能用（`webhook_url` 真回字段）、启停真落库（`PUT /ci/triggers/{id}` 存在）、失败真说话（不是裸 `await` 吞掉）、curl 样例给 `X-CI-Token` 头而不是 `?token=` | §5.47 |
+| `_verify_script_library.mjs` | `ui:verify:scriptlib` | 接口管理 → 前置条件的「管理」入口：脚本库弹窗套弹窗不被裁（portal 到 body，不是编辑器面板的后代）、Esc 只关最上面那层、就地新增改删 | §5.48 |
 
 > `_verify_script_debug.mjs` 会自己造一条带密值的项目变量（用来验"只报名字不回显值"），
 > `finally` 里删掉；除此之外这两个脚本都不落任何数据——脚本模板"调试完不入库"正是它要证的事。
@@ -52,8 +63,10 @@
 
 ```bash
 npm run ui:verify           # 依次执行 P0/P1/P2 + 对比度 + 门面页 + 外壳
-npm run ui:verify:p0        # 只执行指定阶段
-npm run ui:verify:contrast  # 只跑 UI-12 对比度取样
+npm run ui:verify:p0        # 只执行指定阶段（下同）
+npm run ui:verify:p1
+npm run ui:verify:p2
+npm run ui:verify:contrast  # 只跑 UI-12 对比度取样（默认方案；全 8 套加 --schemes=all）
 npm run ui:verify:landing   # 只跑门面页门禁
 npm run ui:verify:shell     # 只跑外壳（侧栏/顶栏）门禁
 npm run ui:shots            # 生成玻璃主题截图矩阵
