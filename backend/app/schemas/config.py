@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, ConfigDict, model_validator
 
 # 基线 §3.7：变量与参数化两类。统一词汇表为 global(全局变量) / param(参数化数据集)。
 VariableScope = Literal["global", "param"]
@@ -36,8 +36,7 @@ class VariableOut(BaseModel):
     description: str | None
     created_at: datetime | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # ==================== 参数化数据集 ====================
@@ -160,8 +159,7 @@ class DBConnOut(BaseModel):
     database: str | None
     created_at: datetime | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
     @model_validator(mode="before")
     @classmethod

@@ -2,7 +2,7 @@
 import json
 from datetime import datetime
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
 
 # 基线 §3.6：环境级 headers 为 JSON 字符串。校验合法性，避免运行期消费时报错难定位。
@@ -41,8 +41,7 @@ class ProjectOut(BaseModel):
     env_count: int = 0
     case_count: int = 0
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # ---------- 环境 ----------
@@ -70,5 +69,4 @@ class EnvOut(BaseModel):
     headers: str | None
     created_at: datetime | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

@@ -97,12 +97,12 @@ export function PostconditionTab({
         {isSql ? (
           <p className="text-small text-faint-foreground">
             按 <code className="font-mono">;</code> 分隔多条清理语句，后端逐条执行并提交。
-            例：<code className="font-mono">DELETE FROM t_order WHERE created_by='test'; DELETE FROM t_session WHERE env='qa'</code>。
+            例：<code className="font-mono">DELETE FROM t_order WHERE created_by=&apos;test&apos;; DELETE FROM t_session WHERE env=&apos;qa&apos;</code>。
             <span className="text-warning"> 后置于用例结束（通过/失败均触发）后运行，清理失败不改变用例主状态。</span>
           </p>
         ) : (
           <p className="text-small text-faint-foreground">
-            可用 <code className="font-mono">set_var("名称", 值)</code> 写入变量，
+            可用 <code className="font-mono">set_var(&quot;名称&quot;, 值)</code> 写入变量，
             或读写 <code className="font-mono">variables</code> 字典。
             <span className="text-warning"> 后置于用例结束（通过/失败均触发）后运行，脚本失败不改变用例主状态。</span>
           </p>

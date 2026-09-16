@@ -2,7 +2,7 @@
 import json
 from datetime import datetime
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
 
 # ==================== 接口 Api ====================
@@ -54,8 +54,7 @@ class ApiOut(BaseModel):
     pre_dependencies: str | None
     created_at: datetime | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # ==================== 接口夹具 ApiFixture ====================
@@ -140,8 +139,7 @@ class ApiFixtureOut(BaseModel):
                 return [int(x) for x in parsed if isinstance(x, (int, str)) and str(x).lstrip("-").isdigit()]
         return None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # ==================== 用例 TestCase ====================
@@ -222,5 +220,4 @@ class CaseOut(BaseModel):
     param_row_ids: str | None = None
     created_at: datetime | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

@@ -1,0 +1,119 @@
+# Prism CI。
+#
+# 三条不是风格问题的约束：
+#   1. **后端依赖要按 backend/Dockerfile 的同一条约定过滤** —— ddddocr / quickjs / dmPython
+#      在 Linux 上不一定有现成 wheel，代码对它们全是**探测式降级**（未装时诚实报"未安装 xxx"），
+#      不装不影响主流程。Dockerfile:92 那句 `grep -vE` 就是这条约定的唯一出处，这里照抄，
+#      不另立第二份清单 —— 两处一旦不一致，"本地能跑、CI 不能"或反过来都会出现。
+#   2. **`SECRET_KEY` 必须显式给**：`app/config.py` 里它是无默认值的必填项（缺失/过弱就
+#      fail-fast，拒绝用公开常量签发令牌），而 `backend/.env` 是 gitignored 的。不给的话
+#      连 `import app.main` 都过不去。长度 ≥ 32 且不能落在 `_WEAK_SECRETS` 黑名单里。
+#   3. **真机用例（marker: real_machine）不在 CI 跑**：它们要真 SSH / 真 OCR / 录像 / 起子进程，
+#      OCR 依赖（ddddocr）在上面第 1 条里被过滤掉了，且 runner 没有 X server。
+#      `run-tests.ps1` 在本机也是把它们拆成独立会话跑的。这是**已知的覆盖缺口**，
+#      不是"跑过了"。
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支连推多次时取消前一轮，省 runner。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 见上面第 2 条。仅供 CI 使用，不是任何环境的生产密钥。
+  SECRET_KEY: ci-only-secret-key-0123456789abcdefghijklmnop
+  # 不设 PIP_INDEX_URL：runner 在 GitHub 自己的网络上，直连 pypi.org 正常。
+  # 需要换镜像时在仓库 Variables 里加 PIP_INDEX_URL，并在这里改成
+  # `PIP_INDEX_URL: ${{ vars.PIP_INDEX_URL }}`。
+  PYTHONUNBUFFERED: "1"
+  PYTHONUTF8: "1"
+
+jobs:
+  backend:
+    name: 后端（pytest）
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      # unixodbc-dev 是 pyodbc 的编译期头文件（运行期库是 unixodbc）。
+      # 少了它 `pip install pyodbc` 会直接失败。
+      - name: 安装系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends unixodbc-dev
+
+      - name: 安装 Python 依赖
+        run: |
+          python -m pip install --upgrade pip
+          # 与 backend/Dockerfile:92 同一条过滤约定，见文件头第 1 条。
+          grep -vE '^[[:space:]]*(ddddocr|quickjs|dmPython)' requirements.txt > /tmp/req.txt
+          pip install -r /tmp/req.txt
+          echo "===== 被过滤掉的包 ====="
+          grep -E '^[[:space:]]*(ddddocr|quickjs|dmPython)' requirements.txt
+
+      # UI 用例执行要 chromium。不装的话 tests/test_ui_runner_launch.py 里那几条
+      # 会 `pytest.skip("未下载 chromium 内核")` —— 跳过不算失败，但"UI 执行"就没了覆盖。
+      # 单独一步，失败时一眼能看出是浏览器下载的问题、不是代码问题。
+      - name: 下载 Chromium 内核
+        run: python -m playwright install --with-deps chromium
+
+      - name: 跑后端测试
+        run: python -m pytest -m "not real_machine" -ra --junitxml=ci-backend.xml
+
+      - name: 上传测试报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-junit
+          path: backend/ci-backend.xml
+          if-no-files-found: ignore
+
+  frontend:
+    name: 前端（lint / 类型 / 单测 / 构建）
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 安装依赖
+        run: npm ci
+
+      # 这一步以前跑不起来：仓里**一个 ESLint 配置文件都没有**，`next lint` 于是进入
+      # 交互式初始化（选 Strict/Base/Cancel），CI 上 stdin 是关闭的 → 直接退出码 1。
+      # 现在由 `frontend/.eslintrc.json` 定死配置，`next lint` 不再问问题。
+      - name: ESLint
+        run: npm run lint
+
+      - name: 类型检查
+        run: npm run type-check
+
+      - name: 单元测试
+        run: npm test
+
+      # `next build` 会顺带跑一遍 ESLint（配置存在时）。distDir 在生产模式是 .next-prod，
+      # 与 dev 的 .next 分开，互不铲对方的缓存。
+      - name: 构建
+        run: npm run build

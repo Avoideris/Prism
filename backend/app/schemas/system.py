@@ -1,5 +1,5 @@
 """用户与认证相关 Pydantic schemas。"""
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, ConfigDict, EmailStr
 from typing import Literal
 
 
@@ -62,8 +62,7 @@ class RoleOut(BaseModel):
     description: str | None
     permissions: str | None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class RoleBrief(BaseModel):
@@ -74,8 +73,7 @@ class RoleBrief(BaseModel):
     code: str
     permissions: str | None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class UserOut(BaseModel):
@@ -87,8 +85,7 @@ class UserOut(BaseModel):
     is_superuser: bool
     roles: list[RoleBrief] = []
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # ==================== 菜单（动态导航树） ====================
@@ -111,11 +108,22 @@ class MenuOut(MenuBase):
     id: int
     children: list["MenuOut"] = []
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class MenuMove(BaseModel):
     """菜单移动请求。四种语义：上移/下移/变为前一兄弟的子菜单/提为顶层。"""
 
     direction: Literal["up", "down", "to_child", "to_root"]
+
+
+class UploadLimits(BaseModel):
+    """上传上限（给前端做上传前预检用）。
+
+    上限的**唯一权威来源**是 `settings.MAX_UPLOAD_SIZE_MB`，执行点在
+    `core/uploads.py` 的两个助手。前端曾把 100 写死在自己身上——后端调高上限时
+    前端仍会把用户拦住（功能性错误，不只是提示不准）。这个模型就是给前端读的出口。
+    """
+
+    max_upload_size_mb: int
+    max_upload_size_bytes: int
