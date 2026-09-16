@@ -360,7 +360,7 @@ async def test_notify_generation_maps_terminal_status(
     async def _spy(**kw):
         seen.append(kw)
 
-    monkeypatch.setattr(ai, "push_notification", _spy)
+    monkeypatch.setattr(ai._shared, "push_notification", _spy)
     await ai._notify_generation(
         ChatSession(id=3, title="某会话", user_id=9), status, "原因"
     )
@@ -383,7 +383,7 @@ async def test_notify_generation_ignores_non_events(monkeypatch, status):
     async def _spy(**kw):
         seen.append(kw)
 
-    monkeypatch.setattr(ai, "push_notification", _spy)
+    monkeypatch.setattr(ai._shared, "push_notification", _spy)
     await ai._notify_generation(ChatSession(id=3, title="某会话", user_id=9), status)
     assert seen == [], f"{status} 不该进铃铛"
 

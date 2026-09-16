@@ -1,0 +1,65 @@
+"""AI 生态 API（原 api/v1/ai.py，2026-09-06 拆分为包）：大模型配置 + 会话/消息 + 对话调用。
+
+路由聚合：各子模块自建无前缀 router，这里统一挂 /ai 前缀与「AI 生态」标签，
+对外路径、OpenAPI 与拆分前完全一致（main.py 的 `from app.api.v1 import ai`
+与 `ai.router` 用法不变）。测试直接 import 的内部符号在下方显式再导出。
+"""
+from fastapi import APIRouter
+
+from .chat import (
+    _build_chat_messages,
+    _clip_middle,
+    _read_skill_body,
+    _stream_chat,
+    chat,
+)
+from .llm_configs import (
+    CCSwitchImportIn,
+    LLM_PROVIDER_PRESETS,
+    LLMRemoteProbeIn,
+    ProviderMatchIn,
+    _MATCH_CANDIDATES,
+    _ccswitch_path,
+    _ccswitch_proxy_view,
+    _clean_user_agent,
+    _extract_remote_models,
+    _get_first_remote_json,
+    _is_auth_failure,
+    _is_local_host,
+    _probe_get,
+    _probe_header_variants,
+    _read_ccswitch_db,
+    _remote_probe_headers,
+    _remote_probe_values,
+    _same_remote_origin,
+    _validated_remote_base,
+    discover_llm_models,
+    import_llm_configs_from_ccswitch,
+    match_provider,
+    match_provider_by_input,
+)
+from .sessions import delete_session, list_messages, stop_session_generation
+from ._shared import (
+    _UPSTREAM_DETAIL_LIMIT,
+    _UpstreamHTTPError,
+    _call_llm,
+    _call_llm_stream,
+    _is_bad_piece,
+    _mark_generation_state,
+    _notify_generation,
+    _raise_for_upstream,
+    _set_generation_state,
+    _write_generation_terminal,
+    finalize_generation_detached,
+)
+from .uploads import ChatIn, UploadedFileRef
+from .llm_configs import router as llm_configs_router
+from .sessions import router as sessions_router
+from .uploads import router as uploads_router
+from .chat import router as chat_router
+
+router = APIRouter(prefix="/ai")
+router.include_router(llm_configs_router, tags=["AI 生态"])
+router.include_router(sessions_router, tags=["AI 生态"])
+router.include_router(uploads_router, tags=["AI 生态"])
+router.include_router(chat_router, tags=["AI 生态"])

@@ -219,7 +219,7 @@ async def test_dimension_mismatch_raises_instead_of_returning_empty(db, monkeypa
     await _mk_chunks(db, kb, [(EMBED_DIM, 1, "local-hash"), (EMBED_DIM, 2, "local-hash")])
 
     with pytest.raises(EmbeddingError) as ei:
-        await search_kb(db, kb.id, "最大回撤口径")
+        await search_kb(db, kb.id, "最大回撤口径", mode="semantic")
     msg = str(ei.value)
     assert "重新向量化" in msg
     # 报错要能自证：说清老切片多少维、当前模型多少维

@@ -309,7 +309,7 @@ async def test_local_stop_never_touches_subprocesses(session, user, monkeypatch)
     # 打在 testdesign 的名字上，不是 browser_recorder 的：端点是
     # `from ... import stop_recording` 直接绑进来的，改源模块属性对它没有影响，
     # 那样的 monkeypatch 看着像在测东西，其实什么都没锁住。
-    monkeypatch.setattr("app.api.v1.testdesign.stop_recording", boom)
+    monkeypatch.setattr("app.api.v1.testdesign.recording.stop_recording", boom)
     data = await _start(session, user)
     await upload_recorded_script(
         data["id"], _request(RECORDED.encode()), x_record_token=_token_of(data), db=session

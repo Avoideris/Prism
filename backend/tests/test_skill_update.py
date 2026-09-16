@@ -41,7 +41,8 @@ def skills_root(tmp_path, monkeypatch):
     """
     root = tmp_path / "uploads" / "skills"
     root.mkdir(parents=True)
-    monkeypatch.setattr(mod, "SKILLS_DIR", str(root))
+    monkeypatch.setattr(mod._shared, "SKILLS_DIR", str(root))
+    monkeypatch.setattr(mod.market, "SKILLS_DIR", str(root))
     return root
 
 
@@ -91,7 +92,7 @@ def test_remote_sha_parses_the_ls_remote_output(monkeypatch):
     class _Done:
         stdout = b"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0\trefs/heads/main\n"
 
-    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: _Done())
+    monkeypatch.setattr(mod._shared.subprocess, "run", lambda *a, **k: _Done())
     sha, err = mod._remote_sha("https://github.com/o/r")
     assert sha == "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"
     assert err is None
@@ -107,7 +108,7 @@ def test_remote_sha_failure_reason_is_chinese(monkeypatch):
             128, "git", stderr=b"fatal: unable to access ... Failed to connect to github.com port 443"
         )
 
-    monkeypatch.setattr(mod.subprocess, "run", _boom)
+    monkeypatch.setattr(mod._shared.subprocess, "run", _boom)
     sha, err = mod._remote_sha("https://github.com/o/r")
     assert sha is None
     assert "GitHub" in err and "镜像" in err, err
@@ -118,7 +119,7 @@ def test_empty_ls_remote_output_is_not_reported_as_a_network_problem(monkeypatch
     class _Done:
         stdout = b""
 
-    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: _Done())
+    monkeypatch.setattr(mod._shared.subprocess, "run", lambda *a, **k: _Done())
     sha, err = mod._remote_sha("https://github.com/o/r", ref="nope")
     assert sha is None
     assert "nope" in err and "引用" in err, err
@@ -132,11 +133,11 @@ def _stub_network(monkeypatch, remote_by_url: dict[str, str], calls: list[str]):
         sha = remote_by_url.get(url)
         return (sha, None) if sha else (None, "打桩的失败原因")
 
-    monkeypatch.setattr(mod, "_remote_sha", fake)
+    monkeypatch.setattr(mod.market, "_remote_sha", fake)
 
 
 def _stub_local(monkeypatch, sha: str | None):
-    monkeypatch.setattr(mod, "_local_sha", lambda root: sha)
+    monkeypatch.setattr(mod.market, "_local_sha", lambda root: sha)
 
 
 @pytest.mark.asyncio
@@ -336,7 +337,7 @@ async def test_update_reports_from_to_and_collateral_reinstalls(db, skills_root,
             s.commit_sha = "new" + "0" * 37
         return {"message": "已导入"}
 
-    monkeypatch.setattr(mod, "import_from_github", fake_import)
+    monkeypatch.setattr(mod.market, "import_from_github", fake_import)
 
     res = await mod.update_skill(target.id, None, db)
     data = res["data"]

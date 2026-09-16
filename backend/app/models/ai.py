@@ -68,6 +68,21 @@ class ChatMessage(IDMixin, TimestampMixin, Base):
     model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # ── 这一轮**上游报的** token 用量（§1.12c）───────────────────────────────
+    # 在此之前全仓从未读过 LLM 响应的 `usage` 字段：一张会话表只有"谁答的、多久"，
+    # 答一次花了多少钱完全查不到。
+    #
+    # 与 model 同一条纪律：**只在真连上、且上游确实回了 usage 时才有值**。
+    # 拿不到就留 NULL，绝不按字数估算充数 —— 估算值混进真值里，这一列就再也
+    # 不能用来对账了（而"对账"正是它唯一的用途）。三条路径的缺口靠 `usage_note` 标注。
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 计量缺口的原因（NULL = 无缺口 / 无需说明）。
+    # 存在的理由：`prompt_tokens IS NULL` 有两种完全不同的成因 —— "这轮压根没连上模型"
+    # （正常，tokens 必然空）与"连上了但上游没给 usage"（**计量有洞**，要能查出来）。
+    # 只留一个 NULL 的话，后者会被前者永久掩盖。
+    usage_note: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     session: Mapped["ChatSession"] = relationship(back_populates="messages")
 
@@ -146,6 +161,25 @@ class Skill(IDMixin, TimestampMixin, Base):
     last_checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     # 刻意不存 update_available：它就是 commit_sha != remote_sha，存下来等于有两处
     # 真相，迟早一处忘更新。API 响应里现算。
+    # ---- 回复导出 ----
+    # 技能级导出格式覆盖（JSON 数组如 ["xlsx","xmind"]；None = 跟随全局默认；
+    # 空数组 = 明确禁用导出）。与 manifest 里 export 声明的优先级在
+    # skill_runtime.resolve_export_formats 里定：override > manifest > 全局默认。
+    export_override: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class AppSetting(IDMixin, TimestampMixin, Base):
+    """应用级键值设置（运行时可改、落库持久）。
+
+    目前只放 skills.export_default_formats（全局默认导出格式）。刻意用 TEXT 存
+    JSON 字符串而不是新发明一张张配置表：项目里 JSON 列的既有惯例就是
+    Text + json.dumps/loads（见 perf 的 stages/apis、testcase 的 ui_steps）。
+    """
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    value: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class SkillArtifact(IDMixin, TimestampMixin, Base):

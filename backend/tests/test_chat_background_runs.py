@@ -26,6 +26,11 @@ import time
 
 import pytest
 import pytest_asyncio
+
+import sys
+
+import app.api.v1.ai.chat as _ai_chat_mod_import  # noqa: F401
+ai_chat_mod = sys.modules["app.api.v1.ai.chat"]
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -193,7 +198,7 @@ async def test_subscriber_disconnect_does_not_stop_generation(maker, ids, monkey
     """
     gate = asyncio.Event()
     monkeypatch.setattr(
-        ai, "_call_llm_stream_failover", _fake_llm(["前半段。", "后半段。"], gate)
+        ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["前半段。", "后半段。"], gate)
     )
 
     run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
@@ -219,7 +224,7 @@ async def test_reattach_replays_everything_generated_so_far(maker, ids, monkeypa
     """中途接进来：先补齐已产出的内容，再跟随新增量，最后拿到诊断帧。"""
     gate = asyncio.Event()
     monkeypatch.setattr(
-        ai, "_call_llm_stream_failover", _fake_llm(["第一段。", "第二段。"], gate)
+        ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["第一段。", "第二段。"], gate)
     )
 
     run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
@@ -301,7 +306,7 @@ async def test_two_sessions_generate_at_the_same_time(maker, ids, monkeypatch):
         picked = stream_a if calls["n"] == 1 else stream_b
         return picked(db, cfg, messages, diag, fallback_on_all_failed=fallback_on_all_failed)
 
-    monkeypatch.setattr(ai, "_call_llm_stream_failover", dispatch)
+    monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", dispatch)
 
     run_a = chat_runs.start_run(ids["a"], _run_stream(ids["a"], "A 的问题"))
     await _wait_frames(run_a, "A1")
@@ -322,7 +327,7 @@ async def test_same_session_second_send_is_rejected_without_orphan_message(
 ):
     """同会话并排两条会把历史写乱：挡成 409，且不留下一条没人回答的提问。"""
     gate = asyncio.Event()
-    monkeypatch.setattr(ai, "_call_llm_stream_failover", _fake_llm(["一", "二"], gate))
+    monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["一", "二"], gate))
 
     run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
     await _wait_frames(run, "一")
@@ -358,7 +363,7 @@ async def test_same_session_second_send_is_rejected_without_orphan_message(
 @pytest.mark.asyncio
 async def test_live_session_must_be_stopped_before_delete(maker, ids, monkeypatch):
     gate = asyncio.Event()
-    monkeypatch.setattr(ai, "_call_llm_stream_failover", _fake_llm(["一", "二"], gate))
+    monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["一", "二"], gate))
     run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
     await _wait_frames(run, "一")
 
@@ -375,7 +380,7 @@ async def test_post_chat_stream_subscribes_and_records_model_and_duration(
     maker, ids, monkeypatch
 ):
     """走真接口：响应是订阅流，落库的助手消息带「谁答的 + 多久」。"""
-    monkeypatch.setattr(ai, "_call_llm_stream_failover", _fake_llm(["结论：", "可控。"]))
+    monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["结论：", "可控。"]))
 
     async with maker() as db:
         response = await ai.chat(
@@ -409,7 +414,7 @@ async def test_without_any_model_the_reply_keeps_duration_but_no_model_name(
     本地降级文案。耗时照记：用户问"卡了多久"时那是唯一有用的数字。
     """
     monkeypatch.setattr(
-        ai, "_call_llm_stream_failover", _fake_llm(["【本地降级模式】", "占位回答。"], ok=False)
+        ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["【本地降级模式】", "占位回答。"], ok=False)
     )
 
     run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
@@ -426,7 +431,7 @@ async def test_stop_is_a_real_server_side_action_and_keeps_partial(maker, ids, m
     """停止：真取消后台任务，已产出的半截回复保留，状态记 aborted。"""
     never = asyncio.Event()
     monkeypatch.setattr(
-        ai, "_call_llm_stream_failover", _fake_llm(["半截。", "永远到不了"], never)
+        ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["半截。", "永远到不了"], never)
     )
 
     run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
@@ -455,7 +460,7 @@ async def test_buffer_cap_truncates_the_replay_not_the_generation(maker, ids, mo
     """缓冲触顶只截回放：完整正文仍然落库（数据库是唯一真相）。"""
     monkeypatch.setattr(chat_runs, "MAX_BUFFERED_CHARS", 120)
     pieces = [f"第{i}块内容。" for i in range(40)]
-    monkeypatch.setattr(ai, "_call_llm_stream_failover", _fake_llm(pieces))
+    monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", _fake_llm(pieces))
 
     run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
     await asyncio.wait_for(run.task, 5)
@@ -492,7 +497,7 @@ async def test_startup_sweep_reclassifies_orphans_but_spares_live_runs(
         yield "在跑"
         await asyncio.wait_for(gate.wait(), 5)
 
-    monkeypatch.setattr(ai, "_call_llm_stream_failover", slow)
+    monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", slow)
     run = chat_runs.start_run(ids["b"], _run_stream(ids["b"]))
     await _wait_frames(run, "在跑")
 
@@ -512,7 +517,7 @@ async def test_startup_sweep_reclassifies_orphans_but_spares_live_runs(
 @pytest.mark.asyncio
 async def test_finished_runs_are_pruned_after_ttl(ids, monkeypatch):
     """终态 run 留一会儿供切回来看尾巴，过了 TTL 必须清掉，别攒着占内存。"""
-    monkeypatch.setattr(ai, "_call_llm_stream_failover", _fake_llm(["完"]))
+    monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["完"]))
     run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
     await asyncio.wait_for(run.task, 5)
 

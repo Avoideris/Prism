@@ -20,7 +20,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.core import skill_sandbox
 from app.core.child_env import build_child_env
+from app.services.skill_artifacts import copy_into_artifacts, save_artifact_data
 from app.models.ai import Skill, SkillArtifact
 
 FUND_CODE = re.compile(r"^[0-9]{6}$")
@@ -40,6 +42,8 @@ _MAX_PATTERN_LEN = 200
 _MAX_INPUT_LEN = 200
 _MAX_ARGS = 32
 _MAX_ARTIFACTS = 16
+# export 契约支持的格式，与 skill_export.EXPORTERS 一一对应。
+_EXPORT_FORMATS = frozenset({"xlsx", "docx", "pdf", "xmind"})
 
 # 未声明契约、但仓库根有 run.py 时套用的内置契约（= 基金技能的历史行为）。
 # 保留它是为了让已导入的技能不用改仓库就照旧能跑；任何技能放一份
@@ -60,10 +64,13 @@ class SkillContract:
     """一个技能"怎么被业务输入启动"的完整声明。"""
 
     root: Path
-    script: Path  # 绝对路径，已校验在 root 内且是 .py
+    script: Path | None  # 绝对路径，已校验在 root 内且是 .py；纯导出技能（无脚本）为 None
     args: tuple[str, ...]
     cache_args: tuple[str, ...]
     artifacts: tuple[str, ...]  # 相对 root 的模板
+    # 知识型技能的回复导出格式（xlsx/docx/pdf）。声明了它、没声明 script 的技能
+    # 不再被当成"无法执行"——对话收口后把回复文本转成文件落产物库。
+    export: tuple[str, ...]
     input_pattern: re.Pattern[str]
     input_hint: str
     timeout_seconds: int
@@ -71,7 +78,13 @@ class SkillContract:
 
     def matches(self, content: str) -> bool:
         value = content.strip()
-        if not value or len(value) > _MAX_INPUT_LEN:
+        if not value:
+            return False
+        # 导出契约（script=None）的输入是自由对话：不受 _MAX_INPUT_LEN 限制——
+        # 用户可能贴一整段需求让技能出用例，那正是要导出成产物的内容。
+        if self.script is None:
+            return True
+        if len(value) > _MAX_INPUT_LEN:
             return False
         return bool(self.input_pattern.fullmatch(value))
 
@@ -80,7 +93,12 @@ class SkillContract:
 
 
 def _contract_dir(skill: Skill) -> Path | None:
-    """找到声明了运行契约的目录（自身或祖先），且必须落在 uploads/skills 内。"""
+    """找到声明了运行契约的目录（自身或祖先），且必须落在 uploads/skills 内。
+
+    三种锚点任一即认定：prism.skill.json（显式契约）、run.py（legacy 可执行）、
+    SKILL.md（纯知识型技能——导出能力是平台通用功能，任何装好的技能默认
+    都有资格把回复导出成产物，不该要求仓库自己写 manifest）。
+    """
     if not skill.install_path:
         return None
     root = Path(skill.install_path).resolve()
@@ -94,7 +112,12 @@ def _contract_dir(skill: Skill) -> Path | None:
             candidate.relative_to(allowed)
         except ValueError:
             break
-        if (candidate / MANIFEST_NAME).is_file() or (candidate / "run.py").is_file():
+        if (
+            (candidate / MANIFEST_NAME).is_file()
+            or (candidate / "run.py").is_file()
+            or (candidate / "SKILL.md").is_file()
+            or (candidate / "skill.md").is_file()
+        ):
             return candidate
     return None
 
@@ -141,10 +164,18 @@ def load_contract(skill: Skill) -> tuple[SkillContract | None, str]:
     返回 ``(contract, reason)``：contract 为 None 时 reason 是可直接给用户看的原因
     （"没有 prism.skill.json 也没有 run.py"、字段非法等）。**不要**把 reason 咽掉——
     "引用了技能却什么都没发生"是这类功能最难查的形态。
+
+    三种合法形态：
+    - 可执行契约：声明 script（或仓库根有 run.py 走 legacy 内置契约）；
+    - 导出契约：只声明 export（xlsx/docx/pdf/xmind），没有 script——纯知识型
+      技能对话收口后把回复转成文件落产物库；
+    - **隐式导出契约**：只有 SKILL.md、什么都没声明的技能。导出是平台通用能力，
+      新装的技能零配置即可在聊天里导出回复（格式清单由 resolve_export_formats
+      按优先级给出），不再要求仓库自己写 manifest。
     """
     root = _contract_dir(skill)
     if root is None:
-        return None, f"技能目录里既没有 {MANIFEST_NAME} 也没有 run.py，无法直接执行"
+        return None, f"技能目录里既没有 {MANIFEST_NAME} 也没有 SKILL.md/run.py，无法直接执行"
 
     raw, err = _load_manifest(root)
     if err:
@@ -153,9 +184,76 @@ def load_contract(skill: Skill) -> tuple[SkillContract | None, str]:
     if raw is None:
         raw = _LEGACY_FUND_CONTRACT
 
+    # export 契约先于 script 校验：声明了 export 且没声明 script 的清单是合法的
+    # 知识型技能，不应再因为 run.py 不存在被打回。declared_export 为 None 表示
+    # 清单没写 export 字段（或写了非法值）——纯知识型技能走下面的隐式导出契约。
+    declared_export = raw.get("export") if isinstance(raw.get("export"), list) else None
+    if raw.get("export") is not None and declared_export is None:
+        return None, f"{MANIFEST_NAME} 的 export 必须是字符串数组"
+    if raw is not _LEGACY_FUND_CONTRACT and not raw.get("script"):
+        if declared_export is not None:
+            if len(declared_export) > _MAX_ARTIFACTS:
+                return None, f"{MANIFEST_NAME} 的 export 不能超过 {_MAX_ARTIFACTS} 项"
+            if any(not isinstance(x, str) or x.lower() not in _EXPORT_FORMATS for x in declared_export):
+                return None, f"{MANIFEST_NAME} 的 export 只支持 {'/'.join(sorted(_EXPORT_FORMATS))}"
+        # export 契约的 input 默认放行任意输入：知识型技能就是普通对话，
+        # 不该再要求"输入长得像 6 位基金代码"才能触发。
+        spec = raw.get("input") if isinstance(raw.get("input"), dict) else {}
+        pattern_src = spec.get("pattern") or r".+"
+        if not isinstance(pattern_src, str) or len(pattern_src) > _MAX_PATTERN_LEN:
+            return None, f"{MANIFEST_NAME} 的 input.pattern 必须是不超过 {_MAX_PATTERN_LEN} 字的字符串"
+        try:
+            pattern = re.compile(pattern_src, re.DOTALL)
+        except re.error as exc:
+            return None, f"{MANIFEST_NAME} 的 input.pattern 不是合法正则：{exc}"
+        formats = tuple(x.lower() for x in declared_export)
+        hint = spec.get("hint")
+        if not isinstance(hint, str) or not hint.strip():
+            hint = (
+                "任意输入（回复将自动导出为 " + "/".join(formats) + " 产物）"
+                if formats
+                else "任意输入（回复可导出为产物文件，格式跟随平台/技能配置）"
+            )
+        return (
+            SkillContract(
+                root=root,
+                script=None,
+                args=(),
+                cache_args=(),
+                artifacts=(),
+                export=formats,
+                input_pattern=pattern,
+                input_hint=hint.strip(),
+                timeout_seconds=MAX_RUNTIME_SECONDS,
+                source=source,
+            ),
+            "",
+        )
+
     script = _inside(root, raw.get("script") or "run.py")
     if script is None or not script.is_file():
-        return None, f"{MANIFEST_NAME} 的 script 必须指向技能目录内已存在的文件"
+        # 清单**显式声明**了 script 却越界（`..` 逃逸）或文件不存在 → 属配置错误，
+        # 必须回一句能读的原因，不能静默降级：否则"清单写错"和"指向目录外的脚本"
+        # 都会变成静默成功，与 test_skill_contract 钉住的防线冲突。
+        if raw is not _LEGACY_FUND_CONTRACT and raw.get("script"):
+            return None, f"{MANIFEST_NAME} 的 script 必须指向技能目录内已存在的文件"
+        # 未显式声明（legacy 契约或只有 SKILL.md 的技能）：降级成纯知识型技能的隐式
+        # 导出契约，而不是把整个技能判死。导出格式为空 = 完全跟随全局默认。
+        return (
+            SkillContract(
+                root=root,
+                script=None,
+                args=(),
+                cache_args=(),
+                artifacts=(),
+                export=(),
+                input_pattern=re.compile(r".+", re.DOTALL),
+                input_hint="任意输入（回复可导出为产物文件）",
+                timeout_seconds=MAX_RUNTIME_SECONDS,
+                source=source,
+            ),
+            "",
+        )
     if script.suffix.lower() != ".py":
         # 解释器恒为平台自己的 python，契约只能指定被执行的脚本——不让导入的仓库
         # 自选可执行文件，避免把"跑一段仓库里的 Python"扩大成"跑任意命令"。
@@ -198,6 +296,7 @@ def load_contract(skill: Skill) -> tuple[SkillContract | None, str]:
             args=tuple(args),
             cache_args=tuple(cache_args),
             artifacts=tuple(artifacts),
+            export=(),
             input_pattern=pattern,
             input_hint=hint.strip(),
             timeout_seconds=timeout,
@@ -252,6 +351,13 @@ async def _run_process(
     if extra_env:
         env.update(extra_env)
 
+    # §1.2 沙箱：资源上限（CPU/内存/进程数/单文件）+ 一次性 scratch 目录，
+    # 并把 TEMP/HOME 都指过去 —— 第三方代码因此没有家目录可读。
+    # 未启用或 OS 不给能力时为 None，退回裸 Popen（沙箱是加固，不是执行的前置条件）。
+    sandbox = skill_sandbox.begin(cwd)
+    if sandbox is not None:
+        env.update(sandbox.env_overlay())
+
     loop = asyncio.get_running_loop()
     proc = subprocess.Popen(
         args,
@@ -263,7 +369,10 @@ async def _run_process(
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        **(sandbox.spawn_kwargs() if sandbox is not None else {}),
     )
+    if sandbox is not None:
+        sandbox.adopt(proc)
     assert proc.stdout is not None
     deadline = time.monotonic() + timeout
     timed_out = False
@@ -299,13 +408,20 @@ async def _run_process(
         # 超时、客户端断开、上游取消都会走到这里。此前用 subprocess.run 时取消只是
         # 丢掉等待、子进程仍在后台跑到底，"停止"按钮等于没按。
         if proc.poll() is None:
-            with suppress(OSError):
-                proc.kill()  # 杀掉后管道自然 EOF，卡在 readline 的线程会自行返回
+            if sandbox is not None:
+                # 整棵树一起收：技能起的孙进程不跟着走就会变成占内存的孤儿。
+                sandbox.terminate(proc)
+            else:
+                with suppress(OSError):
+                    proc.kill()  # 杀掉后管道自然 EOF，卡在 readline 的线程会自行返回
         if pending is not None:
             pending.add_done_callback(_discard)
         else:
             with suppress(OSError):
                 proc.stdout.close()
+        if sandbox is not None:
+            # 关 Job 句柄（KILL_ON_JOB_CLOSE 连带收尾）并烧掉 scratch 目录。
+            sandbox.close()
 
     if timed_out:
         if status is not None:
@@ -362,7 +478,12 @@ def _safe_component(name: str) -> str:
 async def execute_skill(
     db: AsyncSession, skill_id: int, content: str, session_id: int
 ) -> AsyncGenerator[str, None]:
-    """按技能自己声明的契约执行它，并把声明的产物落库成 SkillArtifact。"""
+    """按技能自己声明的契约执行它，并把声明的产物落库成 SkillArtifact。
+
+    导出契约（contract.script is None）不走子进程：这里只发一句识别提示，
+    真正的产物生成在 chat 收口拿到模型回复后由 export_session_reply 完成——
+    知识型技能没有"运行结果"，可导出的素材是那一轮的回复文本本身。
+    """
     skill = await db.get(Skill, skill_id)
     if not skill:
         yield "技能不存在，已回退到模型对话。"
@@ -374,6 +495,13 @@ async def execute_skill(
     value = content.strip()
     if not contract.matches(value):
         yield f"技能 {skill.name} 需要的输入是「{contract.input_hint}」，本次输入不符，已回退到模型对话。"
+        return
+
+    if contract.script is None:
+        yield (
+            f"已识别技能 {skill.name}（导出模式：本轮回复完成后将自动导出为 "
+            f"{'/'.join(contract.export)} 产物）。"
+        )
         return
 
     started = time.perf_counter()
@@ -444,6 +572,78 @@ async def execute_skill(
         yield f"技能 {skill.name} 执行完成（该技能未声明产物文件）。"
 
 
+async def export_session_reply(
+    db: AsyncSession,
+    skill_id: int,
+    reply: str,
+    session_id: int,
+    duration_ms: int,
+    formats: list[str] | None = None,
+) -> tuple[list[dict], list[str]]:
+    """把一轮对话的最终回复按技能的导出契约转成产物落库。
+
+    由 chat 收口路径调用（流式/非流式各自调用一次）。``formats`` 是本次请求
+    确认弹框里最终勾选的清单——给了就整体覆盖配置的默认；None 按优先级
+    （技能覆盖 > manifest 声明 > 全局默认）算出的清单走。
+
+    返回 (落库产物, 失败说明)，失败说明由调用方接进回复，不静默。
+
+    产物元素给 {id, filename, size_bytes, content_type}：**id 是关键**——前端
+    产物卡片要靠它拉预览与下载，只回文件名的话卡片点不开。字段取得与
+    ``GET /skills/artifacts`` 列表同形，前端两个数据源用同一套渲染逻辑。
+    （注：不返回 kind——列表端点也没有它，只有详情端点算；
+    在这里额外造一份会让「刚生成」与「刷新后」两种卡片形状不一致。）
+    """
+    from app.services.skill_export import export_reply
+
+    skill = await db.get(Skill, skill_id)
+    if not skill:
+        return [], ["技能不存在"]
+    contract, reason = load_contract(skill)
+    if contract is None or contract.script is not None:
+        return [], [reason or "该技能不支持回复导出"]
+
+    if formats is not None:
+        chosen = [f.strip().lower() for f in formats if isinstance(f, str) and f.strip()]
+    else:
+        default = await get_export_default_formats(db)
+        chosen = list(resolve_export_formats(contract, skill.export_override, default))
+    if not chosen:
+        return [], ["本次未勾选任何导出格式"]
+    produced, errors = export_reply(reply, chosen, title=skill.name)
+    artifact_dir = Path(settings.UPLOAD_DIR, "artifacts")
+    rows: list[SkillArtifact] = []
+    for item in produced:
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        filename = _safe_component(item["filename"])
+        target = artifact_dir / f"art_{os.urandom(4).hex()}_{filename}"
+        target.write_bytes(item["data"])
+        row = SkillArtifact(
+            skill_id=skill.id,
+            session_id=session_id,
+            filename=filename,
+            file_path=str(target),
+            size_bytes=len(item["data"]),
+            content_type=item["content_type"],
+            generation_duration_ms=duration_ms,
+        )
+        db.add(row)
+        rows.append(row)
+    if rows:
+        # flush 之后主键才落定。无需逐条 flush：一次 flush 会给本批全部行分配 id。
+        await db.flush()
+    saved = [
+        {
+            "id": r.id,
+            "filename": r.filename,
+            "size_bytes": r.size_bytes,
+            "content_type": r.content_type,
+        }
+        for r in rows
+    ]
+    return saved, errors
+
+
 @dataclass(frozen=True)
 class SkillResolution:
     """一次对话里"技能引用"的解析结果。"""
@@ -453,6 +653,94 @@ class SkillResolution:
     # 必须回传给对话层：否则"引用了技能却直接走模型闲聊"是彻底静默的，
     # 用户只会觉得技能没生效，而看不到"输入形态不对"这个真正的原因。
     hints: tuple[tuple[str, str], ...] = ()
+    # 命中的导出契约技能在本次对话里**实际生效**的导出格式清单（按
+    # resolve_export_formats 的优先级算好）。可执行技能/普通对话为空元组。
+    export_formats: tuple[str, ...] = ()
+
+
+EXPORT_DEFAULT_KEY = "skills.export_default_formats"
+# 全局默认（用户还没在界面上配置过时的出厂值）：测试平台的高频产物，四格式全出。
+_EXPORT_DEFAULT_FALLBACK = ("xlsx", "docx", "pdf", "xmind")
+
+
+async def get_export_default_formats(db: AsyncSession) -> tuple[str, ...]:
+    """读全局默认导出格式（app_settings 表；没配置过返回出厂默认四格式）。"""
+    import json as _json
+
+    from app.models.ai import AppSetting
+
+    row = await db.scalar(select(AppSetting).where(AppSetting.key == EXPORT_DEFAULT_KEY))
+    if row is None or not row.value:
+        return _EXPORT_DEFAULT_FALLBACK
+    try:
+        parsed = _json.loads(row.value)
+    except ValueError:
+        return _EXPORT_DEFAULT_FALLBACK
+    if not isinstance(parsed, list):
+        return _EXPORT_DEFAULT_FALLBACK
+    return tuple(x for x in parsed if isinstance(x, str) and x.lower() in _EXPORT_FORMATS)
+
+
+def resolve_export_formats(
+    contract: SkillContract | None, override_raw: str | None, default: tuple[str, ...]
+) -> tuple[str, ...]:
+    """算一个技能本次对话实际生效的导出格式清单。
+
+    优先级（高→低）：
+    1. 技能级覆盖 export_override（DB，JSON 数组；空数组 = 明确禁用导出）；
+    2. 技能 manifest 里声明的 export；
+    3. 全局默认（app_settings，没配过即出厂四格式）。
+
+    可执行契约（script 非 None）恒为空：它的产物由脚本自己产出，不走回复导出。
+    """
+    if contract is None or contract.script is not None:
+        return ()
+    override = parse_override(override_raw)
+    if override is not None:
+        return tuple(f for f in override if f in _EXPORT_FORMATS)
+    if contract.export:
+        return contract.export
+    return default
+
+
+def parse_override(raw: str | None) -> list[str] | None:
+    """把 DB 里的 export_override JSON 解回**小写**格式数组。
+
+    返回 None = 没配置（跟随默认）；[] = 明确禁用。坏 JSON/非数组一律当没配置，
+    值来自 DB，宁可降级也不让对话炸掉。market._parse_override 是它的旧副本，
+    现已改为直接转调这里——一处解析，两处受益。
+    """
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(parsed, list):
+        return None
+    return [x.lower() for x in parsed if isinstance(x, str) and x.strip()]
+
+
+def normalize_export_formats(formats: list[str]) -> list[str]:
+    """把请求里勾选的格式清单清洗成小写、去空白、去重保序。
+
+    格式名不合法时抛 BadRequestError——这是给 **API 端点**用的入口校验
+    （export-reply / export-preview / export-default / rename 四处共用）；
+    解析 DB 存量值请走 parse_override（坏值降级，不抛）。
+    """
+    from app.core.exceptions import BadRequestError
+
+    cleaned: dict[str, None] = {}
+    for f in formats:
+        if not isinstance(f, str) or not f.strip():
+            continue
+        f = f.strip().lower()
+        if f not in _EXPORT_FORMATS:
+            raise BadRequestError(
+                f"不支持的导出格式：{f}（支持 xlsx/docx/pdf/xmind）"
+            )
+        cleaned.setdefault(f)
+    return list(cleaned)
 
 
 async def resolve_skill_run(
@@ -465,11 +753,17 @@ async def resolve_skill_run(
         select(Skill).where(Skill.name.in_(names), Skill.status == "installed")
     )
     hints: list[tuple[str, str]] = []
+    default_formats: tuple[str, ...] | None = None
     for skill in rows.scalars().all():
         contract, _ = load_contract(skill)
         if contract is None:
             continue
         if contract.matches(content):
-            return SkillResolution(skill=skill)
+            formats: tuple[str, ...] = ()
+            if contract.script is None:
+                if default_formats is None:
+                    default_formats = await get_export_default_formats(db)
+                formats = resolve_export_formats(contract, skill.export_override, default_formats)
+            return SkillResolution(skill=skill, export_formats=formats)
         hints.append((skill.name, contract.input_hint))
     return SkillResolution(skill=None, hints=tuple(hints))

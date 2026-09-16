@@ -1,0 +1,344 @@
+"""Skills 路由内部共享件（无路由）：目录/清理助手、prism.skill.json 清单扫描、GitHub 地址解析与镜像、本地/远端 sha 探测、clone 失败归因、zip 安全解压。"""
+import io
+import os
+import re
+import shutil
+import stat
+import subprocess
+import zipfile
+from pathlib import Path
+from sqlalchemy import func
+from app.config import settings
+from app.core.exceptions import BadRequestError
+SKILLS_DIR = os.path.join(settings.UPLOAD_DIR, "skills")
+
+
+def _force_rmtree(path: str) -> bool:
+    """删除目录树，能清就清干净；返回是否已确实不存在。
+
+    Windows 上 git 会把 `.git/objects/pack/*.idx|.pack` 置只读，`shutil.rmtree` 撞上
+    只读文件直接抛 PermissionError(WinError 5)。此前这里用的是 `ignore_errors=True`，
+    异常被吞掉、目录留在原地，下一次 `git clone` 立刻死在
+    "destination path already exists and is not an empty directory" ——
+    重试按钮从此永远点不通，哪怕网络已经恢复。
+
+    所以不能忽略错误，要真去掉只读位再删。仍删不掉（文件被占用等）就如实返回 False，
+    由调用方换一个 staging 路径，而不是假装删掉了。
+    """
+    if not os.path.exists(path):
+        return True
+
+    def _on_error(func, target, exc_info):
+        # 只读导致的失败：加上写权限再重试一次；其它错误交给外层处理
+        try:
+            os.chmod(target, stat.S_IWRITE)
+            func(target)
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        # onexc 是 3.12 起的新签名，onerror 在 3.12 起弃用；两边都兼容
+        try:
+            shutil.rmtree(path, onexc=lambda f, p, e: _on_error(f, p, e))
+        except TypeError:
+            shutil.rmtree(path, onerror=_on_error)
+    except Exception:  # noqa: BLE001
+        pass
+    return not os.path.exists(path)
+
+
+def _fresh_staging_path(install_path: str) -> str:
+    """给本次 clone 找一个确定为空的 staging 目录。
+
+    首选 `<install_path>.staging`；清不掉就退让到带序号的兄弟路径，
+    保证 clone 永远不会因为上一次的残留而失败。
+    """
+    base = f"{install_path}.staging"
+    if _force_rmtree(base):
+        return base
+    suffix = 1
+    while True:
+        candidate = f"{base}{suffix}"
+        if _force_rmtree(candidate):
+            return candidate
+        suffix += 1
+
+
+# 技能清单可能出现的位置，顺序即优先级：仓库根 → skills/ 容器 → 顶层一目录一技能
+# → 各家 agent 约定的隐藏目录。
+#
+# `*/SKILL.md`（顶层一个目录一个技能）是实测补上的必需项：
+# github.com/liyeshunag/skills 正是这种布局（PRD-generate-testcase/skill.md、
+# github-generate-testcase/skill.md、github-web-testcase-generator/SKILL.md 三个），
+# 而旧列表只认 `skills/*/SKILL.md`——少了 skills/ 这层包装就一个都扫不到，导入落
+# pending 并报"仓库中未找到 SKILL.md"，可仓库里明明有三个技能。这就是那条
+# 「已安装 skill 卡在待完成」的真因。
+#
+# 大小写两种都列：Windows 文件系统不区分大小写，Linux 区分，只写一种会在 Linux 上漏。
+# 重复命中交给下面的 seen 去重。
+_MANIFEST_PATTERNS = (
+    "SKILL.md", "skill.md",
+    "skills/*/SKILL.md", "skills/*/skill.md",
+    "*/SKILL.md", "*/skill.md",
+    "*/*/SKILL.md", "*/*/skill.md",
+    ".claude/skills/*/SKILL.md", ".claude/skills/*/skill.md",
+    ".agents/skills/*/SKILL.md", ".agents/skills/*/skill.md",
+    ".cursor/skills/*/SKILL.md", ".cursor/skills/*/skill.md",
+)
+
+
+def _skill_manifests(root: str) -> list[Path]:
+    """Find skill manifests in common repository layouts, preferring ``skills/``."""
+    base = Path(root)
+    candidates: list[Path] = []
+    for relative in _MANIFEST_PATTERNS:
+        if "*" in relative:
+            candidates.extend(base.glob(relative))
+        else:
+            path = base / relative
+            if path.is_file():
+                candidates.append(path)
+    seen: set[str] = set()
+    ordered: list[Path] = []
+    for path in candidates:
+        # pathlib 的 `*` 连隐藏目录一起匹配，而 clone 下来的仓库里就躺着 .git，
+        # 不排掉的话 git 内部文件也可能被当成技能清单。
+        if ".git" in path.parts:
+            continue
+        key = str(path.resolve()).lower()
+        if key not in seen:
+            seen.add(key)
+            ordered.append(path)
+    return ordered
+
+
+def _manifest_metadata(path: Path) -> tuple[str | None, str | None]:
+    """Read the small YAML frontmatter used by agent skill manifests."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None, None
+    if not text.startswith("---"):
+        return None, None
+    header = text.split("---", 2)[1]
+    name = re.search(r"(?m)^name:\s*['\"]?([^'\"\r\n]+)", header)
+    description = re.search(r"(?m)^description:\s*['\"]?([^'\"\r\n]+)", header)
+    return (
+        name.group(1).strip() if name else None,
+        description.group(1).strip() if description else None,
+    )
+
+
+def _parse_github(url_or_repo: str) -> tuple[str, str]:
+    """解析 GitHub 输入：完整 URL 或 owner/repo，返回 (name, clone_url)。
+
+    用户从浏览器地址栏复制来的常常是网页地址而不是仓库地址——
+    ``.../tree/main``、``.../tree/main/sub/dir`` 都常见。git clone 不认网页
+    路径，原样传过去只会得到 "repository not found"，再被错误分类成
+    "仓库不存在或无权访问"，把人往凭据方向引。所以网页段在这里剥掉，
+    clone 一律指到仓库根；子目录里的技能由 _skill_manifests 的通配模式去找。
+    """
+    s = url_or_repo.strip()
+    if s.startswith(("http://", "https://", "git@")):
+        # 先剥出 host 与路径：git@host:owner/repo.git 的路径在冒号后，
+        # https://host/owner/repo 的路径在第一个 / 后。不剥的话路径第 0 段
+        # 是主机名，owner/repo/tree 的下标就全错位了。
+        if s.startswith("git@"):
+            host, path = "https://github.com", s.split(":", 1)[-1]
+        else:
+            scheme, _, rest = s.partition("//")
+            host_part, _, path = rest.partition("/")
+            host = f"{scheme}//{host_part}"
+        parts = [p for p in path.split("/") if p]
+        # 前 2 段是 owner/repo；第 3 段起若是 tree/blob 等网页段，后面的全是网页路径。
+        web_segments = {"tree", "blob", "raw", "commits", "issues", "pulls", "releases"}
+        if len(parts) > 2 and parts[2] in web_segments:
+            repo_name = parts[1].removesuffix(".git")
+            return repo_name, f"{host}/{'/'.join(parts[:2])}"
+        name = s.rstrip("/").split("/")[-1].replace(".git", "")
+        return name, s
+    # owner/repo 形式
+    name = s.rstrip("/").split("/")[-1]
+    clone_url = f"https://github.com/{s.strip('/')}.git"
+    return name, clone_url
+
+
+def _apply_github_mirror(clone_url: str) -> str:
+    """可选镜像改写：设了 GITHUB_MIRROR 就把 github.com 前缀换掉，默认不改行为。
+
+    存在的理由：本机直连 github.com 常年不通（clone 光连接就耗二十多秒），
+    但改镜像属于环境决策，不该硬编码进代码，所以走环境变量、默认关闭。
+    """
+    mirror = os.environ.get("GITHUB_MIRROR", "").strip().rstrip("/")
+    if not mirror:
+        return clone_url
+    for prefix in ("https://github.com", "http://github.com"):
+        if clone_url.startswith(prefix):
+            return mirror + clone_url[len(prefix):]
+    return clone_url
+
+
+# clone 超时：本机实测光连接 github.com 就要 21 秒，30 秒必然在传输阶段被砍。
+# 给到 120 秒让「网络慢」和「网络不通」能被区分开。
+_CLONE_TIMEOUT_SECONDS = 120
+
+
+# ls-remote 只取 ref→sha 的映射表，不传仓库内容，所以不该沿用 clone 的 120 秒。
+# 本机实测连不通 github.com 要 21 秒才失败，30 秒能让「慢」跑完、「不通」如实报错。
+_LS_REMOTE_TIMEOUT_SECONDS = 30
+
+# 检查更新的网络并发上限。一仓库一次探测，串行会把 N 个仓库的失败时间叠成 N×21 秒。
+_CHECK_CONCURRENCY = 4
+
+
+def _git_root(install_path: str | None) -> Path | None:
+    """从 install_path 往上找带 .git 的目录，边界不得走出 uploads/skills。
+
+    为什么要往上找：install_path 指向**清单所在目录**（skills.py 里那段注释讲了原因），
+    而 .git 在仓库根。库里两种形态都真实存在——``fund-guy-skill`` 的 install_path 就是
+    仓库根，``skills/github-web-testcase-generator`` 的 .git 在上一级。
+
+    边界判断照 skill_runtime._contract_dir 的形状：install_path 是库里的字符串，
+    不设边界等于让数据决定去哪个目录跑 git。
+    """
+    if not install_path:
+        return None
+    allowed = Path(SKILLS_DIR).resolve()
+    try:
+        root = Path(install_path).resolve()
+        root.relative_to(allowed)
+    except (ValueError, OSError):
+        # 跨盘符比较在 Windows 上抛 ValueError，那种路径本身就不是我们的技能目录
+        return None
+    for candidate in (root, *root.parents):
+        try:
+            candidate.relative_to(allowed)
+        except ValueError:
+            break
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _local_sha(repo_root: Path) -> str | None:
+    """本地已安装的 commit。取不到返回 None——判不出版本不是错误，是一种状态。"""
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo_root),
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    sha = done.stdout.decode("utf-8", errors="replace").strip()
+    return sha or None
+
+
+def _remote_sha(clone_url: str, ref: str = "HEAD") -> tuple[str | None, str | None]:
+    """探远端 commit，返回 (sha, 中文失败原因)。二者必有一个为 None。
+
+    必须走 _apply_github_mirror 与 _classify_clone_failure：导入那条路已经把
+    「镜像改写」和「把 git 的英文 stderr 翻成能照做的中文」做好了，检查更新
+    再写一套的结果就是同一个网络故障在两个入口给出两种说法。
+    """
+    fetch_url = _apply_github_mirror(clone_url)
+    try:
+        done = subprocess.run(
+            ["git", "ls-remote", fetch_url, ref],
+            check=True,
+            capture_output=True,
+            timeout=_LS_REMOTE_TIMEOUT_SECONDS,
+        )
+    except Exception as e:  # noqa: BLE001
+        return None, _classify_clone_failure(e, clone_url)
+    out = done.stdout.decode("utf-8", errors="replace").strip()
+    if not out:
+        # 命令成功但没有匹配的 ref：仓库存在、分支不对。这句必须与网络故障区分开，
+        # 否则用户会照着"配代理"的建议白折腾。
+        return None, f"远端没有 {ref} 这个引用，仓库可能改了默认分支"
+    # 输出形如 "<sha>\t<ref>"，多行时取第一行
+    return out.splitlines()[0].split()[0], None
+
+
+
+def _classify_clone_failure(exc: Exception, clone_url: str) -> str:
+    """把 clone 失败归类成人能照着做下一步的说明。
+
+    旧写法只存 ``f"{type(e).__name__}: {e}"``，对 CalledProcessError 而言等于
+    "returned non-zero exit status 128"——git 真正的 stderr 全丢了，用户只看到
+    技能卡在 pending，无从判断是网络、仓库不存在，还是仓库里没有 SKILL.md。
+    """
+    detail = ""
+    if isinstance(exc, subprocess.CalledProcessError):
+        raw = exc.stderr or b""
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        detail = " ".join(str(raw).split())[:400]
+    else:
+        detail = str(exc)[:400]
+    low = detail.lower()
+
+    mirror = os.environ.get("GITHUB_MIRROR", "").strip()
+    net_hint = (
+        "本机到 GitHub 的网络不通。可选下一步：① 给 git 配代理"
+        "（git config --global http.proxy http://127.0.0.1:端口）；"
+        "② 设环境变量 GITHUB_MIRROR 走镜像后重试导入；③ 手动下载 zip 用「本地导入」。"
+    )
+    if mirror:
+        net_hint += f"（当前 GITHUB_MIRROR={mirror}，镜像本身也可能不可达）"
+
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"网络不可达：clone 超过 {_CLONE_TIMEOUT_SECONDS} 秒未完成。{net_hint}"
+    if isinstance(exc, FileNotFoundError):
+        return "环境缺少 git：请安装 Git 并确保 git 在 PATH 中，或改用「本地导入」上传技能包。"
+    if isinstance(exc, ValueError):
+        return (
+            f"仓库已下载但不是技能仓库：{detail}。"
+            "需要根目录有 SKILL.md，或 skills/*/SKILL.md、.agents/skills/*/SKILL.md 布局。"
+        )
+    # 传输层失败的关键词。必须逐字对上 git/curl 真实吐出的措辞，否则分类静默失效、
+    # 用户拿到的还是那句 "clone 失败（CalledProcessError）：<原始英文>"。
+    # 实测踩过的坑：本机 clone 报的是 "Recv failure: Connection was reset"，
+    # 而这里原先只列了 "connection reset" —— 中间多一个 was 就匹配不上。
+    transport_markers = (
+        "could not resolve host", "failed to connect", "connection refused",
+        "connection reset", "connection was reset", "recv failure", "send failure",
+        "empty reply from server", "network is unreachable", "no route to host",
+        "timed out", "operation too slow", "curl 28", "curl 35", "ssl", "proxy",
+    )
+    if any(k in low for k in transport_markers):
+        return f"网络不可达：{detail}。{net_hint}"
+    if any(k in low for k in ("repository not found", "not found", "does not exist")):
+        return f"仓库不存在或无权访问：{clone_url}。请核对地址；私有仓库需改用带凭据的地址或「本地导入」。"
+    if any(k in low for k in ("authentication failed", "permission denied", "403")):
+        return f"没有访问权限：{clone_url}。私有仓库请用带 token 的地址，或改用「本地导入」。"
+    # "fatal: unable to access '<url>'" 是 git 所有传输失败的统一前缀，兜底放在最后：
+    # 403/404 也带这句，所以必须等上面两条更精确的分支先判完，否则会把权限问题误报成断网。
+    if "unable to access" in low:
+        return f"网络不可达：{detail}。{net_hint}"
+    return f"clone 失败（{type(exc).__name__}）：{detail}"
+
+
+def _safe_extract_zip(raw: bytes, dest_dir: str) -> int:
+    """将 zip 字节安全解压到 dest_dir，防目录穿越（zip-slip）。返回解压文件数。"""
+    count = 0
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        if zf.testzip() is not None:
+            raise BadRequestError("压缩包损坏")
+        dest_abs = os.path.abspath(dest_dir)
+        for member in zf.infolist():
+            # 拒绝绝对路径与穿越到 dest 之外的成员
+            target = os.path.abspath(os.path.join(dest_dir, member.filename))
+            if target != dest_abs and not target.startswith(dest_abs + os.sep):
+                raise BadRequestError(f"压缩包含非法路径：{member.filename}")
+            if member.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(member) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+            count += 1
+    return count
+

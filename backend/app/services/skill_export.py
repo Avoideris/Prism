@@ -1,0 +1,480 @@
+"""知识型技能的回复产物化：把模型回复转换成 xlsx / docx / pdf 落入 Skills 产物库。
+
+背景：技能的产物机制一直是"契约驱动"的——prism.skill.json 声明 script+artifacts，
+对话时起子进程跑脚本、收产物文件。纯知识型技能（只有 SKILL.md + references，没有
+可执行脚本）因此永远出不了产物。export 字段补上这一类：技能在 prism.skill.json 里
+声明 `"export": ["xlsx", "docx", "pdf"]`，对话收口后把最终回复文本转换成对应格式。
+
+转换是"尽力而为"：模型回复是 Markdown，这里解析标题/表格/列表/段落做结构化渲染，
+不追求排版完美，追求的是文件真实可打开、内容不丢。任何一门转换库没装都诚实报错
+（调用方把提示接进回复），不静默假装成功。
+"""
+from __future__ import annotations
+
+import io
+import re
+from dataclasses import dataclass
+from typing import Union
+from xml.sax.saxutils import escape as _xml_escape
+
+# markdown 表格行的最简单形态：| a | b |。分隔行 |---|---| 单独识别。
+_TABLE_ROW = re.compile(r"^\s*\|(.+)\|\s*$")
+_TABLE_SEP = re.compile(r"^\s*\|?\s*:?-{3,}")
+_HEADING = re.compile(r"^(#{1,6})\s+(.+)$")
+_BULLET = re.compile(r"^\s*[-*+]\s+(.+)$")
+_ORDERED = re.compile(r"^\s*\d+[.、)]\s+(.+)$")
+# 表内与正文共用的清理：去行内代码/加粗/斜体，留下的纯文本才适合放进单元格。
+_INLINE = re.compile(r"`([^`]*)`|\*\*([^*]+)\*\*|\*([^*]+)\*")
+# markdown 表格的单元格内换行只能写 <br>：`| a<br>b |` 是唯一写法，语法上放不进真实换行。
+# 不还原成 \n 就会原样落进 xlsx/docx/pdf/xmind，用户在 Excel 里看到的是字面量 "<br>"。
+# 模型的写法五花八门：`<br>`、`<br/>`、`<br />` 之外还有 `</br>`（把 br 当闭合标签）、
+# 带属性的 `<br class="x">`、以及被转义过的 `&lt;br&gt;`。正则覆盖全部变体；
+# 转义形靠 _clean 开头的 _unescape_minimal 先还原再匹配。
+_BR_ALL = re.compile(
+    r"<\s*(?:br|/br)\b[^<>]*/?\s*>?|</\s*br\s*>",
+    re.IGNORECASE,
+)
+# 模型偶尔会输出 HTML 转义后的文本（&lt;br&gt; / &amp; 等），先还原再清理。
+_ESCAPED = re.compile(r"&(?:lt|gt|amp|quot|#39|#x27);", re.IGNORECASE)
+
+
+def _unescape_minimal(text: str) -> str:
+    """把模型输出的 HTML 转义实体还原成字符（只处理常见五个，避免过度解码）。"""
+    return re.sub(
+        r"&(lt|gt|amp|quot|#39|#x27);",
+        lambda m: {"lt": "<", "gt": ">", "amp": "&", "quot": '"', "#39": "'", "#x27": "'"}[
+            m.group(1).lower()
+        ],
+        text,
+        flags=re.IGNORECASE,
+    )
+
+
+def _clean(text: str) -> str:
+    """去行内标记（`code`、**粗**、*斜*），并把 <br> 变体还原成真实换行。
+
+    处理顺序：HTML 反转义（&lt;br&gt; → <br>）→ br 变体 → \n → 行内标记剥离。
+    <br> 承载的是结构（换行），_INLINE 处理的只是修饰。
+    这里统一产出 \n，各转换器再按自己的载体承接——三门库对 \n 的态度并不一致：
+    xlsx 靠 Alignment(wrap_text=True)、docx 与 ReportLab Table 原生认 \n、
+    只有 ReportLab Paragraph 要 <br/>。所以**不能**在这里统一转成 <br/>。
+    """
+    text = _unescape_minimal(text)
+    text = _BR_ALL.sub("\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)  # 连续 br 折叠，别在单元格里留成片空行
+    return _INLINE.sub(lambda m: m.group(1) or m.group(2) or m.group(3) or "", text).strip()
+
+
+# table 块的 text 字段是 list[list[str]]，其余块是 str——转换器各自窄化。
+TableRows = list[list[str]]
+
+
+@dataclass
+class Block:
+    kind: str  # "h1".."h6" | "table" | "bullet" | "oli" | "para"
+    text: Union[str, TableRows]
+
+
+def parse_blocks(md: str) -> list[Block]:
+    """把 markdown 切成标题/表格/列表/段落的扁平块序列。
+
+    只切模型高频产出的四种结构，其余（代码块、引用）整块按段落兜底——
+    转换器宁可降级成"能读的文本"，也不丢内容。
+    """
+    blocks: list[Block] = []
+    lines = md.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        hm = _HEADING.match(line)
+        if hm:
+            blocks.append(Block(f"h{len(hm.group(1))}", _clean(hm.group(2))))
+            i += 1
+            continue
+        if _TABLE_ROW.match(line):
+            rows: list[list[str]] = []
+            while i < len(lines) and (m := _TABLE_ROW.match(lines[i])):
+                if not _TABLE_SEP.match(lines[i]):
+                    # 单元格按 | 切。行内转义的 \| 先换成占位再切回来。
+                    raw = m.group(1).replace("\\|", "\x00")
+                    cells = [_clean(c.replace("\x00", "|")) for c in raw.split("|")]
+                    rows.append(cells)
+                i += 1
+            if rows:
+                # 补齐各行列数：xlsx 写入与 docx 表格都要求行宽一致。
+                width = max(len(r) for r in rows)
+                rows = [r + [""] * (width - len(r)) for r in rows]
+                blocks.append(Block("table", rows))
+            continue
+        bm = _BULLET.match(line)
+        if bm:
+            blocks.append(Block("bullet", _clean(bm.group(1))))
+            i += 1
+            continue
+        om = _ORDERED.match(line)
+        if om:
+            blocks.append(Block("oli", _clean(om.group(1))))
+            i += 1
+            continue
+        if line.strip():
+            blocks.append(Block("para", _clean(line)))
+        i += 1
+    return blocks
+
+
+def _sheet_name(heading: str, used: set[str]) -> str:
+    """Excel sheet 名：禁字符清掉、空白压成单格、31 字符封顶、与已用名不重。
+
+    压空白是因为 _clean 会把标题里的 <br> 转成 \n（`## 第一部分<br>补充`），
+    而带换行的 sheet 名既不可读也易触发写入异常。
+    """
+    name = re.sub(r"[\\/*?:\[\]]", "", heading)
+    name = re.sub(r"\s+", " ", name).strip()[:28] or "Sheet"
+    base, n = name, 2
+    while name.lower() in used:
+        name = f"{base[:26]}_{n}"
+        n += 1
+    used.add(name.lower())
+    return name
+
+
+# Excel 单元格的硬上限是 32767 字符。原实现截到 200，多行单元格（正是用 <br> 那些）
+# 一超就被静默砍掉且无任何提示——那是在丢用户数据，不是在保护 Excel。
+_XLSX_CELL_LIMIT = 32767
+_XLSX_TRUNCATED = "…（内容过长已截断）"
+
+
+def _cell_value(cell: object) -> str:
+    """xlsx 单元格取值：只在真的超出 Excel 硬上限时才截，并在末尾明说截过。"""
+    s = str(cell)
+    if len(s) <= _XLSX_CELL_LIMIT:
+        return s
+    return s[: _XLSX_CELL_LIMIT - len(_XLSX_TRUNCATED)] + _XLSX_TRUNCATED
+
+
+def _widest_line(cell: object) -> int:
+    """单元格里最长一行的字符数，用于算列宽。"""
+    return max((len(seg) for seg in str(cell).split("\n")), default=0)
+
+
+def _rl_text(text: object) -> str:
+    """ReportLab Paragraph 的入参：先转义 XML，再把 \n 换成 <br/>。
+
+    Paragraph 把入参当迷你 HTML 解析。实测：`a & b < c`、`C<T>` 这类它能容忍，
+    但**未闭合标签**直接抛 ValueError（`<b>重要` → Parse error），整份 PDF 导出随之失败。
+    模型回复里出现半截的 HTML 不稀奇，所以统一转义——代价是 `<b>x</b>` 不再渲染成粗体
+    而是原样显示，这是有意为之：正文本就是 markdown 清洗后的纯文本，
+    渲染 HTML 本属意外，而“整份导出失败”比“少一个粗体”严重得多。
+    转义必须在前：先拼 <br/> 再转义会把标签本身转掉，换行就没了。
+
+    **Table 单元格不要用这个**：ReportLab Table 自己按 \n 切行（已实测），
+    喂它 <br/> 反而让用户在 PDF 里看到字面量标签。
+    """
+    return _xml_escape(str(text)).replace("\n", "<br/>")
+
+
+def to_xlsx(md: str, title: str = "") -> bytes:
+    """markdown → xlsx。表格逐个成 sheet：多表格回复（用例库场景）正好一表一页。
+
+    sheet 名取表格前最近的标题；没有表格时全文按行写单个 sheet，保证永远有产物。
+    """
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    blocks = parse_blocks(md)
+    sheets: list[tuple[str, TableRows]] = []
+    current_title = title or "Sheet"
+    for b in blocks:
+        if b.kind.startswith("h") and isinstance(b.text, str):
+            current_title = b.text
+        elif b.kind == "table":
+            sheets.append((current_title, b.text))  # type: ignore[arg-type]
+    if not sheets:
+        rows: TableRows = [[_clean(l)] for l in md.splitlines() if l.strip()]
+        sheets.append((title or "Sheet", rows))
+
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    used: set[str] = set()
+    for heading, rows in sheets:
+        ws = wb.create_sheet(title=_sheet_name(heading, used))
+        for r, row in enumerate(rows, 1):
+            for c, cell in enumerate(row, 1):
+                ws.cell(row=r, column=c, value=_cell_value(cell)).alignment = Alignment(
+                    wrap_text=True, vertical="top"
+                )
+        for cell in ws[1]:
+            if cell.value:
+                cell.font = Font(bold=True)
+                cell.fill = PatternFill("solid", fgColor="DDEBF7")
+        width = max((len(r) for r in rows), default=1)
+        for c in range(1, width + 1):
+            # 多行单元格按**最长的那一行**算宽：拿整串长度会把列撑得离谱。
+            longest = max(
+                (_widest_line(r[c - 1]) if c <= len(r) else 0 for r in rows),
+                default=8,
+            )
+            ws.column_dimensions[get_column_letter(c)].width = min(max(longest + 2, 8), 60)
+    data = io.BytesIO()
+    wb.save(data)
+    return data.getvalue()
+
+
+def to_docx(md: str, title: str = "") -> bytes:
+    """markdown → docx。标题降一级进文档，表格用真实 Word 表格。
+
+    _clean 产出的 \n 在这里**无需任何转换**：python-docx 的 _RunContentAppender
+    遇 \n 就发 add_br()，表格单元格、add_paragraph、List Bullet、add_heading
+    四条路径实测均产出 <w:br/>。别再手动拆成多个 paragraph——
+    那会把行内换行升级成段间距，反而改坏排版。
+    """
+    import docx
+
+    doc = docx.Document()
+    doc.add_heading(title or "技能产出", level=0)
+    for b in parse_blocks(md):
+        if b.kind.startswith("h") and isinstance(b.text, str):
+            doc.add_heading(b.text, level=min(int(b.kind[1]) + 1, 6))
+        elif b.kind == "table":
+            rows = b.text
+            table = doc.add_table(rows=len(rows), cols=len(rows[0]))
+            table.style = "Table Grid"
+            for r, row in enumerate(rows):
+                for c, cell in enumerate(row):
+                    table.cell(r, c).text = str(cell)
+            # 表头加粗：统一在建完单元格后扫第一行，比在嵌套循环里摸 runs 稳。
+            for cell in table.rows[0].cells:
+                for paragraph in cell.paragraphs:
+                    for run in paragraph.runs:
+                        run.font.bold = True
+        elif b.kind == "bullet":
+            doc.add_paragraph(str(b.text), style="List Bullet")
+        elif b.kind == "oli":
+            doc.add_paragraph(str(b.text), style="List Number")
+        else:
+            doc.add_paragraph(str(b.text))
+    data = io.BytesIO()
+    doc.save(data)
+    return data.getvalue()
+
+
+def to_pdf(md: str, title: str = "") -> bytes:
+    """markdown → pdf（ReportLab，注册中文系统字体）。
+
+    逐候选找可用字体：微软雅黑（.ttc 双字重）→ 黑体 → 宋体；都没有就报错，
+    由调用方把提示接进回复——宁缺毋 producing 乱码 PDF。
+    """
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.platypus import (
+        Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
+    )
+
+    font_ok = False
+    for regular, bold in (
+        ("C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyhbd.ttc"),
+        ("C:/Windows/Fonts/simhei.ttf", "C:/Windows/Fonts/simhei.ttf"),
+        ("C:/Windows/Fonts/simsun.ttc", "C:/Windows/Fonts/simsun.ttc"),
+    ):
+        try:
+            pdfmetrics.registerFont(TTFont("CJK", regular, subfontIndex=0))
+            pdfmetrics.registerFont(TTFont("CJK-Bold", bold, subfontIndex=0))
+            font_ok = True
+            break
+        except Exception:  # noqa: BLE001
+            continue
+    if not font_ok:
+        raise RuntimeError(
+            "PDF 导出需要中文字体：未找到微软雅黑/黑体/宋体（C:/Windows/Fonts），"
+            "可改用 xlsx/docx 导出"
+        )
+
+    styles = getSampleStyleSheet()
+    body = ParagraphStyle("cn-body", parent=styles["Normal"], fontName="CJK", leading=16)
+    heads = {
+        n: ParagraphStyle(
+            f"cn-h{n}",
+            parent=styles["Heading3"],
+            fontName="CJK-Bold",
+            fontSize=20 - n * 2,
+            leading=24 - n,
+        )
+        for n in range(1, 7)
+    }
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, title=title or "技能产出")
+    story: list = [Paragraph(_rl_text(_clean(title)) or "技能产出", heads[1]), Spacer(1, 8)]
+    for b in parse_blocks(md):
+        if b.kind.startswith("h") and isinstance(b.text, str):
+            n = min(int(b.kind[1]), 6)
+            story.append(Paragraph(_rl_text(b.text), heads[n]))
+            story.append(Spacer(1, 4))
+        elif b.kind == "table":
+            # 单元格保留裸 \n：ReportLab Table 自己按 \n 切行（已实测），
+            # 这里**不能**走 _rl_text——转成 <br/> 会在 PDF 里显示成字面量标签。
+            rows = [[str(c) for c in r] for r in b.text]
+            t = Table(rows)
+            t.setStyle(TableStyle([
+                ("FONTNAME", (0, 0), (-1, -1), "CJK"),
+                ("FONTSIZE", (0, 0), (-1, -1), 8),
+                ("FONTNAME", (0, 0), (-1, 0), "CJK-Bold"),
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#DDEBF7")),
+                ("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ]))
+            story.append(t)
+            story.append(Spacer(1, 6))
+        elif b.kind in ("bullet", "oli"):
+            story.append(Paragraph(f"• {_rl_text(b.text)}", body))
+        else:
+            story.append(Paragraph(_rl_text(b.text), body))
+    doc.build(story)
+    return buf.getvalue()
+
+
+def to_xmind(md: str, title: str = "") -> bytes:
+    """markdown → xmind（XMind 8 与 2021+ 双格式兼容的 zip 包）。
+
+    层级映射：每个表格一个"画布"（根主题=表格前的最近标题），行=一级子主题，
+    单元格=叶子。前端 XmindPreview 对两种格式都能解析，双写是为了用户下载后
+    无论用哪个版本的 XMind 打开都不落空。
+    """
+    import json as _json
+    from xml.sax.saxutils import escape as _xml_escape
+
+    import zipfile
+
+    blocks = parse_blocks(md)
+    sheets: list[tuple[str, TableRows]] = []
+    current_title = title or "思维导图"
+    for b in blocks:
+        if b.kind.startswith("h") and isinstance(b.text, str):
+            current_title = b.text
+        elif b.kind == "table":
+            sheets.append((current_title, b.text))  # type: ignore[arg-type]
+    if not sheets:
+        # 没有表格：按标题/列表/段落直接成树，内容不丢。
+        children: list[dict] = []
+        for b in blocks:
+            if isinstance(b.text, str) and b.text.strip():
+                children.append({"title": b.text.strip()})
+        if not children:
+            children = [{"title": "（空回复）"}]
+        sheets.append((title or "思维导图", children))  # type: ignore[list-item]
+
+    # ---- XMind 2021+ content.json ----
+    json_sheets = []
+    for heading, rows in sheets:
+        root_children: list[dict] = []
+        if isinstance(rows, list) and rows and isinstance(rows[0], list):
+            headers = rows[0]
+            for row in rows[1:]:
+                cells = [str(c) for c in row if str(c).strip()]
+                if not cells:
+                    continue
+                node = {"title": cells[0]}
+                subs = [
+                    {"title": f"{headers[i]}: {cells[i]}"}
+                    for i in range(1, min(len(cells), len(headers)))
+                    if str(cells[i]).strip()
+                ]
+                if subs:
+                    node["children"] = {"attached": subs}
+                root_children.append(node)
+        else:
+            root_children = rows  # type: ignore[assignment]
+        json_sheets.append({
+            "id": f"sheet{len(json_sheets) + 1}",
+            "class": "sheet",
+            "title": heading,
+            "rootTopic": {
+                "id": f"root{len(json_sheets) + 1}",
+                "class": "topic",
+                "title": heading,
+                "children": {"attached": root_children},
+            },
+        })
+
+    # ---- XMind 8 content.xml ----
+    xml_sheets = []
+    for idx, (heading, rows) in enumerate(sheets, 1):
+        def topic_xml(text: str, kids: str = "") -> str:
+            return f'<topic id="t{idx}_{abs(hash(text)) % 99999}"><title>{_xml_escape(text)}</title>{kids}</topic>'
+
+        if isinstance(rows, list) and rows and isinstance(rows[0], list):
+            headers = rows[0]
+            items = []
+            for row in rows[1:]:
+                cells = [str(c) for c in row if str(c).strip()]
+                if not cells:
+                    continue
+                subs = "".join(
+                    topic_xml(f"{headers[i]}: {cells[i]}")
+                    for i in range(1, min(len(cells), len(headers)))
+                    if str(cells[i]).strip()
+                )
+                kids = f'<children><topics type="attached">{subs}</topics></children>' if subs else ""
+                items.append(topic_xml(cells[0], kids))
+            inner = "".join(items)
+        else:
+            # 非表格分支的 rows 是 [{"title": ...}]（见上方"没有表格"的构造），
+            # 必须取 title 字段——直接 str(r) 会把 dict 字面量 {'title': ...} 渲染进标题。
+            inner = "".join(
+                topic_xml(str(r.get("title", "") if isinstance(r, dict) else r))
+                for r in rows
+            )  # type: ignore[union-attr]
+        xml_sheets.append(
+            f'<sheet id="s{idx}"><topic id="r{idx}"><title>{_xml_escape(heading)}</title>'
+            f'<children><topics type="attached">{inner}</topics></children></topic></sheet>'
+        )
+
+    content_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="no"?>'
+        f'<xmap-content xmlns="urn:xmind:xmap:xmlns:content:2:0" version="2.0">'
+        + "".join(xml_sheets) + "</xmap-content>"
+    )
+
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("content.json", _json.dumps(json_sheets, ensure_ascii=False))
+        zf.writestr("content.xml", content_xml)
+        zf.writestr("metadata.json", '{"creator":{"name":"Prism"}}')
+    return data.getvalue()
+
+
+def export_reply(reply: str, formats: list[str], title: str = "") -> tuple[list[dict], list[str]]:
+    """把回复转成声明的格式。返回 (产物列表, 失败说明列表)。
+
+    产物条目 {filename, content_type, data}；某个格式失败不拖累其它格式，
+    失败原因原样返回——调用方负责把提示接进回复，不静默吞掉。
+    """
+    produced: list[dict] = []
+    errors: list[str] = []
+    for fmt in formats:
+        entry = EXPORTERS.get(fmt.lower())
+        if entry is None:
+            errors.append(f"不支持的导出格式：{fmt}（支持 xlsx/docx/pdf/xmind）")
+            continue
+        func, ext, mime = entry
+        try:
+            data = func(reply, title)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{fmt} 导出失败：{exc}")
+            continue
+        base = re.sub(r"[\\/:*?\"<>|\r\n]+", "_", (title or "技能产出")).strip("_")[:60] or "技能产出"
+        produced.append({"filename": f"{base}{ext}", "content_type": mime, "data": data})
+    return produced, errors
+
+
+# 格式名 → (转换函数, 扩展名, MIME)。export 契约只认这四种，加格式在这里加一行。
+EXPORTERS: dict[str, tuple] = {
+    "xlsx": (to_xlsx, ".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    "docx": (to_docx, ".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    "pdf": (to_pdf, ".pdf", "application/pdf"),
+    "xmind": (to_xmind, ".xmind", "application/vnd.xmind.workbook"),
+}

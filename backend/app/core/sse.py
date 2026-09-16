@@ -19,3 +19,9 @@ SSE_HEADERS: dict[str, str] = {
     "Cache-Control": "no-cache, no-transform",
     "X-Accel-Buffering": "no",
 }
+
+def sse(obj: dict) -> str:
+    """把 dict 包成一条 SSE data 帧（帧格式单源在此：ai 流/chat_runs/perf_runs 共用）。"""
+    import json
+
+    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"

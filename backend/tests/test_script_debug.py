@@ -7,8 +7,9 @@
 2. 受限内置在调试路径上同样生效——调试端点不能成为沙箱逃逸口。
 3. 报错分支也要带上"炸之前已经赋了哪些变量"。
 4. 只回变量**名**不回值：项目变量里有令牌密码，回显一份就是读密钥的入口。
-5. 未知语言是「跳过」，既不能说成成功也不能说成失败（执行期这种情况**静默**跳过，
-   调试至少得把它说出来）；JS 在没装 quickjs 的机器上同理。
+5. 未知语言是「跳过」，既不能说成成功也不能说成失败。执行期三条路（用例级 / 接口级 /
+   压测）自 §1.5 起都改成显式留痕，调试端点与它们共用同一份话术；JS 在没装 quickjs
+   的机器上同理。
 6. 装了 quickjs 之后 JS 是**真的在跑**——判定从"跳过"变成成功/失败，
    而 console / set_keys / 超时这三件事各有一条断言守着（见 4b 组）。
 
@@ -96,7 +97,7 @@ def test_debug_endpoint_uses_the_same_sandbox_as_the_executor():
 # ==================== 3. 变量：回名字，不回值 ====================
 async def test_available_lists_names_only_and_never_echoes_values(monkeypatch):
     """项目变量里有令牌。调试面板要能告诉作者"这个名字取得到"，但不许把值回显出来。"""
-    import app.api.v1.testdesign as mod
+    import app.api.v1.testdesign.cases as mod
 
     monkeypatch.setattr(mod, "load_project_variables", _fake_vars({"token": "sk-绝密-123"}))
 
@@ -110,7 +111,7 @@ async def test_available_lists_names_only_and_never_echoes_values(monkeypatch):
 
 async def test_script_can_read_project_variables_like_the_executor_does(monkeypatch):
     """``variables['token']`` 在调试里取不到，就等于这个脚本没法调试。"""
-    import app.api.v1.testdesign as mod
+    import app.api.v1.testdesign.cases as mod
 
     monkeypatch.setattr(mod, "load_project_variables", _fake_vars({"token": "T-9"}))
 
@@ -125,7 +126,7 @@ async def test_assigning_the_same_value_is_reported_as_same_not_as_nothing(monke
 
     作者看着自己写的 set_var 只会怀疑沙箱坏了，所以这种情况单独标 kind=same。
     """
-    import app.api.v1.testdesign as mod
+    import app.api.v1.testdesign.cases as mod
 
     monkeypatch.setattr(mod, "load_project_variables", _fake_vars({"env": "dev"}))
 
@@ -138,7 +139,7 @@ async def test_assigning_the_same_value_is_reported_as_same_not_as_nothing(monke
 
 async def test_untouched_project_variables_do_not_show_up_as_set_vars(monkeypatch):
     """喂进去的变量原样回来，不能被当成"脚本赋的"——否则面板上全是噪声。"""
-    import app.api.v1.testdesign as mod
+    import app.api.v1.testdesign.cases as mod
 
     monkeypatch.setattr(mod, "load_project_variables", _fake_vars({"a": "1", "b": "2"}))
 
@@ -149,9 +150,11 @@ async def test_untouched_project_variables_do_not_show_up_as_set_vars(monkeypatc
 
 # ==================== 4. 跳过 ≠ 成功，也 ≠ 失败 ====================
 async def test_unknown_language_is_reported_as_skipped_with_a_reason():
-    """执行期遇到不认的语言是 `return  # 未知语言，跳过`——**静默**。
+    """未知语言在调试端点必须是「跳过 + 说清原因」。
 
-    调试要是也照抄这份沉默，界面上就会是"成功"，而脚本一行都没跑。
+    执行期曾经是 `return  # 未知语言，跳过`（**静默**），调试端点不能跟着沉默——
+    界面上会显示"成功"，而脚本一行都没跑。§1.5 之后执行期也留痕了，两边共用
+    `precondition.unknown_language_note` 这一份话术。
     """
     res = await _debug(language="ruby", content="puts 1")
 
@@ -193,7 +196,7 @@ async def test_js_really_runs_and_reports_console_output_and_set_vars(monkeypatc
     require），不给就位的话装上 quickjs 只会把"整段跳过"换成
     ``ReferenceError: 'console' is not defined``——写脚本的人只会以为自己写错了。
     """
-    import app.api.v1.testdesign as mod
+    import app.api.v1.testdesign.cases as mod
 
     monkeypatch.setattr(mod, "load_project_variables", _fake_vars({"token": "T-9"}))
 
@@ -227,7 +230,7 @@ async def test_js_error_keeps_the_vars_set_before_it_blew_up():
 async def test_js_assigning_the_same_value_is_reported_as_same(monkeypatch):
     """set_keys 这条线在 JS 侧也得通：JS 的 set_var 原来根本不记键，
     赋了个同值就会显示成"什么都没发生"（Python 侧为此专门加过 _set_keys）。"""
-    import app.api.v1.testdesign as mod
+    import app.api.v1.testdesign.cases as mod
 
     monkeypatch.setattr(mod, "load_project_variables", _fake_vars({"env": "dev"}))
 

@@ -14,12 +14,18 @@ import json
 
 import pytest
 import pytest_asyncio
+
+import sys
+
+import app.api.v1.ai.chat as _ai_chat_mod_import  # noqa: F401
+ai_chat_mod = sys.modules["app.api.v1.ai.chat"]
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models  # noqa: F401  注册全部模型，否则建表时 FK 找不到目标表
 from app.api.v1 import ai
 from app.api.v1.ai import _build_chat_messages, _clip_middle
+from app.config import settings
 from app.database import Base
 from app.models.ai import ChatMessage, ChatSession, KBChunk, KBDocument, KnowledgeBase
 from app.models.system import User
@@ -97,7 +103,7 @@ async def test_skill_turn_still_carries_kb_attachments_and_history(db, fixture_i
     session_id, kb_id = fixture_ids
     skill_output = "已识别技能 fund-manager-alpha，开始执行：163417\n报告已生成：fund-163417.html"
 
-    messages = await _build_chat_messages(
+    messages, _ = await _build_chat_messages(
         db,
         session_id,
         content="最大回撤口径",
@@ -116,7 +122,7 @@ async def test_skill_turn_still_carries_kb_attachments_and_history(db, fixture_i
     # ② 知识库真检索并命中了相关片段（无关那条排在后面，top_k=2 也可能带进来，
     #    所以只断言相关片段在、且检索确实发生了）
     assert "最大回撤统计口径以复权净值为准" in system
-    assert f"【知识库 #{kb_id}】" in system
+    assert "【知识库检索命中】" in system  # 阶段二：命中块头按名称呈现
     # ③ 附件清单在
     assert "持仓.xlsx" in system and "/uploads/x.xlsx" in system
     # ④ 历史在（system 之后按时间正序）
@@ -131,7 +137,7 @@ async def test_skill_turn_still_carries_kb_attachments_and_history(db, fixture_i
 async def test_unmatched_skill_reference_is_explained_to_the_model(db, fixture_ids):
     """引用了可执行技能但输入不符：上下文里必须写清需要什么输入，别让技能静默失效。"""
     session_id, _ = fixture_ids
-    messages = await _build_chat_messages(
+    messages, _ = await _build_chat_messages(
         db,
         session_id,
         content="帮我看看这只基金",
@@ -149,7 +155,7 @@ async def test_unmatched_skill_reference_is_explained_to_the_model(db, fixture_i
 @pytest.mark.asyncio
 async def test_missing_kb_reports_the_failure_instead_of_pretending(db, fixture_ids):
     session_id, _ = fixture_ids
-    messages = await _build_chat_messages(
+    messages, _ = await _build_chat_messages(
         db,
         session_id,
         content="随便问",
@@ -198,6 +204,10 @@ async def test_skill_turn_streams_then_hands_everything_to_the_model(
     修之前技能走的是独立生成器：不发 diag（前端只能挂着上一轮的"实际使用 xxx"，
     等于给一次没调模型的生成配了张模型的凭证），头帧却照报 cfg.model。
     """
+    # 本例的查询是技能触发码（163417），与知识库内容无语义/字面关联——检索噪声地板
+    # 会把它滤掉。这条测试锁的是"技能输出与知识库上下文共存"，不是检索相关性，
+    # 所以把地板暂时归零，回到"top_k 直接取前 N"的旧行为。
+    monkeypatch.setattr(settings, "RAG_SEMANTIC_FLOOR", 0.0)
     session_id, kb_id = fixture_ids
     captured: dict = {}
 
@@ -213,8 +223,8 @@ async def test_skill_turn_streams_then_hands_everything_to_the_model(
         yield "结论："
         yield "该基金回撤可控。"
 
-    monkeypatch.setattr(ai, "execute_skill", _fake_skill_run)
-    monkeypatch.setattr(ai, "_call_llm_stream_failover", fake_stream)
+    monkeypatch.setattr(ai_chat_mod, "execute_skill", _fake_skill_run)
+    monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", fake_stream)
     monkeypatch.setattr("app.database.async_session_maker", maker)
 
     payload = ai.ChatIn(
@@ -283,7 +293,7 @@ async def test_skill_output_is_never_covered_by_the_local_fallback_text(
     正文里会出现"本地降级模式"那段模板文字，而用户会以为那就是模型的解读。
     """
     session_id, _ = fixture_ids
-    monkeypatch.setattr(ai, "execute_skill", _fake_skill_run)
+    monkeypatch.setattr(ai_chat_mod, "execute_skill", _fake_skill_run)
     monkeypatch.setattr("app.database.async_session_maker", maker)
 
     payload = ai.ChatIn(
@@ -359,8 +369,8 @@ async def test_crashed_skill_output_survives_and_still_reaches_the_model(
         yield "技能只跑到任期切割就中止了，"
         yield "已披露的 4 期数据如下。"
 
-    monkeypatch.setattr(ai, "execute_skill", _crashing_skill_run)
-    monkeypatch.setattr(ai, "_call_llm_stream_failover", fake_stream)
+    monkeypatch.setattr(ai_chat_mod, "execute_skill", _crashing_skill_run)
+    monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", fake_stream)
     monkeypatch.setattr("app.database.async_session_maker", maker)
 
     payload = ai.ChatIn(
@@ -426,7 +436,7 @@ async def test_crashed_skill_without_any_model_is_a_failed_round(
     （线上那次库里明明有启用着的配置，这句假话把人推去查了一个不存在的问题）。
     """
     session_id, _ = fixture_ids
-    monkeypatch.setattr(ai, "execute_skill", _crashing_skill_run)
+    monkeypatch.setattr(ai_chat_mod, "execute_skill", _crashing_skill_run)
     monkeypatch.setattr("app.database.async_session_maker", maker)
 
     payload = ai.ChatIn(
@@ -467,7 +477,7 @@ async def test_skill_that_produced_nothing_does_not_claim_a_truncated_output(db,
     这两档措辞必须分开：说成"残缺"会让模型编出一段基于不存在数据的分析。
     """
     session_id, _ = fixture_ids
-    messages = await _build_chat_messages(
+    messages, _ = await _build_chat_messages(
         db,
         session_id,
         content="020639",
@@ -489,7 +499,7 @@ async def test_skill_that_produced_nothing_does_not_claim_a_truncated_output(db,
 async def test_no_skill_error_means_no_failure_wording_in_context(db, fixture_ids):
     """技能正常跑完时不许出现任何"执行失败"的字样（防守反面：措辞不能常驻）。"""
     session_id, _ = fixture_ids
-    messages = await _build_chat_messages(
+    messages, _ = await _build_chat_messages(
         db,
         session_id,
         content="163417",
@@ -535,8 +545,8 @@ async def test_skill_that_crashed_with_zero_output_still_names_itself_in_diag(
             )
         yield "技能没跑起来，我先按普通对话答。"
 
-    monkeypatch.setattr(ai, "execute_skill", _instantly_crashing_skill)
-    monkeypatch.setattr(ai, "_call_llm_stream_failover", fake_stream)
+    monkeypatch.setattr(ai_chat_mod, "execute_skill", _instantly_crashing_skill)
+    monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", fake_stream)
     monkeypatch.setattr("app.database.async_session_maker", maker)
 
     payload = ai.ChatIn(
@@ -601,7 +611,7 @@ def _hit_fund_skill(monkeypatch):
     async def fake_resolve(_db, _ref_skills, _content):
         return _Resolution(_Skill(7, "fund-manager-alpha"))
 
-    monkeypatch.setattr(ai, "resolve_skill_run", fake_resolve)
+    monkeypatch.setattr(ai_chat_mod, "resolve_skill_run", fake_resolve)
 
 
 @pytest.mark.asyncio
@@ -618,12 +628,12 @@ async def test_nonstream_crashed_skill_keeps_output_and_marks_the_round_complete
     session_id, _ = fixture_ids
     captured: dict = {}
 
-    async def fake_failover(_db, _cfg, messages):
+    async def fake_failover(_db, _cfg, messages, _diag=None):
         captured["messages"] = messages
         return "就已产出的 4 期数据来看，回撤可控。", _FakeCfg()
 
-    monkeypatch.setattr(ai, "execute_skill", _crashing_skill_run)
-    monkeypatch.setattr(ai, "_call_llm_failover", fake_failover)
+    monkeypatch.setattr(ai_chat_mod, "execute_skill", _crashing_skill_run)
+    monkeypatch.setattr(ai_chat_mod, "_call_llm_failover", fake_failover)
     monkeypatch.setattr("app.database.async_session_maker", maker)
     _hit_fund_skill(monkeypatch)
 
@@ -662,7 +672,7 @@ async def test_nonstream_crashed_skill_without_model_is_failed(
     没模型时正文接的是那句实话，而不是"本地降级模式"那段模板文字。
     """
     session_id, _ = fixture_ids
-    monkeypatch.setattr(ai, "execute_skill", _crashing_skill_run)
+    monkeypatch.setattr(ai_chat_mod, "execute_skill", _crashing_skill_run)
     monkeypatch.setattr("app.database.async_session_maker", maker)
     _hit_fund_skill(monkeypatch)
 

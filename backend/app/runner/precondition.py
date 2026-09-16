@@ -44,6 +44,46 @@ from app.core.child_env import build_child_env
 # 字段，两边各写一个 4000 就会在某次改动后悄悄变成两个数。
 _OUTPUT_CAP = 4000
 
+# 执行引擎认识的脚本语言——**唯一权威来源**（§1.5）。
+#
+# 四个调用点共用这一份口径：用例级前后置（`pytest_driver._run_case_precondition` /
+# `run_postcondition`）、接口级前置（`api_runner._exec_pre_script`）、压测前置
+# （`perf_scenario._run_one_precondition`）。三族归并到两条沙箱路径：`python` 走
+# 子进程受限解释器，`js` / `javascript` 走 QuickJS 上下文。
+#
+# `js` 是历史别名：前端下拉只暴露 python/javascript，但老数据里可能存着 `js`。
+# 别因为"前端不会发这个值"就把它删掉——删了等于把老用例的脚本静默作废。
+PRE_LANGS = ("python", "js", "javascript")
+
+
+def unknown_language_note(lang: str, kind: str = "前置") -> str:
+    """未知语言的统一留痕话术（§1.5）。
+
+    调用点遇到不认识的语言时**必须**把"脚本没跑"说出来，不许静默删：静默删的现场
+    表现是"脚本写在那里、用例通过了、脚本没生效"——最难查的一类偏差，与 §7.1
+    「坏契约被静默降级」是同一个病。
+
+    话术收在这里而不是各处手写：本仓有过一次真实教训——用例级那条路 2026-08-26
+    修了「未知语言要留痕」，接口级与压测两条路当时漏改，于是同一个毛病在三个
+    调用点里只治好了一个（`_CASE_PRE_LANGS` 当年就是这么漂的）。一份话术、一个
+    语言表，改一处三处同时生效。
+    """
+    return f"未知{kind}语言「{lang}」：执行引擎仅识别 {' / '.join(PRE_LANGS)}，已跳过此脚本"
+
+
+def is_known_lang(lang: str) -> bool:
+    """这个语言执行引擎能不能跑（见 :data:`PRE_LANGS`）。
+
+    给调用点做分支用，避免 `elif lang in ("python", "js", "javascript")` 这种字面量
+    在四个文件里各抄一份——抄出去的每一份都是下一次"只改了一处"的种子。
+    """
+    return lang in PRE_LANGS
+
+
+def is_js(lang: str) -> bool:
+    """是不是 JS 那一族（``js`` / ``javascript``，归并到 QuickJS 一条路）。"""
+    return lang in ("js", "javascript")
+
 # 子进程侧：受限解释器（白名单内置 + set_var/variables 交换）。
 # 用字符串把代码寄生子进程，避免依赖额外文件。
 # `__OUTPUT_CAP__` 是占位符（见文件末尾的 replace）——这段源码里有 f-string 的花括号，
