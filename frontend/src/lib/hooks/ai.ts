@@ -293,7 +293,8 @@ export interface ChatFileRef {
   size: number;
 }
 
-/** 上传 AI 对话文件（限 100MB），返回可引用的 url。 */
+/** 上传 AI 对话文件，返回可引用的 url。上限由后端 `settings.MAX_UPLOAD_SIZE_MB` 决定
+ * （前端预检请读 `useUploadLimits()`，别写死）。 */
 export async function uploadChatFile(file: File): Promise<ChatFileRef> {
   const token =
     typeof window !== "undefined" ? localStorage.getItem("atp_token") : null;
@@ -472,6 +473,13 @@ export function sendChatStream(
     files?: ChatFileRef[];
     /** 导出契约技能的产物格式（多选）。省略 = 按技能默认清单；空数组 = 不导出。 */
     export_formats?: string[];
+    /**
+     * 历史上下文模式：auto = 最近 20 条（默认，现状）；none = 仅本次不结合历史；
+     * pick = 只结合 context_message_ids 指定的消息（后端自动配对每条回复的用户提问）。
+     */
+    context_mode?: "auto" | "none" | "pick";
+    /** context_mode="pick" 时要结合的历史消息 id（助手回复即可，配对提问后端自动带上） */
+    context_message_ids?: number[];
   },
   handlers: ChatStreamHandlers
 ): AbortController {

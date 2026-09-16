@@ -7,7 +7,7 @@ import { useAuth } from "@/lib/auth";
 import { type MenuNode } from "@/lib/hooks";
 import { useTheme } from "@/lib/useTheme";
 import { cn } from "@/lib/utils";
-import { ICON_BTN, OVERLAY_PANEL } from "./shell-ui";
+import { ICON_BTN, OVERLAY_PANEL } from "./shellUi";
 import { NotificationBell } from "./NotificationBell";
 
 /** 在菜单树里找 path===pathname 的叶子，返回 [组标题, 叶标题] 或 [叶标题] 或兜底。 */
@@ -37,7 +37,7 @@ function useBreadcrumb(tree: MenuNode[]) {
  *
  * 形状跟门面页（`/login`）那套语言（§5.38）：图标钮与用户菜单是胶囊、弹层 16px 圆角、
  * 文字 13px `font-medium`、过渡 200ms；颜色仍全部走 token，跟着 8 套配色变。
- * 共用的形状在 `./shell-ui`（铃铛在另一个文件里，用的是同两个常量）。
+ * 共用的形状在 `./shellUi`（铃铛在另一个文件里，用的是同两个常量）。
  */
 export function Topbar({
   onOpenNav,

@@ -108,6 +108,20 @@ export function useMyMenu() {
   return useApi<MenuNode[]>("/system/menus/my-menu");
 }
 
+/** 上传上限（后端 `settings.MAX_UPLOAD_SIZE_MB` 的读出值）。
+ *
+ * 前端**不许**自己写死这个数：后端调高上限时前端仍会拦住用户，那是功能性错误。
+ * 四个上传入口（AI 对话 / 知识库 / 技能产物 / 技能包）共用这一个值。
+ */
+export interface UploadLimits {
+  max_upload_size_mb: number;
+  max_upload_size_bytes: number;
+}
+
+export function useUploadLimits() {
+  return useApi<UploadLimits>("/system/upload-limits");
+}
+
 export async function createMenu(data: {
   parent_id?: number | null;
   title: string;

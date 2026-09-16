@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   FileBarChart,
   Plus,
@@ -19,10 +19,12 @@ import {
   EmptyState,
   Modal,
   PageHeader,
+  Pagination,
   Select,
   StatusBadge,
   Table,
 } from "@/components/ui";
+import { DEFAULT_PAGE_SIZE } from "@/lib/swr";
 import {
   ReportItem,
   deleteReport,
@@ -44,10 +46,31 @@ interface FailedCase {
   error?: string;
 }
 
+/** 「生成报告」弹窗里"选择执行记录"下拉一次列多少条。
+ *
+ *  下拉是**选择器**不是列表页，全量铺开会在记录攒到几千条时变成一个几千项的
+ *  `<select>`；但也不能像从前那样悄悄只给 50 条 —— 所以界面上会写明只列了最近多少条。 */
+const RECORD_PICKER_SIZE = 100;
+
 /** 报告管理：基于执行记录生成报告摘要，查看通过率与失败明细。 */
 export default function ReportsPage() {
-  const { data: reports, isLoading } = useReports();
-  const { data: records } = useExecRecords();
+  // 分页（§1.12d）：`test_reports` 只增不减，此前固定只回最近 50 条且界面上
+  // **没有任何提示** —— 第 51 条之后的报告在界面上等于不存在。
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
+  const { data: pageData, isLoading } = useReports(page, pageSize);
+  const reports = pageData?.items;
+  // 在末页删掉最后几条后 `page` 会指向空页；后端刻意不报 404，这里按 `pages` 拉回来。
+  useEffect(() => {
+    if (!pageData) return;
+    if (pageData.pages > 0 && page > pageData.pages) setPage(pageData.pages);
+  }, [pageData, page]);
+
+  // 记录下拉用**自己的**分页参数，与列表页互不影响：一个 hook 实例一份 key，
+  // 各页各自缓存（`useExecRecords` 的 key 里带 page/page_size）。
+  const [pickerPage, setPickerPage] = useState(1);
+  const { data: recordPicker } = useExecRecords(pickerPage, RECORD_PICKER_SIZE);
+  const records = recordPicker?.items;
 
   const [genOpen, setGenOpen] = useState(false);
   const [recordId, setRecordId] = useState<number>(0);
@@ -417,10 +440,26 @@ export default function ReportsPage() {
 
       {isLoading ? (
         <div className="py-16 text-center text-small text-muted-foreground">加载中…</div>
-      ) : !reports || reports.length === 0 ? (
+      ) : (pageData?.total ?? 0) === 0 ? (
+        // 判据是全量条数而不是本页条数：分页之后"本页为空"与"库里没有"是两件事。
         <EmptyState title="暂无报告，先执行测试后点击右上角生成" />
       ) : (
-        <Table columns={columns} data={reports} />
+        <>
+          <Table columns={columns} data={reports ?? []} />
+          <Pagination
+            page={pageData?.page ?? page}
+            pageSize={pageData?.page_size ?? pageSize}
+            total={pageData?.total ?? 0}
+            pages={pageData?.pages ?? 0}
+            onPageChange={setPage}
+            onPageSizeChange={(n) => {
+              // 改每页条数回到第 1 页：留在第 5 页而每页从 20 变 100，
+              // 看到的是与刚才完全无关的一段数据。
+              setPageSize(n);
+              setPage(1);
+            }}
+          />
+        </>
       )}
 
       {/* 生成报告弹窗 */}
@@ -465,6 +504,20 @@ export default function ReportsPage() {
             </option>
           ))}
         </Select>
+        {/* 下拉也要能翻页。执行记录只增不减，只给"最近 N 条"会让更早的记录变成一个
+            **没有出口的死角** —— 从前固定 50 条且没有任何提示，用户找不到某条记录时
+            只会以为它被删了。这里复用列表页同一个 `Pagination`（不传
+            `onPageSizeChange`，于是不显示"每页条数"——选择器里那个档位没意义）。 */}
+        {(recordPicker?.total ?? 0) > 0 && (
+          <Pagination
+            className="pt-2"
+            page={recordPicker?.page ?? pickerPage}
+            pageSize={recordPicker?.page_size ?? RECORD_PICKER_SIZE}
+            total={recordPicker?.total ?? 0}
+            pages={recordPicker?.pages ?? 0}
+            onPageChange={setPickerPage}
+          />
+        )}
         {/* 两条 HTML 路径措辞不能含糊，就地说清各自吃什么：
             · 「生成 HTML 报告」= 平台原生报告，只吃执行日志，任何记录随时能画、可重画；
             · 「收编执行期报告」= 把执行时 pytest-xhtml（或并发/降级的自绘兜底页）已落盘的

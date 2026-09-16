@@ -11,12 +11,15 @@ import {
   Segmented,
   Input,
   Table,
+  Pagination,
   StatusBadge,
   EmptyState,
   type Column,
 } from "@/components/ui";
+import { DEFAULT_PAGE_SIZE } from "@/lib/swr";
 import {
   useExecRecords,
+  invalidateExecRecords,
   useProjects,
   useCases,
   useEnvironments,
@@ -30,8 +33,7 @@ import {
   type ExecRecord,
   type SuiteItem,
 } from "@/lib/hooks";
-import { mutate } from "swr";
-import { useDeepLinkParam } from "@/lib/deep-link";
+import { useDeepLinkParam } from "@/lib/deepLink";
 import { formatDateTime, triggerLabel } from "@/lib/utils";
 
 interface StepResult {
@@ -72,7 +74,19 @@ function resolveArtifactUrl(url: string): string {
   }
 }
 export default function ExecutionRecordsPage() {
-  const { data: records, isLoading } = useExecRecords();
+  // 分页（§1.12d）。`execution_records` 只增不减，此前固定只回最近 50 条
+  // 且界面上没有任何提示 —— 用户看到 50 行就认为库里有 50 条。
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
+  const { data: pageData, isLoading } = useExecRecords(page, pageSize);
+  const records = pageData?.items;
+  // 越界自动回退：在末页删掉最后几条后，`page` 会指向一个空页。
+  // 后端**刻意**不报 404（翻到最后一页后又删了几条，报错比空列表更让人困惑），
+  // 所以这里按它给的 `pages` 把页码拉回来，而不是把空页当成"没有数据"。
+  useEffect(() => {
+    if (!pageData) return;
+    if (pageData.pages > 0 && page > pageData.pages) setPage(pageData.pages);
+  }, [pageData, page]);
   const { data: projects } = useProjects();
 
   const [runOpen, setRunOpen] = useState(false);
@@ -227,8 +241,11 @@ export default function ExecutionRecordsPage() {
           );
         })
         .finally(() => {
-          // 无论是正常收尾还是流断了，记录列表都该刷新到最新状态
-          void mutate("/execution/records");
+          // 无论是正常收尾还是流断了，记录列表都该刷新到最新状态。
+          // 必须走 `invalidateExecRecords` 而不是裸 `mutate("/execution/records")`：
+          // 分页之后缓存 key 是 `/execution/records?page=1&page_size=20`，
+          // 裸路径匹配不上任何一条缓存 —— 会变成"看着刷新了其实没有"，且不报错。
+          void invalidateExecRecords();
         });
     } catch (e) {
       alert("执行失败：" + (e instanceof Error ? e.message : "未知错误"));
@@ -364,7 +381,10 @@ export default function ExecutionRecordsPage() {
 
       {isLoading ? (
         <Card className="p-10 text-center text-small text-muted-foreground">加载中…</Card>
-      ) : !records || records.length === 0 ? (
+      ) : (pageData?.total ?? 0) === 0 ? (
+        // 判据是**全量**条数而不是本页条数：分页之后"本页为空"与"库里没有"
+        // 是两件事 —— 在第 2 页删光了当前页时，说"还没有执行记录"是假话
+        // （第 1 页还满满一屏），而用户会据此以为数据丢了。
         <EmptyState
           title="还没有执行记录"
           action={
@@ -374,7 +394,22 @@ export default function ExecutionRecordsPage() {
           }
         />
       ) : (
-        <Table columns={columns} data={records} />
+        <>
+          <Table columns={columns} data={records ?? []} />
+          <Pagination
+            page={pageData?.page ?? page}
+            pageSize={pageData?.page_size ?? pageSize}
+            total={pageData?.total ?? 0}
+            pages={pageData?.pages ?? 0}
+            onPageChange={setPage}
+            onPageSizeChange={(n) => {
+              // 改每页条数必须回到第 1 页：留在第 5 页而每页从 20 变 100，
+              // 用户会看到一段与刚才完全无关的数据，还以为是同一批。
+              setPageSize(n);
+              setPage(1);
+            }}
+          />
+        </>
       )}
 
       {/* 新建执行 */}

@@ -1,7 +1,7 @@
 // 从 lib/hooks.ts 拆分（2026-09-06）：报告 / 通知配置 / 性能测试。
 import { mutate } from "swr";
 import api from "../api";
-import { useApi } from "../swr";
+import { DEFAULT_PAGE_SIZE, invalidatePaged, useApi, usePagedApi } from "../swr";
 import { saveBlob } from "./_shared";
 
 // ==================== 报告管理 ====================
@@ -22,8 +22,20 @@ export interface ReportItem {
   created_at: string | null;
 }
 
-export function useReports() {
-  return useApi<ReportItem[]>("/reports");
+/**
+ * 报告列表（分页，§1.12d）。
+ *
+ * 返回 `PageEnvelope<ReportItem>`，调用方自己取 `data.items` —— 理由同
+ * `useExecRecords`：摊平会丢掉 `total` / `pages`，而那正是"有没有看到全部"的依据。
+ * `test_reports` 只增不减，原先固定只回最近 50 条且界面上**没有任何提示**。
+ */
+export function useReports(page = 1, pageSize = DEFAULT_PAGE_SIZE) {
+  return usePagedApi<ReportItem>("/reports", page, pageSize);
+}
+
+/** 报告列表改过数据后调用：让**所有页**的缓存失效。 */
+export function invalidateReports() {
+  return invalidatePaged("/reports");
 }
 
 export async function generateReport(recordId: number, reportType = "json") {
@@ -31,7 +43,7 @@ export async function generateReport(recordId: number, reportType = "json") {
     record_id: recordId,
     report_type: reportType,
   })) as { code: number; data: { id: number; summary: Record<string, unknown> } };
-  await mutate("/reports");
+  await invalidateReports();
   return res.data;
 }
 
@@ -59,7 +71,7 @@ export async function generateAllure(recordId: number) {
     message: string;
     data: { id: number; summary: Record<string, unknown>; allure: AllureInfo };
   };
-  await mutate("/reports");
+  await invalidateReports();
   // 把后端那句据实分档的 message 一并带出（官方/预览/真结果/重建都在里头）
   return { ...res.data, message: res.message };
 }
@@ -79,7 +91,7 @@ export async function getReportDetail(id: number) {
 
 export async function deleteReport(id: number) {
   await api.delete(`/reports/${id}`);
-  await mutate("/reports");
+  await invalidateReports();
 }
 
 /** 报告下载回执：文件名 + 截图三态计数（打包时才有意义）。 */
@@ -150,6 +162,20 @@ export interface NotifyItem {
   channel: string;
   config: Record<string, unknown> & { has_secret?: boolean };
   enabled: boolean;
+}
+
+/** 规则/模板的可选值与占位符，由后端 `GET /notify/meta` 给。
+ *
+ * 刻意**不在前端抄一份词表**：抄出去的那份会在后端加占位符时变成假话
+ * （提示里没有、实际可用；或反过来，提示里有、后端不认）。 */
+export interface NotifyMeta {
+  when_values: string[];
+  when_labels: Record<string, string>;
+  placeholders: Record<string, string>;
+}
+
+export function useNotifyMeta() {
+  return useApi<NotifyMeta>("/notify/meta");
 }
 
 export function useNotifyConfigs() {

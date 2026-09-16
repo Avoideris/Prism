@@ -80,7 +80,8 @@ export const SCHEMES: ColorScheme[] = [
         elevated: white,
         "elevated-foreground": "222 35% 15%",
         muted: "216 25% 95%",
-        "muted-foreground": "221 12% 45%",
+        // UI-12：45% 在玻璃档实测只有 4.13:1（<4.5），压到 40% 后最坏底 4.95:1
+        "muted-foreground": "221 12% 40%",
         "faint-foreground": "220 11% 60%",
         primary: "221 76% 55%",
         "primary-foreground": white,
@@ -139,7 +140,8 @@ export const SCHEMES: ColorScheme[] = [
         elevated: white,
         "elevated-foreground": "0 0% 15%",
         muted: "0 0% 96%",
-        "muted-foreground": "0 0% 45%",
+        // UI-12：AntD 原值 rgba(0,0,0,.45) 自身面上仅 4.35:1、玻璃档 4.24:1，压到 38%（4.92:1）
+        "muted-foreground": "0 0% 38%",
         "faint-foreground": "0 0% 65%",
         primary: "217 100% 54%",
         "primary-foreground": white,
@@ -198,7 +200,8 @@ export const SCHEMES: ColorScheme[] = [
         elevated: white,
         "elevated-foreground": darkFgL,
         muted: "222 40% 93%",
-        "muted-foreground": "222 16% 42%",
+        // UI-12：42% 在玻璃档真值仅 4.5010（擦线），压到 40%（4.85:1）
+        "muted-foreground": "222 16% 40%",
         "faint-foreground": "222 14% 60%",
         primary: "243 75% 59%",
         "primary-foreground": white,
@@ -257,7 +260,8 @@ export const SCHEMES: ColorScheme[] = [
         elevated: white,
         "elevated-foreground": "160 30% 14%",
         muted: "150 24% 93%",
-        "muted-foreground": "160 14% 42%",
+        // UI-12：42% 在自身 muted 面上仅 4.08:1，压到 38%
+        "muted-foreground": "160 14% 38%",
         "faint-foreground": "160 12% 60%",
         primary: "160 84% 39%",
         "primary-foreground": white,
@@ -375,7 +379,8 @@ export const SCHEMES: ColorScheme[] = [
         elevated: white,
         "elevated-foreground": "220 14% 10%",
         muted: "220 14% 97%",
-        "muted-foreground": "220 9% 44%",
+        // UI-12：44% 在玻璃档实测 4.24:1，压到 40%（4.85:1）
+        "muted-foreground": "220 9% 40%",
         "faint-foreground": "220 9% 62%",
         primary: "220 14% 24%",
         "primary-foreground": white,
@@ -501,7 +506,8 @@ export const SCHEMES: ColorScheme[] = [
         elevated: white,
         "elevated-foreground": "215 25% 15%",
         muted: "210 24% 97%",
-        "muted-foreground": "215 12% 42%",
+        // UI-12：frost 默认材质就是 glass，42% 实测仅 4.62:1，压到 40%（4.98:1）
+        "muted-foreground": "215 12% 40%",
         "faint-foreground": "215 10% 60%",
         primary: "212 92% 45%",
         "primary-foreground": white,

@@ -1,0 +1,410 @@
+{
+  "plain": {
+    "md": "这是一段普通回复。\n\n第二段。",
+    "blocks": [
+      {
+        "kind": "para",
+        "text": "这是一段普通回复。"
+      },
+      {
+        "kind": "para",
+        "text": "第二段。"
+      }
+    ]
+  },
+  "heading": {
+    "md": "# 一级\n### 三级 **粗体**\n####### 七个井号不算标题",
+    "blocks": [
+      {
+        "kind": "h1",
+        "text": "一级"
+      },
+      {
+        "kind": "h3",
+        "text": "三级 粗体"
+      },
+      {
+        "kind": "para",
+        "text": "####### 七个井号不算标题"
+      }
+    ]
+  },
+  "table_basic": {
+    "md": "| 姓名 | 年龄 |\n|---|---|\n| 张三 | 30 |\n| 李四 | 4 |",
+    "blocks": [
+      {
+        "kind": "table",
+        "rows": [
+          [
+            "姓名",
+            "年龄"
+          ],
+          [
+            "张三",
+            "30"
+          ],
+          [
+            "李四",
+            "4"
+          ]
+        ]
+      }
+    ]
+  },
+  "table_ragged": {
+    "md": "| a | b | c |\n|---|---|---|\n| 1 |\n| 1 | 2 |",
+    "blocks": [
+      {
+        "kind": "table",
+        "rows": [
+          [
+            "a",
+            "b",
+            "c"
+          ],
+          [
+            "1",
+            "",
+            ""
+          ],
+          [
+            "1",
+            "2",
+            ""
+          ]
+        ]
+      }
+    ]
+  },
+  "table_escaped_pipe": {
+    "md": "| 表达式 | 说明 |\n|---|---|\n| a \\| b | 或 |",
+    "blocks": [
+      {
+        "kind": "table",
+        "rows": [
+          [
+            "表达式",
+            "说明"
+          ],
+          [
+            "a | b",
+            "或"
+          ]
+        ]
+      }
+    ]
+  },
+  "table_br": {
+    "md": "| 步骤 | 说明 |\n|---|---|\n| 1 | 先做<br>再做<BR/>最后 |",
+    "blocks": [
+      {
+        "kind": "table",
+        "rows": [
+          [
+            "步骤",
+            "说明"
+          ],
+          [
+            "1",
+            "先做\n再做\n最后"
+          ]
+        ]
+      }
+    ]
+  },
+  "table_sep_variants": {
+    "md": "| a |\n| :--- |\n| x |",
+    "blocks": [
+      {
+        "kind": "table",
+        "rows": [
+          [
+            "a"
+          ],
+          [
+            "x"
+          ]
+        ]
+      }
+    ]
+  },
+  "table_no_trailing_pipe": {
+    "md": "| a | b\n| c | d",
+    "blocks": [
+      {
+        "kind": "para",
+        "text": "| a | b"
+      },
+      {
+        "kind": "para",
+        "text": "| c | d"
+      }
+    ]
+  },
+  "table_inline_marks": {
+    "md": "| `代码` | **粗** | *斜* |\n|---|---|---|\n| x | y | z |",
+    "blocks": [
+      {
+        "kind": "table",
+        "rows": [
+          [
+            "代码",
+            "粗",
+            "斜"
+          ],
+          [
+            "x",
+            "y",
+            "z"
+          ]
+        ]
+      }
+    ]
+  },
+  "table_empty_cells": {
+    "md": "| a |\n|---|\n||\n| b |",
+    "blocks": [
+      {
+        "kind": "table",
+        "rows": [
+          [
+            "a"
+          ]
+        ]
+      },
+      {
+        "kind": "para",
+        "text": "||"
+      },
+      {
+        "kind": "table",
+        "rows": [
+          [
+            "b"
+          ]
+        ]
+      }
+    ]
+  },
+  "table_two_dash_sep": {
+    "md": "| a | b |\n|--|--|\n| 1 | 2 |",
+    "blocks": [
+      {
+        "kind": "table",
+        "rows": [
+          [
+            "a",
+            "b"
+          ],
+          [
+            "--",
+            "--"
+          ],
+          [
+            "1",
+            "2"
+          ]
+        ]
+      }
+    ]
+  },
+  "table_single_pipe": {
+    "md": "|\n| a |\n|---|\n| 1 |",
+    "blocks": [
+      {
+        "kind": "para",
+        "text": "|"
+      },
+      {
+        "kind": "table",
+        "rows": [
+          [
+            "a"
+          ],
+          [
+            "1"
+          ]
+        ]
+      }
+    ]
+  },
+  "bullets": {
+    "md": "- 第一\n* 第二\n+ 第三\n  - 缩进也算",
+    "blocks": [
+      {
+        "kind": "bullet",
+        "text": "第一"
+      },
+      {
+        "kind": "bullet",
+        "text": "第二"
+      },
+      {
+        "kind": "bullet",
+        "text": "第三"
+      },
+      {
+        "kind": "bullet",
+        "text": "缩进也算"
+      }
+    ]
+  },
+  "ordered": {
+    "md": "1. 一\n2、二\n3) 三",
+    "blocks": [
+      {
+        "kind": "oli",
+        "text": "一"
+      },
+      {
+        "kind": "para",
+        "text": "2、二"
+      },
+      {
+        "kind": "oli",
+        "text": "三"
+      }
+    ]
+  },
+  "ordered_cjk_space": {
+    "md": "1. 一\n2、 二\n3) 三",
+    "blocks": [
+      {
+        "kind": "oli",
+        "text": "一"
+      },
+      {
+        "kind": "oli",
+        "text": "二"
+      },
+      {
+        "kind": "oli",
+        "text": "三"
+      }
+    ]
+  },
+  "mixed": {
+    "md": "## 标题\n\n正文一句。\n\n| 列1 | 列2 |\n|---|---|\n| a | b |\n\n- 要点\n\n收尾。",
+    "blocks": [
+      {
+        "kind": "h2",
+        "text": "标题"
+      },
+      {
+        "kind": "para",
+        "text": "正文一句。"
+      },
+      {
+        "kind": "table",
+        "rows": [
+          [
+            "列1",
+            "列2"
+          ],
+          [
+            "a",
+            "b"
+          ]
+        ]
+      },
+      {
+        "kind": "bullet",
+        "text": "要点"
+      },
+      {
+        "kind": "para",
+        "text": "收尾。"
+      }
+    ]
+  },
+  "empty_inline_code": {
+    "md": "这里有 `` 空代码。",
+    "blocks": [
+      {
+        "kind": "para",
+        "text": "这里有  空代码。"
+      }
+    ]
+  },
+  "br_synthesized_by_inline": {
+    "md": "<``br>",
+    "blocks": [
+      {
+        "kind": "para",
+        "text": "<br>"
+      }
+    ]
+  },
+  "br_inside_bold": {
+    "md": "**a<br>b**",
+    "blocks": [
+      {
+        "kind": "para",
+        "text": "a\nb"
+      }
+    ]
+  },
+  "crlf": {
+    "md": "# 标题\r\n\r\n| a |\r\n|---|\r\n| b |",
+    "blocks": [
+      {
+        "kind": "h1",
+        "text": "标题"
+      },
+      {
+        "kind": "table",
+        "rows": [
+          [
+            "a"
+          ],
+          [
+            "b"
+          ]
+        ]
+      }
+    ]
+  },
+  "two_tables": {
+    "md": "| a |\n|---|\n| 1 |\n\n中间文字\n\n| b |\n|---|\n| 2 |",
+    "blocks": [
+      {
+        "kind": "table",
+        "rows": [
+          [
+            "a"
+          ],
+          [
+            "1"
+          ]
+        ]
+      },
+      {
+        "kind": "para",
+        "text": "中间文字"
+      },
+      {
+        "kind": "table",
+        "rows": [
+          [
+            "b"
+          ],
+          [
+            "2"
+          ]
+        ]
+      }
+    ]
+  },
+  "sep_only_table": {
+    "md": "|---|---|",
+    "blocks": []
+  },
+  "blank": {
+    "md": "",
+    "blocks": []
+  },
+  "spaces_only": {
+    "md": "   \n\n  ",
+    "blocks": []
+  }
+}

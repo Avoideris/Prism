@@ -96,9 +96,16 @@ export async function saveExportDefaultFormats(formats: string[]) {
   return res;
 }
 
+export interface SkillArtifactRef {
+  id: number;
+  filename: string;
+  content_type: string | null;
+  size_bytes: number;
+}
+
 /**
  * 把指定会话最新一条助手回复按勾选的格式导出成产物（聊天完成后的弹框确认时调用）。
- * 产物落库后记得 mutate 产物库列表。
+ * 产物落库后同时刷新全局列表与当前会话列表；后者是聊天页卡片的真实数据源。
  */
 export async function exportSkillReply(skillId: number, sessionId: number, formats: string[]) {
   const res = (await api.post(`/skills/${skillId}/export-reply`, {
@@ -107,10 +114,45 @@ export async function exportSkillReply(skillId: number, sessionId: number, forma
   })) as {
     code: number;
     message: string;
-    data: { files: string[]; errors: string[] };
+    data: { files: string[]; artifacts: SkillArtifactRef[]; errors: string[] };
   };
-  await mutate("/skills/artifacts");
+  await Promise.all([
+    mutate("/skills/artifacts"),
+    mutate(`/skills/artifacts?session_id=${sessionId}`),
+  ]);
   return res;
+}
+
+/** 单个格式的试转换预览数据：bytes 类给 base64，docx 给 HTML 片段。 */
+export interface ExportPreviewItem {
+  kind: "bytes" | "html";
+  /** bytes 类：base64 编码的文件内容 */
+  data?: string;
+  mime?: string;
+  filename: string;
+  /** docx 类：后端抽好的段落+表格 HTML，沙箱 iframe srcDoc 渲染 */
+  html?: string;
+}
+
+/**
+ * 导出弹框的富预览：对会话最新一条助手回复按格式**试转换但不落库**，
+ * 返回各格式的预览数据（xlsx/xmind/pdf 为 base64 字节，docx 为 HTML）。
+ * 与确认导出走同一套后端转换器——预览即所见。
+ */
+export async function fetchExportPreview(
+  skillId: number,
+  sessionId: number,
+  formats: string[]
+): Promise<{ previews: Record<string, ExportPreviewItem>; errors: string[] }> {
+  const res = (await api.post(`/skills/${skillId}/export-preview`, {
+    session_id: sessionId,
+    formats,
+  })) as {
+    code: number;
+    message: string;
+    data: { previews: Record<string, ExportPreviewItem>; errors: string[] };
+  };
+  return { previews: res.data?.previews ?? {}, errors: res.data?.errors ?? [] };
 }
 
 export async function importSkillLocal(file: File, onProgress?: (percent: number) => void) {

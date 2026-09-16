@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { composeDebugUrl, hasPlaceholder } from "./debug-url";
+import { composeDebugUrl, hasPlaceholder } from "./debugUrl";
 
 describe("接口调试的请求地址预览", () => {
   it("把环境 base_url 与路径拼起来，多余的斜杠去掉", () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { emit, pushDeepLink, readParam, subscribe } from "./deep-link";
+import { emit, pushDeepLink, readParam, subscribe } from "./deepLink";
 
 describe("readParam", () => {
   it("取到值", () => {

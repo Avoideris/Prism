@@ -21,7 +21,7 @@ import {
   type BodyModel,
   type KVRow,
 } from "@/components/api-editor/model";
-import { composeDebugUrl, hasPlaceholder } from "@/components/api-editor/debug-url";
+import { composeDebugUrl, hasPlaceholder } from "@/components/api-editor/debugUrl";
 import { JsonTree, type JsonNodeInfo } from "@/components/api-editor/JsonTree";
 import { suggestVarName, type PathSegment } from "@/components/api-editor/jsonpath";
 import { BuiltinsButton } from "@/components/builtins/BuiltinsButton";

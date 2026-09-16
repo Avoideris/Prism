@@ -221,7 +221,7 @@ let auth = "";
   // —— 枚举原值不许渲染到界面上：「触发」列（`triggered_by` = manual/ci/schedule）
   //    与「状态」列（`status` = pending/running/passed/failed/error） ——
   //    这一条钉的是**接线**而不是译法：译法由 `src/lib/utils.ts` 与
-  //    `status-badge.test.ts` 的单测钉，这里钉的是「两个页面真的走了那层翻译」。
+  //    `statusBadge.test.ts` 的单测钉，这里钉的是「两个页面真的走了那层翻译」。
   //    触发列两处各自裸渲染过一次，改一处漏一处正是这种列的常见死法。
   {
     const c = await browser.newContext({ viewport: { width: 1440, height: 900 } });

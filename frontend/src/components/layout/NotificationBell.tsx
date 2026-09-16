@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Bell, CheckCircle2, XCircle } from "lucide-react";
 import { EmptyState } from "@/components/ui";
-import { pushDeepLink } from "@/lib/deep-link";
+import { pushDeepLink } from "@/lib/deepLink";
 import {
   markAllNotificationsRead,
   markNotificationRead,
@@ -12,7 +12,7 @@ import {
   type NotificationItem,
 } from "@/lib/hooks";
 import { cn, formatRelativeTime } from "@/lib/utils";
-import { ICON_BTN, OVERLAY_PANEL } from "./shell-ui";
+import { ICON_BTN, OVERLAY_PANEL } from "./shellUi";
 
 /**
  * 一条通知点下去该落到哪。返回 null → 只标已读、不跳转。

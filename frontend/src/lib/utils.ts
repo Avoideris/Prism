@@ -109,3 +109,21 @@ export function triggerLabel(value: string | null | undefined, fallback = "—")
   if (!value) return fallback;
   return TRIGGER_LABEL[value] ?? value;
 }
+
+/** 字节数 → 人话（B/KB/MB）。产物列表与预览头部共用。 */
+export function humanSize(bytes: number) {
+  if (!bytes) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+}
+
+/** 毫秒 → 人话耗时（ms/秒/分秒）。 */
+export function humanDuration(durationMs: number | null | undefined) {
+  if (durationMs == null) return "—";
+  if (durationMs < 1000) return `${durationMs} ms`;
+  if (durationMs < 60_000) return `${(durationMs / 1000).toFixed(1)} 秒`;
+  const minutes = Math.floor(durationMs / 60_000);
+  const seconds = Math.round((durationMs % 60_000) / 1000);
+  return `${minutes} 分 ${seconds} 秒`;
+}

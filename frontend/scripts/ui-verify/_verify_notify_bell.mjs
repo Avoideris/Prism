@@ -6,7 +6,7 @@
  * 全都落在这里。
  *
  * 最要紧的一条是 ⑤：**人已经在目标页时再点第二条通知**。`router.push` 只换 query
- * 不会重挂组件、也不发 popstate，所以纯 mount effect 收不到第二次跳转——`lib/deep-link.ts`
+ * 不会重挂组件、也不发 popstate，所以纯 mount effect 收不到第二次跳转——`lib/deepLink.ts`
  * 那个自建订阅通道就是为这条存在的。删掉 emit()，只有这一条会挂，别的全绿。
  *
  * 前置**自己造，不靠库里剩什么**：未读不足就现跑一次真实执行（用例 id 向接口现问，
@@ -356,7 +356,7 @@ function assertBadge(actual, unread, when) {
   ok("未读数递减 1", mid.unread === before.unread - 1, `${before.unread} -> ${mid.unread}`);
   assertBadge(await readBadge(page), mid.unread, "标已读后");
 
-  // ---------- ⑤ 已在目标页时再点一条（deep-link 的 emit 通道） ----------
+  // ---------- ⑤ 已在目标页时再点一条（deepLink 的 emit 通道） ----------
   console.log("\n== ⑤ 已在本页 → 再点一条仍要跳（emit 通道）==");
   ok("此刻确实已在执行记录页", page.url().includes("/execution/records"), page.url());
   // 已读的也行：这条测的是跳转通道，与读未读无关。源已删的不行（那种按设计不跳）。

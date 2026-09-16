@@ -145,59 +145,6 @@ export function ButtonGroup<T extends string | number>({
   );
 }
 
-/** 数字即视觉 —— 编辑式指标原语：大数字 + caption 标签 + delta。无卡片背景。
- * dominant=true 仅用于全站唯一主指标(dashboard 通过率),value 染朱砂(收敛后仅此处保留朱砂)。
- * delta 一律墨色克制:上升 foreground、下跌 muted-foreground,不再用红/绿默认。 */
-export function Stat({
-  value,
-  label,
-  delta,
-  hint,
-  loading,
-  dominant = false,
-  size = "display",
-}: {
-  value: React.ReactNode;
-  label: string;
-  delta?: number;
-  hint?: string;
-  loading?: boolean;
-  dominant?: boolean;
-  size?: "display" | "title";
-}) {
-  const up = (delta ?? 0) >= 0;
-  return (
-    <div className="flex flex-col gap-1.5">
-      <span className="text-body text-muted-foreground">
-        {label}
-      </span>
-      <span
-        data-stat
-        className={cn(
-          "tnum text-foreground font-semibold",
-          size === "display" ? "text-display" : "text-headline",
-          dominant && "text-primary"
-        )}
-      >
-        {loading ? <span className="text-foreground/30">—</span> : value}
-      </span>
-      <span className="flex items-center gap-2 text-small">
-        {delta !== undefined && (
-          <span
-            className={cn(
-              "tnum font-medium",
-              up ? "text-success" : "text-destructive"
-            )}
-          >
-            {up ? "↑" : "↓"} {Math.abs(delta)}%
-          </span>
-        )}
-        {hint && <span className="text-muted-foreground">{hint}</span>}
-      </span>
-    </div>
-  );
-}
-
 /** 章节标 —— 发丝开段 + 可选朱砂编号 + h2 + 右侧 action。结构即信息:多数 Card 包裹可被取代。 */
 export function SectionLabel({
   index,
@@ -264,6 +211,11 @@ export function StatusBadge({ status }: { status: string }) {
     运行中: "bg-vermilion/8 text-vermilion",
     processing: "bg-vermilion/8 text-vermilion",
     处理中: "bg-vermilion/8 text-vermilion",
+    // queued = 已入执行队列、等消费循环认领（§1.3）。与 pending 同属"还没跑"，但语义
+    // 不同：pending 是"建了行但没进队列"（老库遗留 / CI 同步路径），queued 是"排上队了，
+    // 马上会跑"。用 accent 区分，否则密集表格里两种"没跑"看起来一模一样。
+    queued: "bg-accent/8 text-accent",
+    排队中: "bg-accent/8 text-accent",
     pending: "bg-muted text-muted-foreground",
     待执行: "bg-muted text-muted-foreground",
     待完成: "bg-muted text-muted-foreground",
@@ -285,6 +237,8 @@ export function StatusBadge({ status }: { status: string }) {
     运行中: "bg-vermilion",
     processing: "bg-vermilion",
     处理中: "bg-vermilion",
+    queued: "bg-accent",
+    排队中: "bg-accent",
     pending: "bg-muted-foreground/50",
     待执行: "bg-muted-foreground/50",
     待完成: "bg-muted-foreground/50",
@@ -302,9 +256,12 @@ export function StatusBadge({ status }: { status: string }) {
     error: "错误",
     running: "运行中",
     processing: "处理中",
+    queued: "排队中",
     pending: "待完成",
     idle: "未启用",
   };
+  // queued **刻意不进 live**：圆点脉冲表示"正在动"，而排队中是"等着被认领"——
+  // 让它一起脉冲会让"队列卡住了"看起来和"正在跑"一样，恰是本轮要能分辨的症状。
   const live = status === "running" || status === "运行中" || status === "processing" || status === "处理中";
   return (
     <span
@@ -366,14 +323,70 @@ export function EmptyState({
 
 /* —— 表单控件 —— */
 
+/**
+ * 表单字段容器：标签 + 必填星号 + 子控件 + 错误提示。
+ *
+ * 全站表单的必填提示统一从这里出（红边 + 字段下方红字），替代过去各页面
+ * "校验不过就静默 return"的做法——用户看不到任何反馈，只会觉得按钮没反应。
+ *
+ * 用法：
+ *   <Field label="项目名称" required error={errors.name}>
+ *     <Input value={...} onChange={...} error={!!errors.name} />
+ *   </Field>
+ *
+ * error 传字符串时显示该文案；传 true 显示默认文案「该项为必填项」。
+ */
+export function Field({
+  label,
+  required = false,
+  error,
+  children,
+  className,
+  htmlFor,
+}: {
+  label: string;
+  required?: boolean;
+  /** string = 显示该提示；true = 显示默认提示；falsy = 无错误 */
+  error?: string | boolean;
+  children: React.ReactNode;
+  className?: string;
+  htmlFor?: string;
+}) {
+  const message = error === true ? "该项为必填项" : error || "";
+  return (
+    <div className={className}>
+      <label
+        htmlFor={htmlFor}
+        className="mb-1.5 flex items-center gap-1 text-small text-muted-foreground"
+      >
+        {label}
+        {required && <span className="text-destructive">*</span>}
+      </label>
+      {children}
+      {message && (
+        <p role="alert" className="mt-1 text-caption text-destructive">
+          {message}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** 错误态红边样式——Input/Textarea/Select 共用，经 error prop 或手拼 className 都能生效。 */
+export function errorBorder(hasError: boolean | undefined): string {
+  return hasError ? "border-destructive focus:border-destructive focus:ring-destructive/15" : "";
+}
+
 export function Input({
   className,
+  error,
   ...props
-}: React.InputHTMLAttributes<HTMLInputElement>) {
+}: React.InputHTMLAttributes<HTMLInputElement> & { error?: boolean }) {
   return (
     <input
       className={cn(
         "h-8 rounded-md border border-input bg-card px-3 text-body text-foreground outline-none transition-colors placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/15",
+        errorBorder(error),
         className
       )}
       {...props}
@@ -383,12 +396,14 @@ export function Input({
 
 export function Textarea({
   className,
+  error,
   ...props
-}: React.TextareaHTMLAttributes<HTMLTextAreaElement>) {
+}: React.TextareaHTMLAttributes<HTMLTextAreaElement> & { error?: boolean }) {
   return (
     <textarea
       className={cn(
         "rounded-md border border-input bg-card px-3 py-2 text-body text-foreground outline-none transition-colors placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/15",
+        errorBorder(error),
         className
       )}
       {...props}
@@ -398,13 +413,15 @@ export function Textarea({
 
 export function Select({
   className,
+  error,
   children,
   ...props
-}: React.SelectHTMLAttributes<HTMLSelectElement>) {
+}: React.SelectHTMLAttributes<HTMLSelectElement> & { error?: boolean }) {
   return (
     <select
       className={cn(
         "h-8 rounded-md border border-input bg-card px-2.5 text-body text-foreground outline-none transition-colors focus:border-ring focus:ring-2 focus:ring-ring/15",
+        errorBorder(error),
         className
       )}
       {...props}
@@ -1070,5 +1087,145 @@ export function MetricCard({
       </div>
       <Sparkline data={sparkline ?? []} />
     </Card>
+  );
+}
+
+/**
+ * 错误/警告横幅：全站统一的提示条（此前 ~13 处手写同一串 className，一处改样式
+ * 十处追）。tone="destructive"（默认）用于失败，tone="warning" 用于中断/降级。
+ */
+export function ErrorBanner({
+  children,
+  tone = "destructive",
+  className,
+}: {
+  children: React.ReactNode;
+  tone?: "destructive" | "warning";
+  className?: string;
+}) {
+  const toneClass =
+    tone === "warning"
+      ? "border-warning/30 bg-warning/5 text-warning"
+      : "border-destructive/30 bg-destructive/5 text-destructive";
+  return (
+    <div role="alert" className={cn("rounded-md px-3 py-2 text-small", toneClass, className)}>
+      {children}
+    </div>
+  );
+}
+
+/* ============================================================
+   分页条（§1.12d）
+   ============================================================ */
+
+/** 可选每页条数。**上限与后端 `core/pagination.MAX_PAGE_SIZE` 对齐**：
+ *  给出 500 这种选项，后端会静默截断到 200，而"共 3 页"的算法是按 500 算的 ——
+ *  页码与内容对不上。所以这里只列后端真能给的档位。 */
+export const PAGE_SIZE_OPTIONS = [20, 50, 100, 200] as const;
+
+/**
+ * 列表页脚 —— 全站**唯一**的分页控件。
+ *
+ * ## 为什么 `total` / `pages` 必须由后端给
+ *
+ * 前端拿 `items.length` 只能数出"本页有几条"。恰好满页时，"还有没有下一页"
+ * 就无从判断：满页可能是最后一页，也可能后面还有 800 条。要判断只能"多要一条
+ * 看看有没有"—— 那就是另一份实现，且每个列表都要写一遍。
+ * 后端 `core/pagination.page_payload` 已经算好 `total` 与 `pages`（`ceil` 的唯一口径），
+ * 这里只负责显示，**一个除法都不做**。
+ *
+ * ## `pages === 0` 是合法状态，不是异常
+ *
+ * `total === 0` 时后端给 `pages: 0`（"共 0 条、第 0 页"），而不是"共 0 条、第 1 页"
+ * ——后者自相矛盾。所以这里在 `pages === 0` 时**不渲染页码**，只留"共 0 条"。
+ * 写成 `第 1 / 0 页` 或 `Math.max(pages, 1)` 都会把后端刻意区分开的两件事又抹平。
+ *
+ * ## 这一栏存在的意义就是"别让用户以为看到了全部"
+ *
+ * 分页之前，执行记录与报告列表各取最近 50 条且**不显示任何提示**：
+ * 用户看到 50 行就认为库里有 50 条。`共 N 条` 这句话本身就是这次修复的一部分。
+ */
+export function Pagination({
+  page,
+  pageSize,
+  total,
+  pages,
+  onPageChange,
+  onPageSizeChange,
+  pageSizeOptions = PAGE_SIZE_OPTIONS,
+  disabled = false,
+  className,
+}: {
+  /** 当前页码，1 起（与后端 `PageParams.page` 同口径）。 */
+  page: number;
+  pageSize: number;
+  /** 全量条数（**不是本页条数**）。 */
+  total: number;
+  /** 总页数，由后端算好。`total === 0` 时为 0。 */
+  pages: number;
+  onPageChange: (page: number) => void;
+  /** 不传则不显示"每页条数"选择器。 */
+  onPageSizeChange?: (size: number) => void;
+  pageSizeOptions?: readonly number[];
+  disabled?: boolean;
+  className?: string;
+}) {
+  const hasPrev = page > 1;
+  const hasNext = pages > 0 && page < pages;
+
+  return (
+    <div
+      className={cn(
+        "flex flex-wrap items-center justify-between gap-3 px-1 pt-3 text-small text-muted-foreground",
+        className
+      )}
+    >
+      <div className="flex items-center gap-3">
+        <span className="tnum">共 {total} 条</span>
+        {/* pages === 0 时不显示页码：见组件注释 */}
+        {pages > 0 && (
+          <span className="tnum">
+            第 {page} / {pages} 页
+          </span>
+        )}
+      </div>
+
+      <div className="flex items-center gap-2">
+        {onPageSizeChange && (
+          <label className="flex items-center gap-1.5">
+            <span>每页</span>
+            <Select
+              value={pageSize}
+              disabled={disabled}
+              aria-label="每页条数"
+              onChange={(e) => onPageSizeChange(Number(e.target.value))}
+            >
+              {pageSizeOptions.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </Select>
+            <span>条</span>
+          </label>
+        )}
+        <Button
+          variant="default"
+          size="sm"
+          disabled={disabled || !hasPrev}
+          onClick={() => onPageChange(page - 1)}
+        >
+          上一页
+        </Button>
+        <Button
+          variant="default"
+          size="sm"
+          disabled={disabled || !hasNext}
+          onClick={() => onPageChange(page + 1)}
+        >
+          下一页
+        </Button>
+      </div>
+    </div>
   );
 }

@@ -13,7 +13,7 @@ import {
   reparseRecordedSteps,
   type Environment,
 } from "@/lib/hooks";
-import { composeDebugUrl, isAbsoluteUrl } from "@/components/api-editor/debug-url";
+import { composeDebugUrl, isAbsoluteUrl } from "@/components/api-editor/debugUrl";
 import { apiErrorMessage } from "@/lib/api";
 import {
   parseCase,

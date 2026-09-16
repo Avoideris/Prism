@@ -1,7 +1,7 @@
 // 从 lib/hooks.ts 拆分（2026-09-06）：测试执行：执行记录 / CI 触发 / 定时任务。
 import { mutate } from "swr";
 import api from "../api";
-import { useApi } from "../swr";
+import { DEFAULT_PAGE_SIZE, invalidatePaged, useApi, usePagedApi } from "../swr";
 
 // ==================== 执行 ====================
 export interface ExecRecord {
@@ -24,8 +24,23 @@ export interface ExecRecord {
 }
 
 
-export function useExecRecords() {
-  return useApi<ExecRecord[]>("/execution/records");
+/**
+ * 执行记录列表（分页，§1.12d）。
+ *
+ * 返回的是 `PageEnvelope<ExecRecord>`，调用方自己取 `data.items`。
+ * **刻意不在这里摊平成数组**：摊平会把 `total` / `pages` 丢掉，
+ * 而这两个数正是"用户有没有看到全部"的唯一依据 —— 摊平之后页面只能拿
+ * `items.length` 猜，恰好满页时就再也分不出"这是最后一页"还是"后面还有 800 条"。
+ *
+ * `page` / `pageSize` 不在这里夹取（夹取是后端 `PageParams` 的事）。
+ */
+export function useExecRecords(page = 1, pageSize = DEFAULT_PAGE_SIZE) {
+  return usePagedApi<ExecRecord>("/execution/records", page, pageSize);
+}
+
+/** 执行记录列表改过数据后调用：让**所有页**的缓存失效（见 `swr.invalidatePaged`）。 */
+export function invalidateExecRecords() {
+  return invalidatePaged("/execution/records");
 }
 
 export async function getExecRecord(id: number) {
@@ -186,6 +201,8 @@ export interface CiTriggerItem {
   token: string;
   target_type: string;
   target_id: number;
+  /** 执行完成后平台主动 POST 终态 JSON 过去的地址；null = 不回调。 */
+  callback_url: string | null;
   enabled: boolean;
   webhook_url: string;
 }
@@ -201,6 +218,7 @@ export async function createCiTrigger(data: {
   name: string;
   target_type: string;
   target_id: number;
+  callback_url?: string | null;
   enabled?: boolean;
 }) {
   await api.post("/ci/triggers", data);

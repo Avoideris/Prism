@@ -7,12 +7,14 @@
  * 单独截图，把 PNG 回灌到页面里用 canvas 解码，取像素众数当底色，再按 WCAG 2.1
  * 相对亮度公式算对比度。
  *
- * 前提：前端 dev server 在 3066。用法：
- *   node scripts/ui-verify/_verify_contrast.mjs        # 从 frontend/ 目录运行
+ * 前提：前端 dev server 在 3066。用法（从 frontend/ 目录运行）：
+ *   node scripts/ui-verify/_verify_contrast.mjs                    # 只测默认方案（快，CI/日常用）
+ *   node scripts/ui-verify/_verify_contrast.mjs --schemes=all      # 全部 8 套方案
+ *   node scripts/ui-verify/_verify_contrast.mjs --schemes=antd-pro,emerald
  * 产物：shots_glass/ui12-contrast.json（逐元素测量值）
  */
 import { chromium } from "playwright-core";
-import { writeFileSync, mkdirSync } from "node:fs";
+import { writeFileSync, mkdirSync, readFileSync } from "node:fs";
 
 const URL = "http://localhost:3066";
 const API = "http://localhost:3088/api/v1";
@@ -20,6 +22,24 @@ const OUT = "./shots_glass";
 const MIN_RATIO = 4.5;
 /** 字色解析不出来的样本（收尾时报出来并判红，见 measurePage 里的注释） */
 const unparsed = [];
+
+/**
+ * 方案清单与默认方案从 themes.ts 读——**不在这里写死**。
+ * 写死的后果：默认方案改名后门禁仍在测旧方案，全绿但测错了对象。
+ * 老用户可切方案，所以「非默认方案」也允许用 --schemes= 显式点名测。
+ */
+const THEMES_TS = "./src/lib/themes.ts";
+const DEFAULT_SCHEME_RE = /export const DEFAULT_SCHEME[^=]*=\s*"([^"]+)"/;
+const SCHEME_KEYS_RE = /^ {4}key:\s*"([^"]+)",\r?\n {4}name:/gm;
+function readSchemes() {
+  const src = readFileSync(THEMES_TS, "utf8");
+  const m = src.match(DEFAULT_SCHEME_RE);
+  if (!m) throw new Error(`从 ${THEMES_TS} 读不到 DEFAULT_SCHEME`);
+  const keys = [...src.matchAll(SCHEME_KEYS_RE)].map((x) => x[1]);
+  if (!keys.length) throw new Error(`从 ${THEMES_TS} 读不到方案清单`);
+  if (!keys.includes(m[1])) throw new Error(`DEFAULT_SCHEME=${m[1]} 不在方案清单里：${keys.join(", ")}`);
+  return { defaultScheme: m[1], keys };
+}
 
 /**
  * 拿真 token：后端在跑时 401 会被 axios 拦截器重定向到 /login，
@@ -40,12 +60,13 @@ async function login() {
   return token;
 }
 
-function seed(theme, material, token) {
+function seed(theme, material, token, scheme) {
   return (
     "(function(){try{" +
     "localStorage.setItem('atp_token','" + token + "');" +
     "localStorage.setItem('atp_user',JSON.stringify({id:1,username:'admin',nickname:'Admin',roles:[],permissions:['*']}));" +
     "localStorage.setItem('theme','" + theme + "');" +
+    "localStorage.setItem('color-scheme','" + scheme + "');" +
     "localStorage.setItem('material','" + material + "');" +
     "localStorage.setItem('material-touched','1');" +
     "}catch(e){}})();"
@@ -243,12 +264,13 @@ const RECORDS_ROW = [
   },
 ];
 
-async function measurePage(browser, { theme, material, path, label, perKind = 4, token }) {
+async function measurePage(browser, { theme, material, path, label, perKind = 4, token, scheme }) {
   const ctx = await browser.newContext({
     viewport: { width: 1440, height: 900 },
     colorScheme: theme === "dark" ? "dark" : "light",
   });
-  await ctx.addInitScript(seed(theme, material, token));
+  await ctx.addInitScript(seed(theme, material, token, scheme));
+  const tag = `${scheme}/${theme}/${material}`;
   await ctx.route("**/api/v1/execution/records*", (route) =>
     route.fulfill({
       status: 200,
@@ -262,6 +284,13 @@ async function measurePage(browser, { theme, material, path, label, perKind = 4,
     await page.goto(URL + path, { waitUntil: "domcontentloaded", timeout: 60000 });
     await page.waitForSelector("[data-app-shell]", { timeout: 60000 });
     await page.waitForTimeout(1800);
+    // 断言页面真的切到了目标方案。少了这一步，「声称测 antd-pro、实际测 art-design」也会全绿。
+    const applied = await page.evaluate(() =>
+      document.documentElement.getAttribute("data-color-scheme"),
+    );
+    if (applied !== scheme) {
+      throw new Error(`${tag} 方案未生效：页面 data-color-scheme=${applied}，期望 ${scheme}`);
+    }
 
     // dev server 首次编译该路由后可能整页重载，evaluate 会撞上上下文销毁 —— 重试
     let cands = null;
@@ -274,7 +303,7 @@ async function measurePage(browser, { theme, material, path, label, perKind = 4,
         await page.waitForTimeout(2500);
       }
     }
-    if (!cands) throw new Error(`${label}/${theme}/${material} 页面反复重载，取不到候选元素`);
+    if (!cands) throw new Error(`${tag}/${label} 页面反复重载，取不到候选元素`);
     // 每类最多测 perKind 个，避免单页几十次截图
     const byKind = new Map();
     const picked = [];
@@ -300,13 +329,14 @@ async function measurePage(browser, { theme, material, path, label, perKind = 4,
       if (!fg) {
         // 认不出的字色不许静默跳过：跳过一个样本 = 少一条断言，而输出仍是全绿。
         // 记下来，收尾时连同判定一起报（上面 color(srgb …) 那条就是这么补上的）。
-        unparsed.push({ page: label, theme, material, kind: c.kind, color: c.color, text: c.text });
+        unparsed.push({ page: label, scheme, theme, material, kind: c.kind, color: c.color, text: c.text });
         continue;
       }
       const { bg, bgN, textCluster } = splitFgBg(px.top, fg);
       const fgOnBg = composite(fg, bg);
       rows.push({
         page: label,
+        scheme,
         theme,
         material,
         kind: c.kind,
@@ -320,11 +350,14 @@ async function measurePage(browser, { theme, material, path, label, perKind = 4,
         glyphPixel: textCluster ? `rgb(${textCluster.join(",")})` : null,
         // 规范值：指定字色（必要时按 alpha 与取样底色合成）对取样底色
         ratio: +contrast(fgOnBg, bg).toFixed(2),
+        // 判定用的**未四舍五入**真值：拿 ratio 去比会放过 4.495（四舍五入成 4.5 就"通过"）。
+        // 显示仍用 ratio，判定一律用 ratioRaw。
+        ratioRaw: contrast(fgOnBg, bg),
         // 参考值：实际合成后的字形簇对取样底色（受抗锯齿影响，偏保守）
         ratioPixel: textCluster ? +contrast(textCluster, bg).toFixed(2) : null,
       });
     }
-    await page.screenshot({ path: `${OUT}/ui12-${label}-${theme}-${material}.png` });
+    await page.screenshot({ path: `${OUT}/ui12-${scheme}-${label}-${theme}-${material}.png` });
   } finally {
     await ctx.close();
   }
@@ -333,6 +366,15 @@ async function measurePage(browser, { theme, material, path, label, perKind = 4,
 
 (async () => {
   mkdirSync(OUT, { recursive: true });
+  const { defaultScheme, keys } = readSchemes();
+  const arg = process.argv.slice(2).find((a) => a.startsWith("--schemes="));
+  let schemes = [defaultScheme];
+  if (arg) {
+    const v = arg.slice("--schemes=".length);
+    schemes = v === "all" ? keys : v.split(",").map((s) => s.trim()).filter(Boolean);
+    const bad = schemes.filter((s) => !keys.includes(s));
+    if (bad.length) throw new Error(`未知方案 ${bad.join(",")}；可选：${keys.join(", ")}`);
+  }
   const token = await login();
   const browser = await chromium.launch();
   const all = [];
@@ -341,11 +383,14 @@ async function measurePage(browser, { theme, material, path, label, perKind = 4,
     { path: "/execution/records", label: "records" },
     { path: "/design/apis", label: "apis" },
   ];
+  console.log(`方案：${schemes.join(", ")}${arg ? "" : "（默认只测默认方案，全量用 --schemes=all）"}`);
   // solid 是 §6 v2 的默认档，glass 是可切换档——两档都得过 4.5:1
-  for (const material of ["solid", "glass"]) {
-    for (const theme of ["light", "dark"]) {
-      for (const t of targets) {
-        all.push(...(await measurePage(browser, { ...t, theme, material, token })));
+  for (const scheme of schemes) {
+    for (const material of ["solid", "glass"]) {
+      for (const theme of ["light", "dark"]) {
+        for (const t of targets) {
+          all.push(...(await measurePage(browser, { ...t, theme, material, token, scheme })));
+        }
       }
     }
   }
@@ -353,13 +398,14 @@ async function measurePage(browser, { theme, material, path, label, perKind = 4,
 
   // UI-12 只对 muted-foreground / 表头 / eyebrow 设门禁；faint 为装饰级，仅记录
   const gated = all.filter((r) => r.kind !== "faint-foreground");
-  const failed = gated.filter((r) => r.ratio < MIN_RATIO);
+  // 用未四舍五入的真值判定（见 rows.push 里 ratioRaw 的注释）
+  const failed = gated.filter((r) => r.ratioRaw < MIN_RATIO);
 
   console.log(`\nUI-12 对比度取样（阈值 ${MIN_RATIO}:1，共 ${all.length} 个样本）`);
   for (const r of all) {
-    const gate = r.kind === "faint-foreground" ? "info" : r.ratio >= MIN_RATIO ? " ✓ " : " ✗ ";
+    const gate = r.kind === "faint-foreground" ? "info" : r.ratioRaw >= MIN_RATIO ? " ✓ " : " ✗ ";
     console.log(
-      `${gate} ${r.theme}/${r.material}/${r.page} ${r.kind}${r.onGlass ? "@glass" : ""} ` +
+      `${gate} ${r.scheme}/${r.theme}/${r.material}/${r.page} ${r.kind}${r.onGlass ? "@glass" : ""} ` +
         `${r.ratio}:1 (像素 ${r.ratioPixel}:1) ${r.specColor} on ${r.sampledBg} ` +
         `[${r.fontSize}px] "${r.text}"`,
     );
@@ -369,12 +415,13 @@ async function measurePage(browser, { theme, material, path, label, perKind = 4,
     spec: "UI-12 次级文字对比度 ≥ 4.5:1，solid/glass 两档（截图取样，非 getComputedStyle）",
     threshold: MIN_RATIO,
     measuredAt: new Date().toISOString(),
+    schemes,
     samples: all.length,
     gatedSamples: gated.length,
     unparsed,
     failures: failed,
     worstGated: gated.length
-      ? gated.reduce((a, b) => (a.ratio <= b.ratio ? a : b))
+      ? gated.reduce((a, b) => (a.ratioRaw <= b.ratioRaw ? a : b))
       : null,
     rows: all,
   };
@@ -384,7 +431,7 @@ async function measurePage(browser, { theme, material, path, label, perKind = 4,
   if (unparsed.length) {
     console.log(`\n✗ ${unparsed.length} 个样本的字色解析不出来（这些行等于没量）：`);
     for (const u of unparsed.slice(0, 8)) {
-      console.log(`   ${u.theme}/${u.material}/${u.page} ${u.kind} color=${u.color} "${u.text}"`);
+      console.log(`   ${u.scheme}/${u.theme}/${u.material}/${u.page} ${u.kind} color=${u.color} "${u.text}"`);
     }
   }
 
@@ -394,7 +441,7 @@ async function measurePage(browser, { theme, material, path, label, perKind = 4,
   }
   console.log(
     failed.length === 0
-      ? `全部通过，最低 ${report.worstGated.ratio}:1（${report.worstGated.theme}/${report.worstGated.material}/${report.worstGated.page} ${report.worstGated.kind}）`
+      ? `全部通过（${schemes.length} 套方案 / ${all.length} 样本），最低 ${report.worstGated.ratioRaw.toFixed(4)}:1（${report.worstGated.scheme}/${report.worstGated.theme}/${report.worstGated.material}/${report.worstGated.page} ${report.worstGated.kind}）`
       : `${failed.length} 项低于 ${MIN_RATIO}:1`,
   );
   process.exit(failed.length === 0 && unparsed.length === 0 ? 0 : 1);
