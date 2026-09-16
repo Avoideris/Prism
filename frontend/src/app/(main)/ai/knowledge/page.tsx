@@ -12,11 +12,13 @@ import {
   Select,
   EmptyState,
   SearchInput,
+  Segmented,
 } from "@/components/ui";
 import { apiErrorMessage } from "@/lib/api";
 import {
   useKnowledgeBases,
   useLLMConfigs,
+  type KBSearchMode,
   createKnowledgeBase,
   updateKnowledgeBase,
   revectorizeKnowledgeBase,
@@ -62,6 +64,7 @@ export default function KnowledgePage() {
   const [activeKb, setActiveKb] = useState<number | null>(null);
   const [query, setQuery] = useState("");
   const [searching, setSearching] = useState(false);
+  const [searchMode, setSearchMode] = useState<KBSearchMode>("hybrid");
   const [hits, setHits] = useState<KBSearchHit[]>([]);
   const [searchMeta, setSearchMeta] = useState<KBSearchMeta | null>(null);
   const [searchError, setSearchError] = useState("");
@@ -176,7 +179,7 @@ export default function KnowledgePage() {
     setSearching(true);
     setSearchError("");
     try {
-      const result = await searchKnowledgeBase(activeKb, query);
+      const result = await searchKnowledgeBase(activeKb, query, 5, searchMode);
       setHits(result.hits);
       setSearchMeta(result.meta ?? null);
     } catch (e) {
@@ -312,10 +315,22 @@ export default function KnowledgePage() {
             </span>
           )}
         </h2>
-        <div className="mt-4 flex flex-col gap-2 sm:flex-row">
+        <div className="mt-4">
+          <Segmented<KBSearchMode>
+            className="w-full max-w-xs"
+            value={searchMode}
+            onChange={setSearchMode}
+            options={[
+              { value: "hybrid", label: "混合检索" },
+              { value: "semantic", label: "语义检索" },
+              { value: "fulltext", label: "全文检索" },
+            ]}
+          />
+        </div>
+        <div className="mt-3 flex flex-col gap-2 sm:flex-row">
           <SearchInput
             grow
-            placeholder="输入查询语句,测试向量检索命中片段"
+            placeholder="输入查询语句,测试知识库检索命中片段"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && handleSearch()}
@@ -342,15 +357,27 @@ export default function KnowledgePage() {
           <div className="mt-4 space-y-2">
             {searchMeta ? (
               <p className="text-caption text-faint-foreground">
-                向量来源 {searchMeta.provider} · 查询 {searchMeta.query_dim} 维 · 扫描{" "}
-                {searchMeta.scanned} 条切片
+                模式 {searchMeta.mode || "hybrid"}
+                {searchMeta.rerank_applied ? " · 已重排" : ""} · 向量来源{" "}
+                {searchMeta.provider || "（全文模式不使用向量）"} · 查询 {searchMeta.query_dim} 维 ·
+                扫描 {searchMeta.scanned} 条切片
               </p>
             ) : null}
             {hits.map((h) => (
               <div key={h.chunk_id} className="rounded-lg border border-border bg-muted/40 p-3">
                 <div className="mb-1 flex items-center justify-between gap-2">
-                  <span className="eyebrow">doc#{h.doc_id} · 片段#{h.seq}</span>
-                  <span className="tnum text-caption text-muted-foreground">相似度 {h.score}</span>
+                  <span className="eyebrow">
+                    {h.doc_name || `doc#${h.doc_id}`} · 片段#{h.seq}
+                  </span>
+                  <span className="tnum flex items-center gap-2 text-caption text-muted-foreground">
+                    {h.semantic_score != null ? (
+                      <span>语义 {h.semantic_score}</span>
+                    ) : null}
+                    {h.bm25_score != null ? <span>BM25 {h.bm25_score}</span> : null}
+                    <span className="font-medium text-foreground">
+                      {searchMeta?.mode === "semantic" ? "相似度" : "排序分"} {h.score}
+                    </span>
+                  </span>
                 </div>
                 <p className="whitespace-pre-wrap text-small text-muted-foreground">{h.content}</p>
               </div>

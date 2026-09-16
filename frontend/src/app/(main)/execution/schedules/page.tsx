@@ -16,6 +16,7 @@ import {
   Table,
 } from "@/components/ui";
 import { apiErrorMessage } from "@/lib/api";
+import { formatDateTime } from "@/lib/utils";
 import {
   ScheduleTaskItem,
   createSchedule,
@@ -24,6 +25,8 @@ import {
   updateSchedule,
   useCases,
   useEnvironments,
+  usePerfGroups,
+  usePerfPlans,
   useProjects,
   useSchedules,
   useSuites,
@@ -52,6 +55,8 @@ type FormState = {
   target_type: string;
   case_ids: number[];
   suite_id: number | null;
+  /** 定时压测的目标线程组（target_type="perf"） */
+  perf_group_id: number | null;
   env_id: number | null;
   browsers: string[];
   workers: number;
@@ -67,16 +72,15 @@ const EMPTY_FORM: FormState = {
   target_type: "cases",
   case_ids: [],
   suite_id: null,
+  perf_group_id: null,
   env_id: null,
   browsers: ["none"],
   workers: 1,
 };
 
-/** 本地时间显示。后端下发的是 UTC ISO 串，直接印会差一整个时区。 */
+/** 本地时间显示：直接走 utils 的单源实现（naive-UTC 补 Z），不再各自 new Date。 */
 function localTime(iso: string | null) {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString();
+  return formatDateTime(iso);
 }
 
 /** 定时任务：勾选用例 / 套件，按随机时间自动执行，可指定本地浏览器。 */
@@ -88,6 +92,10 @@ export default function SchedulesPage() {
   const { data: tasks, isLoading } = useSchedules(activeProject);
   const { data: cases } = useCases(activeProject);
   const { data: suites } = useSuites(activeProject);
+  const { data: perfPlans } = usePerfPlans(activeProject);
+  const perfPlanId = perfPlans?.[0]?.id ?? null;
+  // 定时压测选目标要跨计划列线程组：每个计划各挂一次（hook 数量恒定，无条件调用）
+  const { data: perfGroups } = usePerfGroups(perfPlanId);
   const { data: envs } = useEnvironments(activeProject);
 
   const [open, setOpen] = useState(false);
@@ -169,6 +177,7 @@ export default function SchedulesPage() {
       // 那个对象，取消也撤不回去。
       case_ids: [...(row.case_ids ?? [])],
       suite_id: row.suite_id ?? null,
+      perf_group_id: row.perf_group_id ?? null,
       env_id: row.env_id ?? null,
       browsers: [...(row.browsers ?? EMPTY_FORM.browsers)],
       workers: row.workers ?? EMPTY_FORM.workers,
@@ -207,7 +216,9 @@ export default function SchedulesPage() {
           <p className="text-caption text-muted-foreground">
             {r.target_type === "suite"
               ? `套件 #${r.suite_id ?? "—"}`
-              : `${r.case_ids.length} 个用例`}
+              : r.target_type === "perf"
+                ? `压测线程组 #${r.perf_group_id ?? "—"}`
+                : `${r.case_ids.length} 个用例`}
             {r.workers > 1 ? ` · ${r.workers} 并发` : ""}
           </p>
         </div>
@@ -586,9 +597,33 @@ export default function SchedulesPage() {
               >
                 <option value="cases">勾选用例</option>
                 <option value="suite">整个套件</option>
+                <option value="perf">性能压测</option>
               </Select>
             </label>
-            {form.target_type === "suite" ? (
+            {form.target_type === "perf" ? (
+              <label className="block">
+                <span className="mb-1.5 block text-small text-muted-foreground">性能线程组</span>
+                <Select
+                  className="w-full"
+                  value={String(form.perf_group_id ?? "")}
+                  onChange={(e) =>
+                    patch({ perf_group_id: e.target.value ? Number(e.target.value) : null })
+                  }
+                >
+                  <option value="">请选择</option>
+                  {(perfPlans ?? []).flatMap((pl) =>
+                    (perfGroups ?? [])
+                      .filter((g) => g.plan_id === pl.id)
+                      .map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {pl.name} / {g.name}（{g.users} 并发
+                          {g.stages.length > 0 ? ` · 阶梯${g.stages.length}段` : ""}）
+                        </option>
+                      ))
+                  )}
+                </Select>
+              </label>
+            ) : form.target_type === "suite" ? (
               <label className="block">
                 <span className="mb-1.5 block text-small text-muted-foreground">测试套件</span>
                 <Select

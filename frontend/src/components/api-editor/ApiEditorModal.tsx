@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import {
   Button,
+  Field,
   Input,
   Modal,
   Select,
@@ -74,6 +75,9 @@ export function ApiEditorModal({
 }: ApiEditorModalProps) {
   // 进过调试页签没有：进过就一直挂着（见下面挂载处的说明）
   const [debugVisited, setDebugVisited] = useState(apiTab === "debug");
+  // 必填提示显示开关：用户点过保存才显示红字（避免一打开弹框就满屏红），
+  // 字段填上后提示随之消失
+  const [showErrors, setShowErrors] = useState(false);
   useEffect(() => {
     if (apiTab === "debug") setDebugVisited(true);
   }, [apiTab]);
@@ -89,22 +93,32 @@ export function ApiEditorModal({
           <Button variant="default" onClick={onClose}>
             取消
           </Button>
-          <Button onClick={onSave} disabled={saving || !form.name.trim()}>
+          <Button
+            onClick={() => {
+              // 必填校验前置：缺字段时点亮红字提示，不通过不调 onSave
+              if (!form.name.trim() || !form.path.trim()) {
+                setShowErrors(true);
+                return;
+              }
+              onSave();
+            }}
+            disabled={saving}
+          >
             {saving ? "保存中…" : "保存"}
           </Button>
         </>
       }
     >
       <div className="max-h-[65vh] space-y-4 overflow-y-auto pr-1">
-        <div>
-          <label className="mb-1.5 block text-small text-muted-foreground">接口名称</label>
+        <Field label="接口名称" required error={showErrors ? (!form.name.trim() ? "请输入接口名称" : "") : ""}>
           <Input
             className="w-full"
             value={form.name}
+            error={showErrors && !form.name.trim()}
             onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))}
             placeholder="如：用户登录"
           />
-        </div>
+        </Field>
         <div className="grid grid-cols-[100px_1fr] gap-3">
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">方法</label>
@@ -120,15 +134,15 @@ export function ApiEditorModal({
               <option>PATCH</option>
             </Select>
           </div>
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">路径</label>
+          <Field label="路径" required error={showErrors ? (!form.path.trim() ? "请输入接口路径" : "") : ""}>
             <Input
               className="w-full font-mono"
               value={form.path}
+              error={showErrors && !form.path.trim()}
               onChange={(event) => setForm((current) => ({ ...current, path: event.target.value }))}
               placeholder="/api/xxx"
             />
-          </div>
+          </Field>
         </div>
         <div>
           <label className="mb-1.5 block text-small text-muted-foreground">所属模块</label>

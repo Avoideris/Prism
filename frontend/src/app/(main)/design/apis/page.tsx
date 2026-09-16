@@ -22,6 +22,7 @@ import {
   PageHeader,
   Button,
   Card,
+  Field,
   Modal,
   Input,
   Select,
@@ -145,6 +146,7 @@ export default function ApiManagementPage() {
     parent?: number | null;
   }>({});
   const [modName, setModName] = useState("");
+  const [modError, setModError] = useState("");
 
   // 接口夹具管理弹窗
   const [fixtureOpen, setFixtureOpen] = useState(false);
@@ -268,7 +270,12 @@ export default function ApiManagementPage() {
   }
 
   async function handleSave() {
-    if (!form.name.trim() || !activePid) return;
+    // 字段必填校验已前移到 ApiEditorModal 的保存按钮（红字提示），
+    // 这里只兜底项目未选中的情形（该提示在弹框外，用 alert）。
+    if (!form.name.trim() || !form.path.trim() || !activePid) {
+      if (!activePid) alert("请先选择一个项目");
+      return;
+    }
     setSaving(true);
     try {
       const moduleId = form.module_id ? Number(form.module_id) : null;
@@ -321,7 +328,16 @@ export default function ApiManagementPage() {
   }
 
   async function handleSaveModule() {
-    if (!activePid || !modName.trim()) return;
+    // 必填提示：模块名缺失时点亮字段红字（不再静默 return）
+    if (!modName.trim()) {
+      setModError("请输入模块名称");
+      return;
+    }
+    if (!activePid) {
+      alert("请先选择一个项目");
+      return;
+    }
+    setModError("");
     setModSaving(true);
     try {
       if (modCtx.edit) {
@@ -904,14 +920,19 @@ export default function ApiManagementPage() {
           </>
         }
       >
-        <label className="mb-1.5 block text-small text-muted-foreground">模块名称</label>
-        <Input
-          className="w-full"
-          value={modName}
-          onChange={(e) => setModName(e.target.value)}
-          placeholder="如：用户中心"
-          autoFocus
-        />
+        <Field label="模块名称" required error={modError}>
+          <Input
+            className="w-full"
+            value={modName}
+            error={!!modError}
+            onChange={(e) => {
+              setModName(e.target.value);
+              if (modError) setModError("");
+            }}
+            placeholder="如：用户中心"
+            autoFocus
+          />
+        </Field>
       </Modal>
 
       <Modal

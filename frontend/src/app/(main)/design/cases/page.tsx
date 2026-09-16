@@ -6,10 +6,10 @@ import { useRouter } from "next/navigation";
 import dynamic from "next/dynamic";
 import { Plus, Search, Loader2, Trash2, FlaskConical, FileCode, Video } from "lucide-react";
 import { mutate } from "swr";
-import { PageHeader, Button, Card, Modal, Input, Select, EmptyState } from "@/components/ui";
+import { PageHeader, Button, Card, Field, Modal, Input, Select, EmptyState } from "@/components/ui";
 import { useProjects, useCases, createCase, type TestCaseItem } from "@/lib/hooks";
 import { formatDateTime } from "@/lib/utils";
-import api from "@/lib/api";
+import api, { apiErrorMessage } from "@/lib/api";
 import { BrowserRecorderModal } from "@/components/case-editor/BrowserRecorderModal";
 
 const loadScriptLibraryModal = () =>
@@ -46,6 +46,7 @@ export default function CasesPage() {
   const [scriptLibOpen, setScriptLibOpen] = useState(false);
   const [recorderOpen, setRecorderOpen] = useState(false);
   const [form, setForm] = useState({ name: "", case_type: "api" });
+  const [nameError, setNameError] = useState("");
   const router = useRouter();
 
   const activePid = projectId ?? projects?.[0]?.id ?? null;
@@ -60,7 +61,15 @@ export default function CasesPage() {
   })();
 
   async function handleSave() {
-    if (!form.name.trim() || !activePid) return;
+    if (!form.name.trim()) {
+      setNameError("请输入用例名称");
+      return;
+    }
+    if (!activePid) {
+      alert("请先选择一个项目");
+      return;
+    }
+    setNameError("");
     setSaving(true);
     try {
       const created = await createCase({ project_id: activePid, ...form });
@@ -69,7 +78,7 @@ export default function CasesPage() {
       setForm({ name: "", case_type: "api" });
       router.push(`/design/cases/${created.id}`);
     } catch (e) {
-      alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
+      alert("保存失败：" + apiErrorMessage(e, "未知错误"));
     } finally {
       setSaving(false);
     }
@@ -210,15 +219,18 @@ export default function CasesPage() {
         }
       >
         <div className="space-y-4">
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">用例名称</label>
+          <Field label="用例名称" required error={nameError}>
             <Input
               className="w-full"
               value={form.name}
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              error={!!nameError}
+              onChange={(e) => {
+                setForm({ ...form, name: e.target.value });
+                if (nameError) setNameError("");
+              }}
               placeholder="如：登录成功用例"
             />
-          </div>
+          </Field>
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">自动化类型</label>
             <Select

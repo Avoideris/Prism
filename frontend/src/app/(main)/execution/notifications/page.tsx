@@ -17,6 +17,7 @@ import {
   Button,
   Card,
   Input,
+  Textarea,
   Select,
   Modal,
   EmptyState,
@@ -25,6 +26,7 @@ import {
 } from "@/components/ui";
 import {
   useNotifyConfigs,
+  useNotifyMeta,
   createNotify,
   updateNotify,
   deleteNotify,
@@ -53,10 +55,34 @@ const EMPTY_FORM = {
   to: "",
   webhook: "",
   secret: "",
+  // —— 阈值规则与模板（存进 NotifyConfig.config，与渠道配置同一个自由 JSON）——
+  when: "always",
+  // 字符串而不是数字：空串与 0 是两件事（0 是"通过率低于 0 才通知"＝永不通知）。
+  minPassRate: "",
+  templateSuccess: "",
+  templateFailure: "",
 };
+
+/** 规则摘要：列表里一眼看出这条配置"什么时候会响"。 */
+function ruleSummary(
+  cfg: Record<string, unknown>,
+  whenLabels: Record<string, string>
+): string {
+  const when = typeof cfg.when === "string" && cfg.when ? cfg.when : "always";
+  const parts = [whenLabels[when] ?? when];
+  const rate = cfg.min_pass_rate;
+  if (typeof rate === "number") parts.push(`通过率 < ${rate}%`);
+  if (cfg.template_success || cfg.template_failure) parts.push("自定义模板");
+  return parts.join(" · ");
+}
 
 export default function NotificationsPage() {
   const { data: configs, isLoading } = useNotifyConfigs();
+  // 规则/模板的可选值与占位符由后端给（`GET /notify/meta`），前端不抄词表。
+  // 拿不到时退回空表：页面照常可用，只是下拉只剩当前值、占位符提示不显示。
+  const { data: meta } = useNotifyMeta();
+  const whenLabels = meta?.when_labels ?? {};
+  const placeholders = meta?.placeholders ?? {};
   const [open, setOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [hasSecret, setHasSecret] = useState(false);
@@ -95,6 +121,11 @@ export default function NotificationsPage() {
       to: (cfg.to as string) ?? "",
       webhook: (cfg.webhook as string) ?? "",
       secret: "",
+      // 老配置没有这几个键 → 落到默认值（每次都通知、不限通过率、用默认文案）
+      when: typeof cfg.when === "string" && cfg.when ? cfg.when : "always",
+      minPassRate: typeof cfg.min_pass_rate === "number" ? String(cfg.min_pass_rate) : "",
+      templateSuccess: (cfg.template_success as string) ?? "",
+      templateFailure: (cfg.template_failure as string) ?? "",
     });
     setOpen(true);
   }
@@ -103,10 +134,20 @@ export default function NotificationsPage() {
     if (!form.name.trim() || saving) return;
     // 渠道：选「其它方式」时用用户填的自定义标识，否则用预设渠道值
     const finalChannel = channel === "other" ? (customChannel.trim() || "other") : channel;
-    const config =
+    const channelConfig =
       channel === "email"
         ? { host: form.host, port: form.port, username: form.username, password: form.password, to: form.to }
         : { webhook: form.webhook, secret: form.secret };
+    // 规则四个键**每次都发**（而不是只在非默认时发）：后端更新是 `{**old, **新}`，
+    // 省略等于"保留旧值"——那样把"仅失败时通知"改回"每次都通知"就改不掉了。
+    // 清空用 null / ""，两者在后端都读成"没配"。
+    const rules = {
+      when: form.when,
+      min_pass_rate: form.minPassRate.trim() === "" ? null : Number(form.minPassRate),
+      template_success: form.templateSuccess.trim(),
+      template_failure: form.templateFailure.trim(),
+    };
+    const config = { ...channelConfig, ...rules };
 
     setSaving(true);
     try {
@@ -191,6 +232,16 @@ export default function NotificationsPage() {
           </span>
         );
       },
+    },
+    {
+      key: "rule",
+      title: "触发规则",
+      render: (n) => (
+        // 规则是"静默生效"的：不摆在列表里，用户只能点开编辑才知道这条配置什么时候会响。
+        <span className="text-small text-muted-foreground">
+          {ruleSummary(n.config as Record<string, unknown>, whenLabels)}
+        </span>
+      ),
     },
     {
       key: "enabled",
@@ -406,6 +457,80 @@ export default function NotificationsPage() {
               </div>
             </>
           )}
+
+          {/* —— 阈值规则与模板（§1.7）。存在 config 里，与渠道配置同一个自由 JSON —— */}
+          <div className="border-t border-border pt-4">
+            <div className="mb-3 text-small font-medium text-foreground">通知规则</div>
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1.5 block text-small text-muted-foreground">什么时候通知</label>
+                  <Select
+                    className="w-full"
+                    value={form.when}
+                    onChange={(e) => setForm({ ...form, when: e.target.value })}
+                  >
+                    {(meta?.when_values ?? ["always", "failed", "passed"]).map((v) => (
+                      <option key={v} value={v}>
+                        {whenLabels[v] ?? v}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-small text-muted-foreground">
+                    通过率低于此值才通知（%，留空不限）
+                  </label>
+                  <Input
+                    type="number"
+                    min={0}
+                    max={100}
+                    className="w-full"
+                    value={form.minPassRate}
+                    onChange={(e) => setForm({ ...form, minPassRate: e.target.value })}
+                    placeholder="留空 = 不看通过率"
+                  />
+                </div>
+              </div>
+              <p className="text-caption text-faint-foreground">
+                两个条件同时满足才发。想「失败就通知」选「仅失败时通知」；想「失败得多才打扰我」
+                再填一个通过率阈值。
+              </p>
+
+              <div>
+                <label className="mb-1.5 block text-small text-muted-foreground">
+                  成功模板（留空用平台默认文案）
+                </label>
+                <Textarea
+                  className="w-full"
+                  rows={2}
+                  value={form.templateSuccess}
+                  onChange={(e) => setForm({ ...form, templateSuccess: e.target.value })}
+                  placeholder="如：全绿 ✅ {name}（{passed}/{total}），耗时 {duration_ms} ms"
+                />
+              </div>
+              <div>
+                <label className="mb-1.5 block text-small text-muted-foreground">
+                  失败模板（留空用平台默认文案）
+                </label>
+                <Textarea
+                  className="w-full"
+                  rows={2}
+                  value={form.templateFailure}
+                  onChange={(e) => setForm({ ...form, templateFailure: e.target.value })}
+                  placeholder="如：❌ {name} 失败 {failed} 条，通过率 {pass_rate}%"
+                />
+              </div>
+              {Object.keys(placeholders).length > 0 && (
+                <p className="text-caption text-faint-foreground">
+                  可用占位符：
+                  {Object.entries(placeholders)
+                    .map(([k, v]) => `{${k}} ${v}`)
+                    .join("、")}
+                </p>
+              )}
+            </div>
+          </div>
         </div>
       </Modal>
     </div>

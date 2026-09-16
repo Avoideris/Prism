@@ -3,7 +3,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Download,
-  ExternalLink,
   FileArchive,
   Search,
   Trash2,
@@ -15,32 +14,20 @@ import {
 } from "lucide-react";
 import { PageHeader, Button, Card, EmptyState, Modal } from "@/components/ui";
 import {
+  PreviewModal,
+  humanSize,
+  humanDuration,
+} from "@/components/artifacts/PreviewModal";
+import {
   useSkillArtifacts,
   deleteSkillArtifact,
   uploadSkillArtifact,
   downloadSkillArtifact,
   getSkillArtifact,
-  getSkillArtifactBlob,
   type SkillArtifactItem,
   type SkillArtifactDetail,
 } from "@/lib/hooks";
 import { formatDateTime } from "@/lib/utils";
-
-function humanSize(bytes: number) {
-  if (!bytes) return "—";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
-}
-
-function humanDuration(durationMs: number | null | undefined) {
-  if (durationMs == null) return "—";
-  if (durationMs < 1000) return `${durationMs} ms`;
-  if (durationMs < 60_000) return `${(durationMs / 1000).toFixed(1)} 秒`;
-  const minutes = Math.floor(durationMs / 60_000);
-  const seconds = Math.round((durationMs % 60_000) / 1000);
-  return `${minutes} 分 ${seconds} 秒`;
-}
 
 function iconFor(filename: string, contentType: string | null) {
   if (contentType?.includes("zip") || /\.(zip|tar|gz)$/i.test(filename))
@@ -48,65 +35,6 @@ function iconFor(filename: string, contentType: string | null) {
   if (/\.(json|md|txt|csv|yml|yaml|py|js|ts|sh|sql)$/i.test(filename))
     return <FileText className="h-4 w-4 text-warning" />;
   return <FileArchive className="h-4 w-4 text-muted-foreground" />;
-}
-
-const ARTIFACT_STORAGE_SHIM = `<script>
-var __prismArtifactStorage = window.__prismArtifactStorage = (function () {
-  var values = Object.create(null);
-  return {
-    getItem: function (key) {
-      key = String(key);
-      return Object.prototype.hasOwnProperty.call(values, key) ? values[key] : null;
-    },
-    setItem: function (key, value) {
-      values[String(key)] = String(value);
-    },
-    removeItem: function (key) {
-      delete values[String(key)];
-    },
-    clear: function () {
-      values = Object.create(null);
-    },
-    key: function (index) {
-      return Object.keys(values)[index] ?? null;
-    },
-    get length() {
-      return Object.keys(values).length;
-    }
-  };
-})();
-</script>`;
-
-function prepareHtmlArtifact(source: string) {
-  const rewritten = source.replace(
-    /(<script\b[^>]*>)([\s\S]*?)(<\/script\s*>)/gi,
-    (scriptTag, openingTag: string, scriptBody: string, closingTag: string) => {
-      if (/\bsrc\s*=/i.test(openingTag)) return scriptTag;
-
-      const storageSafeBody = scriptBody
-        .replace(
-          /\b(?:window|globalThis|self)\s*\.\s*localStorage\b/g,
-          "window.__prismArtifactStorage"
-        )
-        .replace(
-          /(^|[^\w$.])localStorage\b/g,
-          "$1__prismArtifactStorage"
-        );
-      return `${openingTag}${storageSafeBody}${closingTag}`;
-    }
-  );
-
-  const firstScript = rewritten.search(/<script\b/i);
-  if (firstScript >= 0) {
-    return `${rewritten.slice(0, firstScript)}${ARTIFACT_STORAGE_SHIM}${rewritten.slice(firstScript)}`;
-  }
-
-  const headEnd = rewritten.search(/<\/head\s*>/i);
-  if (headEnd >= 0) {
-    return `${rewritten.slice(0, headEnd)}${ARTIFACT_STORAGE_SHIM}${rewritten.slice(headEnd)}`;
-  }
-
-  return `${ARTIFACT_STORAGE_SHIM}${rewritten}`;
 }
 
 /** Skills 产物库：管理 Skills 运行产物，支持查看/上传/下载/删除 —— 对接后端真实 API。 */
@@ -419,141 +347,3 @@ export default function SkillsArtifactsPage() {
   );
 }
 
-/** 产物预览弹窗：HTML 隔离渲染、图片展示、文本内联、二进制提示下载。 */
-function PreviewModal({
-  detail,
-  onClose,
-}: {
-  detail: SkillArtifactDetail;
-  onClose: () => void;
-}) {
-  const ct = detail.content_type || "";
-  const isHtml = /html/i.test(ct) || /\.html?$/i.test(detail.filename);
-  const [htmlUrl, setHtmlUrl] = useState<string | null>(null);
-  const [htmlError, setHtmlError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!isHtml) return;
-    let active = true;
-    let objectUrl: string | null = null;
-    setHtmlUrl(null);
-    setHtmlError(null);
-    getSkillArtifactBlob(detail.id)
-      .then(async (blob) => {
-        if (!active) return;
-        const source = await blob.text();
-        if (!active) return;
-        const htmlBlob = new Blob([prepareHtmlArtifact(source)], {
-          type: "text/html;charset=utf-8",
-        });
-        objectUrl = URL.createObjectURL(htmlBlob);
-        setHtmlUrl(objectUrl);
-      })
-      .catch(() => {
-        if (active) setHtmlError("HTML 载入失败，请下载完整文件查看。");
-      });
-    return () => {
-      active = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [detail.id, isHtml]);
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-6" onClick={onClose}>
-      <div
-        className={`flex w-full flex-col rounded-lg border border-border bg-background shadow-xl ${
-          isHtml ? "h-[90vh] max-h-[90vh] max-w-6xl" : "max-h-[85vh] max-w-3xl"
-        }`}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between border-b border-border px-5 py-3">
-          <div className="flex items-center gap-2.5">
-            <Eye className="h-4 w-4 text-muted-foreground" />
-            <span className="font-medium text-foreground">{detail.filename}</span>
-            <span className="text-caption text-muted-foreground">
-              {humanSize(detail.size_bytes)} · {ct || "未知类型"} · 生成耗时 {humanDuration(detail.generation_duration_ms)}
-            </span>
-          </div>
-          <button onClick={onClose} className="text-muted-foreground transition-colors hover:text-foreground">
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-        <div className={isHtml ? "min-h-0 flex-1 overflow-hidden" : "overflow-auto p-5"}>
-          {isHtml ? (
-            htmlError ? (
-              <div className="flex h-full min-h-[24rem] flex-col items-center justify-center gap-4 p-8 text-center text-muted-foreground">
-                <p>{htmlError}</p>
-                <Button onClick={() => downloadSkillArtifact(detail.id, detail.filename)}>
-                  <Download className="h-4 w-4" /> 下载完整 HTML
-                </Button>
-              </div>
-            ) : htmlUrl ? (
-              <div className="relative h-full min-h-[24rem] bg-white">
-                <iframe
-                  title={`${detail.filename} HTML 预览`}
-                  src={htmlUrl}
-                  sandbox="allow-scripts allow-forms allow-popups"
-                  referrerPolicy="no-referrer"
-                  className="h-full min-h-[24rem] w-full border-0"
-                />
-                <button
-                  type="button"
-                  // 不能直接 window.open(blob:…)：那样产物会以顶层文档跑在本站源上，
-                  // localStorage 里的 token、同源 fetch 全都对它开放。改成打开我们自己的
-                  // 壳页 /artifact-viewer.html，产物仍待在 sandbox iframe 里。
-                  onClick={() =>
-                    window.open(
-                      `/artifact-viewer.html?src=${encodeURIComponent(htmlUrl)}&name=${encodeURIComponent(detail.filename)}`,
-                      "_blank",
-                      "noopener,noreferrer",
-                    )
-                  }
-                  title="新窗口打开（沙箱隔离）"
-                  aria-label="新窗口打开"
-                  className="absolute right-3 top-3 rounded-md border border-slate-200 bg-white/95 p-2 text-slate-600 shadow-sm transition-colors hover:text-slate-950"
-                >
-                  <ExternalLink className="h-4 w-4" />
-                </button>
-              </div>
-            ) : (
-              <div className="flex h-full min-h-[24rem] items-center justify-center gap-2 text-muted-foreground">
-                <Loader2 className="h-5 w-5 animate-spin" /> 正在加载 HTML…
-              </div>
-            )
-          ) : detail.content !== undefined ? (
-            <>
-              <pre className="whitespace-pre-wrap break-words rounded-md bg-muted/50 p-4 font-mono text-small text-foreground">
-                {detail.content}
-              </pre>
-              {detail.truncated && (
-                <p className="mt-3 text-caption text-muted-foreground">
-                  内容已截断预览（仅前 {Math.round((detail.content?.length ?? 0) / 1024)} KB），完整内容请下载查看。
-                </p>
-              )}
-            </>
-          ) : detail.preview_url ? (
-            <div className="flex justify-center">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={detail.preview_url}
-                alt={detail.filename}
-                className="max-h-[70vh] max-w-full rounded-md object-contain"
-              />
-            </div>
-          ) : (
-            <div className="py-10 text-center text-muted-foreground">
-              该产物为二进制文件，无法直接预览，请点击「下载」查看完整内容。
-              <div className="mt-4">
-                <Button
-                  onClick={() => downloadSkillArtifact(detail.id, detail.filename)}
-                >
-                  <Download className="h-4 w-4" /> 下载
-                </Button>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}

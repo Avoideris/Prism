@@ -132,6 +132,13 @@ const PILL = "bg-[#EDEDED] dark:bg-[#1c1c1e]";
 const FIELD =
   "w-full rounded-lg border border-gray-500 bg-white px-3.5 py-2.5 text-[13px] text-gray-900 outline-none transition-colors focus:border-blue-600 focus:ring-1 focus:ring-blue-600 dark:bg-[#111113] dark:text-gray-100 dark:focus:border-blue-400 dark:focus:ring-blue-400";
 
+/** 必填校验失败的红边：往 FIELD 上追加，边框/焦点圈换成错误红。 */
+function cnField(base: string, hasError: string | undefined): string {
+  const err =
+    "border-red-500 focus:border-red-500 focus:ring-red-500 dark:border-red-500 dark:focus:border-red-500";
+  return hasError ? `${base} ${err}` : base;
+}
+
 /**
  * 品牌标记的取色。
  * 参照稿写死 `fill="rgb(84,84,84)"`，这里改走 `currentColor` + 两档色类 ——
@@ -163,6 +170,9 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  // 必填项逐字段提示：提交时才显示，输入即清除（与下方 error 横幅分工——
+  // error 是服务端返回的业务错误，fieldErrors 是本地必填校验）。
+  const [fieldErrors, setFieldErrors] = useState<{ username?: string; password?: string }>({});
 
   /** 登录盒子是否打开。关着时 hero 只有 CTA，参照稿的静止版式保持原样。 */
   const [boxOpen, setBoxOpen] = useState(false);
@@ -279,6 +289,12 @@ export default function LoginPage() {
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    // 必填校验前置：缺哪项就在哪个字段下方出红字，不让请求白跑一趟
+    const errs: { username?: string; password?: string } = {};
+    if (!username.trim()) errs.username = "请输入用户名";
+    if (!password.trim()) errs.password = "请输入密码";
+    setFieldErrors(errs);
+    if (Object.keys(errs).length > 0) return;
     setError("");
     setLoading(true);
     try {
@@ -478,11 +494,19 @@ export default function LoginPage() {
                   ref={userRef}
                   type="text"
                   value={username}
-                  onChange={(e) => setUsername(e.target.value)}
+                  onChange={(e) => {
+                    setUsername(e.target.value);
+                    // 输入即清除该字段的错误提示
+                    if (fieldErrors.username) setFieldErrors((p) => ({ ...p, username: undefined }));
+                  }}
                   autoComplete="username"
-                  required
-                  className={FIELD}
+                  className={cnField(FIELD, fieldErrors.username)}
                 />
+                {fieldErrors.username && (
+                  <p role="alert" className="text-[11.5px] font-medium text-red-600 dark:text-red-400">
+                    {fieldErrors.username}
+                  </p>
+                )}
               </div>
 
               <div className="space-y-1.5">
@@ -496,11 +520,18 @@ export default function LoginPage() {
                   id="landing-password"
                   type="password"
                   value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (fieldErrors.password) setFieldErrors((p) => ({ ...p, password: undefined }));
+                  }}
                   autoComplete="current-password"
-                  required
-                  className={FIELD}
+                  className={cnField(FIELD, fieldErrors.password)}
                 />
+                {fieldErrors.password && (
+                  <p role="alert" className="text-[11.5px] font-medium text-red-600 dark:text-red-400">
+                    {fieldErrors.password}
+                  </p>
+                )}
               </div>
 
               {error && (

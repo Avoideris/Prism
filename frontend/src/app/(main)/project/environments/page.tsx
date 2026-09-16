@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { Plus, Server, Trash2, Pencil, Loader2 } from "lucide-react";
-import { PageHeader, Button, Card, Modal, Input, Select, EmptyState } from "@/components/ui";
+import { PageHeader, Button, Card, Field, Modal, Input, Select, EmptyState } from "@/components/ui";
 import {
   useProjects,
   useEnvironments,
@@ -23,10 +23,12 @@ export default function EnvironmentsPage() {
   const [editing, setEditing] = useState<Environment | null>(null);
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState({ name: "", base_url: "", headers: "" });
+  const [formErrors, setFormErrors] = useState<{ name?: string; base_url?: string }>({});
 
   function openCreate() {
     setEditing(null);
     setForm({ name: "", base_url: "", headers: "" });
+    setFormErrors({});
     setOpen(true);
   }
 
@@ -37,11 +39,20 @@ export default function EnvironmentsPage() {
       base_url: env.base_url,
       headers: env.headers ?? "",
     });
+    setFormErrors({});
     setOpen(true);
   }
 
   async function handleSave() {
-    if (!activePid || !form.name.trim() || !form.base_url.trim()) return;
+    // 必填校验前置：缺哪项就在哪个字段下方出红字
+    const errs: { name?: string; base_url?: string } = {};
+    if (!form.name.trim()) errs.name = "请输入环境名称";
+    if (!form.base_url.trim()) errs.base_url = "请输入 Base URL";
+    setFormErrors(errs);
+    if (Object.keys(errs).length > 0 || !activePid) {
+      if (!activePid) alert("请先选择一个项目");
+      return;
+    }
     setSaving(true);
     try {
       if (editing) {
@@ -199,24 +210,30 @@ export default function EnvironmentsPage() {
             <label className="mb-1.5 block text-small text-muted-foreground">所属项目</label>
             <Input className="w-full" value={projects?.find((p) => p.id === activePid)?.name ?? ""} disabled />
           </div>
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">环境名称</label>
+          <Field label="环境名称" required error={formErrors.name}>
             <Input
               className="w-full"
               value={form.name}
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              error={!!formErrors.name}
+              onChange={(e) => {
+                setForm({ ...form, name: e.target.value });
+                if (formErrors.name) setFormErrors((p) => ({ ...p, name: undefined }));
+              }}
               placeholder="如：测试环境"
             />
-          </div>
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">Base URL</label>
+          </Field>
+          <Field label="Base URL" required error={formErrors.base_url}>
             <Input
               className="w-full font-mono"
               value={form.base_url}
-              onChange={(e) => setForm({ ...form, base_url: e.target.value })}
+              error={!!formErrors.base_url}
+              onChange={(e) => {
+                setForm({ ...form, base_url: e.target.value });
+                if (formErrors.base_url) setFormErrors((p) => ({ ...p, base_url: undefined }));
+              }}
               placeholder="http://test-api.example.com"
             />
-          </div>
+          </Field>
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">默认 Headers（可选，JSON）</label>
             <Input

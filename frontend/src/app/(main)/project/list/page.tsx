@@ -11,7 +11,7 @@ import {
   AlertTriangle,
   X,
 } from "lucide-react";
-import { PageHeader, Button, EmptyState, Modal, Input, Textarea } from "@/components/ui";
+import { PageHeader, Button, EmptyState, Modal, Input, Textarea, Field } from "@/components/ui";
 import { apiErrorMessage } from "@/lib/api";
 import {
   useProjects,
@@ -30,6 +30,8 @@ export default function ProjectListPage() {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<Project | null>(null);
   const [form, setForm] = useState({ name: "", description: "" });
+  // 必填项提示：提交时填、输入时清、打开弹框时重置
+  const [formErrors, setFormErrors] = useState<{ name?: string }>({});
   const [saving, setSaving] = useState(false);
   // 删除确认：impact 是后端查出来的"会被一起删掉什么"，null 表示还在统计
   const [pendingDelete, setPendingDelete] = useState<Project | null>(null);
@@ -45,17 +47,24 @@ export default function ProjectListPage() {
   function openCreate() {
     setEditing(null);
     setForm({ name: "", description: "" });
+    setFormErrors({});
     setOpen(true);
   }
 
   function openEdit(p: Project) {
     setEditing(p);
     setForm({ name: p.name, description: p.description ?? "" });
+    setFormErrors({});
     setOpen(true);
   }
 
   async function handleSave() {
-    if (!form.name.trim()) return;
+    // 必填校验前置：缺名称就在字段下方出红字（不再静默 return 让用户以为按钮坏了）
+    if (!form.name.trim()) {
+      setFormErrors({ name: "请输入项目名称" });
+      return;
+    }
+    setFormErrors({});
     setSaving(true);
     try {
       if (editing) {
@@ -291,17 +300,19 @@ export default function ProjectListPage() {
         }
       >
         <div className="space-y-4">
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">项目名称</label>
+          <Field label="项目名称" required error={formErrors.name}>
             <Input
               className="w-full"
               value={form.name}
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              error={!!formErrors.name}
+              onChange={(e) => {
+                setForm({ ...form, name: e.target.value });
+                if (formErrors.name) setFormErrors({});
+              }}
               placeholder="如：电商平台"
             />
-          </div>
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">项目描述</label>
+          </Field>
+          <Field label="项目描述">
             <Textarea
               className="w-full"
               rows={3}
@@ -309,7 +320,7 @@ export default function ProjectListPage() {
               onChange={(e) => setForm({ ...form, description: e.target.value })}
               placeholder="项目用途说明"
             />
-          </div>
+          </Field>
         </div>
       </Modal>
     </div>

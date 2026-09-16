@@ -13,7 +13,7 @@ import {
   Tooltip,
   ResponsiveContainer,
 } from "recharts";
-import { useDashboardStats, useRecentExecutions, useDashboardTrend } from "@/lib/hooks";
+import { useDashboardStats, useRecentExecutions, useDashboardTrend, usePerfSummary } from "@/lib/hooks";
 import { triggerLabel } from "@/lib/utils";
 import {
   PageHeader,
@@ -45,6 +45,7 @@ export default function DashboardPage() {
   const { data: stats, isLoading } = useDashboardStats();
   const { data: recent } = useRecentExecutions();
   const { data: trend } = useDashboardTrend(days);
+  const { data: perfRows } = usePerfSummary();
 
   const passRate = stats?.pass_rate ?? 0;
   const trendData = trend ?? [];
@@ -207,9 +208,59 @@ export default function DashboardPage() {
         </Card>
       </div>
 
+      {/* —— 性能压测摘要（PRD DB-05）：最近终态压测的关键指标 —— */}
+      {(perfRows ?? []).length > 0 && (
+        <div className="space-y-5">
+          <SectionLabel index="04" title="性能压测摘要" />
+          <div
+            data-surface="data"
+            className="overflow-x-auto rounded-lg border border-border bg-card text-card-foreground"
+          >
+            <table className="w-full text-body">
+              <thead>
+                <tr className="border-b border-border text-left text-caption font-medium tracking-[0.04em] text-muted-foreground">
+                  <th className="px-5 py-3.5 pr-4 font-medium">结果</th>
+                  <th className="py-3.5 pr-4 font-medium">TPS</th>
+                  <th className="py-3.5 pr-4 font-medium">平均响应</th>
+                  <th className="py-3.5 pr-4 font-medium">错误率</th>
+                  <th className="py-3.5 pr-4 font-medium">引擎</th>
+                  <th className="py-3.5 pr-4 font-medium">SLA</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(perfRows ?? []).map((r) => (
+                  <tr
+                    key={r.id}
+                    className="border-b border-border transition-colors last:border-0 hover:bg-muted/40"
+                  >
+                    <td className="px-5 py-3.5 pr-4">
+                      <StatusBadge status={r.status === "failed" ? "failed" : "passed"} />
+                      <span className="ml-2 text-caption text-muted-foreground">#{r.id}</span>
+                    </td>
+                    <td className="py-3.5 pr-4 tnum text-foreground">{r.tps}</td>
+                    <td className="py-3.5 pr-4 tnum text-muted-foreground">{r.avg_rt_ms}ms</td>
+                    <td className={"py-3.5 pr-4 tnum " + (r.error_rate > 0 ? "text-destructive" : "text-muted-foreground")}>
+                      {r.error_rate}%
+                    </td>
+                    <td className="py-3.5 pr-4 text-muted-foreground">{r.engine ?? "—"}</td>
+                    <td className="py-3.5 pr-4 text-caption text-muted-foreground">
+                      {r.sla_violations?.length ? (
+                        <span className="text-destructive">{r.sla_violations.join("；")}</span>
+                      ) : (
+                        r.status === "failed" ? "—" : "达标"
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {/* —— 最近执行：单层 data 面，行不带玻璃 —— */}
       <div className="space-y-5">
-        <SectionLabel index="04" title="最近执行" />
+        <SectionLabel index="05" title="最近执行" />
         <div
           data-surface="data"
           className="overflow-x-auto rounded-lg border border-border bg-card text-card-foreground"

@@ -23,6 +23,8 @@ import {
   updateCiTrigger,
   useCases,
   useCiTriggers,
+  usePerfGroups,
+  usePerfPlans,
   useProjects,
   useSuites,
 } from "@/lib/hooks";
@@ -36,9 +38,13 @@ export default function CiPage() {
   const { data: triggers, isLoading } = useCiTriggers(activeProject);
   const { data: cases } = useCases(activeProject);
   const { data: suites } = useSuites(activeProject);
+  const { data: perfPlans } = usePerfPlans(activeProject);
+  const perfPlanId = perfPlans?.[0]?.id ?? null;
+  const { data: perfGroups } = usePerfGroups(perfPlanId);
 
   const [open, setOpen] = useState(false);
-  const [form, setForm] = useState({ name: "", target_type: "case", target_id: 0 });
+  const [form, setForm] = useState({ name: "", target_type: "case", target_id: 0, callback_url: "" });
+  // perf 目标的下拉项（id→展示名）：plan/group 拼名
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState("");
   const [copied, setCopied] = useState<number | null>(null);
@@ -48,7 +54,14 @@ export default function CiPage() {
   const [origin, setOrigin] = useState("");
   useEffect(() => setOrigin(window.location.origin), []);
 
-  const targetOptions = form.target_type === "suite" ? suites ?? [] : cases ?? [];
+  const perfOptions = (perfGroups ?? []).map((g) => ({
+    id: g.id,
+    name: `${perfPlans?.find((p) => p.id === g.plan_id)?.name ?? "计划"} / ${g.name}（${
+      g.users
+    } 并发${g.stages.length > 0 ? ` · 阶梯${g.stages.length}段` : ""}）`,
+  }));
+  const targetOptions: { id: number; name: string }[] =
+    form.target_type === "suite" ? suites ?? [] : form.target_type === "perf" ? perfOptions : cases ?? [];
 
   /** 行内操作统一的失败出口：写不进去必须在页面上说话，不能只留一个 rejected promise。 */
   function fail(what: string, e: unknown) {
@@ -79,9 +92,12 @@ export default function CiPage() {
         name: form.name.trim(),
         target_type: form.target_type,
         target_id: form.target_id,
+        // 空串在后端归一成 null（= 不回调）；不传的话新建的触发器也没差别，
+        // 但显式给出去，页面上的表单和库里的值才是同一件事。
+        callback_url: form.callback_url.trim(),
       });
       setOpen(false);
-      setForm({ name: "", target_type: "case", target_id: 0 });
+      setForm({ name: "", target_type: "case", target_id: 0, callback_url: "" });
     } catch (e) {
       // 这里以前取的是 `(e as {detail}).detail`——拦截器早就把传输层错误归一成
       // `Error(人话)` 了，`detail` 一律 undefined，于是后端说什么都显示「创建失败」。
@@ -128,7 +144,7 @@ export default function CiPage() {
               : "inline-flex rounded px-2 py-0.5 text-small font-medium text-accent"
           }
         >
-          {r.target_type === "suite" ? "套件" : "用例"} #{r.target_id}
+          {r.target_type === "suite" ? "套件" : r.target_type === "perf" ? "压测" : "用例"} #{r.target_id}
         </span>
       ),
     },
@@ -156,6 +172,23 @@ export default function CiPage() {
           </button>
         </div>
       ),
+    },
+    {
+      key: "callback_url",
+      title: "状态回调",
+      render: (r) =>
+        r.callback_url ? (
+          // 回调是异步链，失败只写在接口响应的 data.callback 里；列表里至少要让用户
+          // 看见"这条触发器跑完会往外推"。悬停给完整地址（列里放不下长 URL）。
+          <code
+            title={r.callback_url}
+            className="block max-w-[16rem] truncate font-mono text-small text-muted-foreground"
+          >
+            {r.callback_url}
+          </code>
+        ) : (
+          <span className="text-small text-faint-foreground">不回调</span>
+        ),
     },
     {
       key: "enabled",
@@ -368,11 +401,12 @@ export default function CiPage() {
             >
               <option value="case">单个用例</option>
               <option value="suite">用例套件</option>
+              <option value="perf">性能压测</option>
             </Select>
           </div>
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">
-              选择{form.target_type === "suite" ? "套件" : "用例"}
+              选择{form.target_type === "suite" ? "套件" : form.target_type === "perf" ? "性能线程组" : "用例"}
             </label>
             <Select
               className="w-full"
@@ -386,6 +420,22 @@ export default function CiPage() {
                 </option>
               ))}
             </Select>
+          </div>
+          <div>
+            <label className="mb-1.5 block text-small text-muted-foreground">
+              状态回调地址（可选）
+            </label>
+            <Input
+              className="w-full"
+              value={form.callback_url}
+              onChange={(e) => setForm({ ...form, callback_url: e.target.value })}
+              placeholder="https://ci.example.com/hook"
+            />
+            <p className="mt-1.5 text-caption text-faint-foreground">
+              填了之后，执行完成平台会主动 POST 一份终态 JSON 到这个地址（含
+              status / record_id / 通过失败数 / 报告路径）。压测那种要跑几分钟的场景，
+              比让 CI 挂长连接等响应更稳。必须是 http / https 开头的完整地址。
+            </p>
           </div>
         </div>
       </Modal>
