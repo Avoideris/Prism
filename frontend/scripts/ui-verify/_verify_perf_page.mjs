@@ -142,7 +142,9 @@ const call = async (method, path, token, body) => {
 
     // ---------- ② 加压比持续时间长 → 当场告警 ----------
     console.log("\n== ② 加压跑不完的告警 ==");
-    const spawnInput = dlg.locator('input[type="number"]').first();
+    // 2026-09-08 起弹窗里有多个 number 输入（接口权重、目标 RPS），first() 会撞上
+    // 权重输入——"每秒启动"按它专属的 label 定位（grid 布局里 label 在 input 之前）。
+    const spawnInput = dlg.locator('div:has(> label:text-is("每秒启动")) >> input[type="number"]');
     await spawnInput.fill("1");
     await page.waitForTimeout(300);
     let text = (await dlg.innerText()).replace(/\s+/g, " ");
