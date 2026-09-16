@@ -8,7 +8,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.auth import get_current_user_dep
+from app.api.v1.auth import require_permission
 from app.core.exceptions import NotFoundError
 from app.database import get_db
 from app.models.system import User
@@ -30,7 +30,7 @@ class PageUpdate(BaseModel):
 @router.get("/pages")
 async def list_pages(
     project_id: int | None = None,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("case:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """页面列表（含元素数）。"""
@@ -57,7 +57,7 @@ async def list_pages(
 @router.post("/pages")
 async def create_page(
     data: PageIn,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("case:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """新建页面。"""
@@ -72,7 +72,7 @@ async def create_page(
 async def update_page(
     page_id: int,
     data: PageUpdate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("case:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """重命名页面。"""
@@ -87,7 +87,7 @@ async def update_page(
 @router.delete("/pages/{page_id}")
 async def delete_page(
     page_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("case:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """删除页面（级联删除其下元素）。"""
@@ -117,7 +117,7 @@ class ElementUpdate(BaseModel):
 @router.get("")
 async def list_elements(
     page_id: int | None = None,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("case:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """元素列表（按页面过滤）。"""
@@ -145,7 +145,7 @@ async def list_elements(
 @router.post("")
 async def create_element(
     data: ElementIn,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("case:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """新建元素。"""
@@ -163,7 +163,7 @@ async def create_element(
 async def update_element(
     element_id: int,
     data: ElementUpdate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("case:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """更新元素定位器（引用它的用例下次执行自动生效）。"""
@@ -189,7 +189,7 @@ async def update_element(
 @router.delete("/{element_id}")
 async def delete_element(
     element_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("case:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """删除元素。"""

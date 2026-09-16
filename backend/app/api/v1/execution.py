@@ -13,12 +13,16 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.auth import get_current_user_dep
+from app.api.v1.auth import require_permission
 from app.core.exceptions import NotFoundError
+from app.core.pagination import PageParams, page_params, page_payload, paginate
 from app.core.sse import SSE_HEADERS
 from app.database import get_db
 from app.models.execution import ExecutionRecord
 from app.models.system import User
+from app.schemas.common import PageOut
+from app.schemas.execution import ExecRecordOut
+from app.services import exec_queue
 from app.services.exec_engine import build_plan, create_record, run_execution
 from app.services.exec_stream import cleanup_bus, get_bus
 from app.services.html_report import purge_report as purge_html_report
@@ -38,46 +42,61 @@ class RunRequest(BaseModel):
     workers: int = Field(default=1, ge=1, le=16)
 
 
-@router.get("/records")
+@router.get("/records", response_model=PageOut[ExecRecordOut])
 async def list_records(
-    limit: int = 50,
-    _: User = Depends(get_current_user_dep),
+    params: PageParams = Depends(page_params),
+    _: User = Depends(require_permission("exec:view")),
     db: AsyncSession = Depends(get_db),
 ):
-    """执行记录列表。"""
-    result = await db.execute(
-        select(ExecutionRecord).order_by(ExecutionRecord.id.desc()).limit(limit)
-    )
-    records = result.scalars().all()
-    return {
-        "code": 200,
-        "message": "success",
-        "data": [
-            {
-                "id": r.id,
-                "name": r.name,
-                "target_type": r.target_type,
-                "status": r.status,
-                "total": r.total,
-                "passed": r.passed,
-                "failed": r.failed,
-                "skipped": r.skipped,
-                "duration_ms": r.duration_ms,
-                "triggered_by": r.triggered_by,
-                # HTML 报告（§3.14）：URL + 来源（xhtml=真 pytest-xhtml / builtin=平台自绘）
-                "report_html": r.report_html,
-                "report_html_kind": r.report_html_kind,
-                "created_at": r.created_at.isoformat() if r.created_at else None,
-            }
-            for r in records
+    """执行记录列表（分页，§1.12d）。
+
+    ## 为什么必须分页
+
+    `execution_records` 只增不减（§1.3 起它还是异步执行的持久化队列）。
+    原先这里是 ``limit: int = 50`` —— **无上限、无 `total`、参数名还是 `limit`**，
+    于是调用方无从知道"我看到的是不是全部"：`scripts/_clean_gate_records.py`
+    按 200 条找门禁造数、只拿到 50 条，却打印"复查：还剩 0 条"并以退出码 0 结束。
+    参数名不认识时 FastAPI 不报错，**静默忽略** —— 这正是本仓最忌讳的那种静默。
+
+    现在统一到 `core/pagination`：请求 `page` / `page_size`，响应带 `total` / `pages`，
+    "是不是还有下一页"由后端算好的 `pages` 说了算。
+
+    ## 排序与 tiebreaker
+
+    `id DESC`。这张表**不需要** `created_at` 那个 tiebreaker：主键单调递增，
+    本身就是全序（与审计表不同 —— 那边同一秒多行，不补 `id` 会翻页重复/漏行）。
+    """
+    stmt = select(ExecutionRecord).order_by(ExecutionRecord.id.desc())
+    rows, total = await paginate(db, stmt, params)
+    return page_payload(
+        [
+            ExecRecordOut(
+                id=r.id,
+                name=r.name,
+                target_type=r.target_type,
+                status=r.status,
+                total=r.total,
+                passed=r.passed,
+                failed=r.failed,
+                skipped=r.skipped,
+                duration_ms=r.duration_ms,
+                triggered_by=r.triggered_by,
+                attempts=r.attempts or 0,
+                report_html=r.report_html,
+                report_html_kind=r.report_html_kind,
+                created_at=r.created_at.isoformat() if r.created_at else None,
+            )
+            for r in rows
         ],
-    }
+        total,
+        params,
+    )
 
 
 @router.get("/records/{record_id}")
 async def get_record_detail(
     record_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("exec:view")),
     db: AsyncSession = Depends(get_db),
 ):
     """执行记录详情（含每条用例结果）。"""
@@ -114,6 +133,12 @@ async def get_record_detail(
             "report_html": r.report_html,
             "report_html_kind": r.report_html_kind,
             "notes": notes,
+            # 队列信息（§1.3）。error 必须给出来：基础设施失败（建计划就炸了）时
+            # finalize 根本没跑，notes 是空的——详情页只靠 notes 会显示成"什么都没有"，
+            # 而真正的原因（进程重启/连库失败）只在 error 里。
+            "attempts": r.attempts or 0,
+            "workers": r.workers or 1,
+            "error": r.error,
             "results": detail,
         },
     }
@@ -122,7 +147,7 @@ async def get_record_detail(
 @router.post("/run")
 async def run_tests(
     payload: RunRequest,
-    current: User = Depends(get_current_user_dep),
+    current: User = Depends(require_permission("exec:run")),
     db: AsyncSession = Depends(get_db),
 ):
     """真实执行用例或套件，回写执行记录。
@@ -153,71 +178,25 @@ async def run_tests(
     return {"code": 200, "message": "执行完成", "data": data}
 
 
-async def _run_in_background(
-    record_id: int,
-    plan_args: dict,
-    name: str,
-    workers: int,
-    user_id: int,
-) -> None:
-    """在后台把一次执行跑完。**必须自己开会话**：请求那个会话随响应一起关了。
-
-    计划在这里重建而不是从请求里带过来：ExecPlan 里挂着从请求会话查出来的 ORM 对象，
-    会话一关它们就是过期实例，后台再读属性会抛 DetachedInstanceError。重建一次的代价
-    远小于让这条路径偶发炸在半途。
-
-    ``except`` 那一段是 SSE 不会永远挂着的**唯一**防线：``finalize`` 是发 done 事件的
-    地方，跑不到它的话总线永远收不到终止帧，前端的日志面板就一直转圈。所以异常必须
-    自己把记录落成 error 再补一帧 done。
-    """
-    from app.database import async_session_maker
-
-    async with async_session_maker() as db:
-        try:
-            plan = await build_plan(db, **plan_args)
-            record = await db.get(ExecutionRecord, record_id)
-            await run_execution(
-                db,
-                plan=plan,
-                name=name,
-                triggered_by="manual",
-                record=record,
-                workers=workers,
-                user_id=user_id,
-            )
-            await db.commit()
-        except Exception as exc:  # noqa: BLE001
-            await db.rollback()
-            record = await db.get(ExecutionRecord, record_id)
-            if record is not None:
-                record.status = "error"
-                record.notes = json.dumps([f"执行未能启动或中途异常：{exc}"], ensure_ascii=False)
-                await db.commit()
-            get_bus(record_id).complete(
-                {
-                    "ts": time.time(),
-                    "event": "done",
-                    "record_id": record_id,
-                    "status": "error",
-                    "error": str(exc),
-                }
-            )
-            # flush=True：stdout 重定向到文件时是块缓冲，不 flush 运维看不到这行
-            print(f"[warn] async execution {record_id} failed: {exc}", flush=True)
-
-
 @router.post("/run-async")
 async def run_tests_async(
     payload: RunRequest,
-    current: User = Depends(get_current_user_dep),
+    current: User = Depends(require_permission("exec:run")),
     db: AsyncSession = Depends(get_db),
 ):
-    """建好执行记录就立刻返回 record_id，执行本身丢到后台跑。
+    """建好执行记录就立刻返回 record_id，执行本身交给**持久化队列**（§1.3）。
 
     **为什么需要这个端点**：`POST /run` 是同步的，要等整场执行跑完才返回 record_id ——
     等前端拿到 id 时活已经干完了，此时再连 `/records/{id}/stream` 只能看到一帧 done。
     这就是实时日志面板一直接不上的原因（前端那边留着「不再打开会无限等待的 SSE 日志」
     的注释）。
+
+    **为什么是队列而不是 `asyncio.create_task`**：后者是单进程内存态——进程一重启，
+    任务连同"还没跑的任务"一起消失，记录永远停在 running、SSE 面板一直转圈、通知永远
+    不发。现在任务落库（`status=queued` + `plan_args` + `workers` + `run_user_id`），
+    由 `services/exec_queue` 的常驻消费循环认领，进程重启后由启动恢复重新排队。
+    入队在这里、认领在别处，是"任务不再依赖进程内存"的全部含义——所以这里**不**再
+    `create_task`。
 
     `POST /run` 原样保留：CI 触发与「等结果再展示」的调用方都还依赖它的同步语义，
     这里不去改它的行为。
@@ -231,10 +210,13 @@ async def run_tests_async(
     # 而不是回一个 record_id 让用户去日志面板里等一个必然失败的结果。
     plan = await build_plan(db, **plan_args)
     name = payload.name or f"执行 {len(plan.items)} 个用例"
-    record = await create_record(db, plan, name=name, triggered_by="manual")
+    record = await create_record(db, plan, name=name, triggered_by="manual", status="queued")
+    await exec_queue.enqueue(
+        db, record, plan_args=plan_args, workers=payload.workers, user_id=current.id
+    )
     await db.commit()
 
-    # 先把 started 事件放进总线，客户端稍后才连也能从历史里补看开头。
+    # 先把 accepted 事件放进总线，客户端稍后才连也能从历史里补看开头。
     get_bus(record.id).publish(
         {
             "ts": time.time(),
@@ -244,14 +226,15 @@ async def run_tests_async(
         }
     )
 
-    asyncio.create_task(
-        _run_in_background(record.id, plan_args, name, payload.workers, current.id)
-    )
+    if not exec_queue.queue_enabled():
+        # 队列关掉时的退路：任务已经落库（status=queued），但没有消费循环去领它，
+        # 只能就地起后台任务，否则这条记录会永远停在 queued（前端 SSE 一直等）。
+        asyncio.create_task(exec_queue.run_detached(record.id))
 
     return {
         "code": 200,
-        "message": "已开始执行",
-        "data": {"record_id": record.id, "total": len(plan.items), "status": "running"},
+        "message": "已进入执行队列",
+        "data": {"record_id": record.id, "total": len(plan.items), "status": "queued"},
     }
 
 
@@ -282,7 +265,7 @@ async def _stream_record_events(record_id: int, bus):
 @router.get("/records/{record_id}/stream")
 async def stream_record(
     record_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("exec:view")),
     db: AsyncSession = Depends(get_db),
 ):
     """执行记录实时日志流（SSE）——逐条进度 + 完成事件。
@@ -340,7 +323,7 @@ async def stream_record(
 @router.delete("/records/{record_id}")
 async def delete_record(
     record_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("exec:run")),
     db: AsyncSession = Depends(get_db),
 ):
     """删除执行记录。"""

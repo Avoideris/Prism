@@ -6,12 +6,13 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.auth import get_current_user_dep
-from app.core.exceptions import NotFoundError
+from app.api.v1.auth import require_permission
+from app.core.exceptions import BadRequestError, NotFoundError
 from app.database import get_db
 from app.models.execution import NotifyConfig
 from app.models.system import User
 from app.services.notify import send_email, send_webhook
+from app.services.notify_rules import PLACEHOLDERS, WHEN_LABEL, WHEN_VALUES, validate_rules
 
 router = APIRouter(prefix="/notify", tags=["通知配置"])
 
@@ -50,10 +51,43 @@ def _to_out(n: NotifyConfig) -> dict:
     }
 
 
+def _check_rules(config: dict) -> None:
+    """规则/模板的写入校验。
+
+    规则（`when` / `min_pass_rate`）与模板（`template_success` / `template_failure`）
+    都住在 `config` 这个自由 JSON 里，**没有列也没有 schema 兜着**——所以校验只能
+    显式做。必须做：`parse_rules` 读的时候是容错的（错字静默退回默认），
+    不在这儿拦的话，"仅失败时通知"写错一个字母就变成"每次都通知"，页面上毫无痕迹。
+    """
+    err = validate_rules(config)
+    if err:
+        raise BadRequestError(err)
+
+
+@router.get("/meta")
+async def notify_meta(
+    _: User = Depends(require_permission("notify:manage")),
+):
+    """规则/模板的可选值与占位符。
+
+    前端据此渲染下拉项与占位符提示，**别在前端再抄一份词表**——抄出去的那份会在
+    后端加占位符时变成假话（提示里没有、但实际可用；或反过来，提示里有、后端不认）。
+    """
+    return {
+        "code": 200,
+        "message": "success",
+        "data": {
+            "when_values": list(WHEN_VALUES),
+            "when_labels": dict(WHEN_LABEL),
+            "placeholders": dict(PLACEHOLDERS),
+        },
+    }
+
+
 @router.get("")
 async def list_notify(
     project_id: int | None = None,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("notify:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """通知配置列表（密码/密钥已脱敏）。"""
@@ -71,7 +105,7 @@ async def list_notify(
 @router.post("")
 async def create_notify(
     data: NotifyIn,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("notify:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """新增通知配置。"""
@@ -92,7 +126,7 @@ async def create_notify(
 async def update_notify(
     notify_id: int,
     data: NotifyUpdate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("notify:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """更新通知配置。config 传入时整体覆盖（保留原密码若新值为空）。"""
@@ -116,6 +150,9 @@ async def update_notify(
         for key in ("password", "secret"):
             if not data.config.get(key) and old.get(key):
                 merged[key] = old[key]
+        # 校验**合并后**的 config，不是这一包 delta：规则是整体的（`when` 可能这次
+        # 没传、沿用库里的），只验 delta 会放过"库里存着坏值、这次没碰它"的行。
+        _check_rules(merged)
         n.config = json.dumps(merged, ensure_ascii=False)
 
     await db.flush()
@@ -126,7 +163,7 @@ async def update_notify(
 @router.delete("/{notify_id}")
 async def delete_notify(
     notify_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("notify:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """删除通知配置。"""
@@ -146,7 +183,7 @@ class TestSendIn(BaseModel):
 async def test_send(
     notify_id: int,
     payload: TestSendIn,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("notify:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """测试发送通知。"""

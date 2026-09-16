@@ -4,7 +4,7 @@ from pydantic import BaseModel
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.auth import get_current_user_dep
+from app.api.v1.auth import require_permission
 from app.core.exceptions import BadRequestError, NotFoundError
 from app.database import get_db
 from app.models.system import User
@@ -56,7 +56,7 @@ def _pick_rows(payload: "SuiteItemsIn") -> list[tuple[int, int]]:
 @router.get("")
 async def list_suites(
     project_id: int | None = None,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("suite:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """套件列表（含用例数）。"""
@@ -87,7 +87,7 @@ async def list_suites(
 @router.post("")
 async def create_suite(
     data: SuiteIn,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("suite:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """新建套件。"""
@@ -106,7 +106,7 @@ async def create_suite(
 async def update_suite(
     suite_id: int,
     data: SuiteUpdate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("suite:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """更新套件。"""
@@ -122,7 +122,7 @@ async def update_suite(
 @router.delete("/{suite_id}")
 async def delete_suite(
     suite_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("suite:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """删除套件（级联删除套件项）。"""
@@ -136,7 +136,7 @@ async def delete_suite(
 @router.get("/{suite_id}/cases")
 async def list_suite_cases(
     suite_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("suite:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """套件内用例（按 order_no 排序，含用例信息）。"""
@@ -178,7 +178,7 @@ async def list_suite_cases(
 async def set_suite_cases(
     suite_id: int,
     payload: SuiteItemsIn,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("suite:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """整体设置套件内用例（覆盖式，按数组顺序）。"""

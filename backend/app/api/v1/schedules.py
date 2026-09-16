@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.auth import get_current_user_dep
+from app.api.v1.auth import require_permission
 from app.core.exceptions import BadRequestError, NotFoundError
 from app.database import get_db
 from app.models.execution import ScheduleTask
@@ -32,7 +32,7 @@ from app.services.scheduler import (
 
 router = APIRouter(prefix="/schedules", tags=["定时任务"])
 
-TARGET_TYPES = ("cases", "suite")
+TARGET_TYPES = ("cases", "suite", "perf")
 
 
 class ScheduleIn(BaseModel):
@@ -46,6 +46,8 @@ class ScheduleIn(BaseModel):
     target_type: str = "cases"
     case_ids: list[int] = []
     suite_id: int | None = None
+    # 定时压测的目标线程组（target_type="perf" 时生效）
+    perf_group_id: int | None = None
     env_id: int | None = None
     browsers: list[str] = ["none"]
     workers: int = 1
@@ -70,6 +72,7 @@ class ScheduleUpdate(BaseModel):
     target_type: str | None = None
     case_ids: list[int] | None = None
     suite_id: int | None = None
+    perf_group_id: int | None = None
     env_id: int | None = None
     browsers: list[str] | None = None
     workers: int | None = None
@@ -83,9 +86,9 @@ def _check_mode(value: str) -> str:
 
 
 def _check_target_type(value: str) -> str:
-    """`target_type` 只认 cases / suite。
+    """`target_type` 只认 cases / suite / perf。
 
-    调度器是 `if target_type == "suite": … else: 按用例跑`，写错值不会报错、会静默落到
+    调度器按 target_type 分支，写错值不会报错、会静默落到
     用例分支，拿着空 case_ids 建出一份空计划——页面上看着是"跑了但零用例"。
     """
     if value not in TARGET_TYPES:
@@ -134,11 +137,15 @@ def _check_minutes(min_minutes: int, max_minutes: int) -> tuple[int, int]:
     return min_minutes, max_minutes
 
 
-def _check_target(target_type: str, case_ids: list[int], suite_id: int | None) -> None:
+def _check_target(target_type: str, case_ids: list[int], suite_id: int | None,
+                  perf_group_id: int | None = None) -> None:
     """目标非空校验：空目标建出来的是一份零用例计划，跑完还报 passed。"""
     if target_type == "suite":
         if not suite_id:
             raise BadRequestError("按套件执行时必须选择一个测试套件")
+    elif target_type == "perf":
+        if not perf_group_id:
+            raise BadRequestError("定时压测时必须选择一个性能线程组")
     elif not case_ids:
         raise BadRequestError("按用例执行时至少选择一个测试用例")
 
@@ -161,6 +168,7 @@ def _dump(t: ScheduleTask) -> dict:
         "target_type": t.target_type,
         "case_ids": case_ids,
         "suite_id": t.suite_id,
+        "perf_group_id": t.perf_group_id,
         "env_id": t.env_id,
         "browsers": parse_browsers(t.browsers),
         "workers": t.workers,
@@ -178,7 +186,7 @@ def _dump(t: ScheduleTask) -> dict:
 @router.get("")
 async def list_schedules(
     project_id: int | None = None,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("exec:view")),
     db: AsyncSession = Depends(get_db),
 ):
     """定时任务列表。"""
@@ -196,7 +204,7 @@ async def list_schedules(
 @router.post("")
 async def create_schedule(
     data: ScheduleIn,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("exec:run")),
     db: AsyncSession = Depends(get_db),
 ):
     """创建定时任务。"""
@@ -205,7 +213,7 @@ async def create_schedule(
         raise BadRequestError("任务名称不能为空")
     mode = _check_mode(data.mode)
     target_type = _check_target_type(data.target_type)
-    _check_target(target_type, data.case_ids, data.suite_id)
+    _check_target(target_type, data.case_ids, data.suite_id, data.perf_group_id)
     min_minutes, max_minutes = _check_minutes(data.min_minutes, data.max_minutes)
     if data.jitter_max_minutes < 0:
         raise BadRequestError("随机浮动分钟数不能为负")
@@ -221,6 +229,7 @@ async def create_schedule(
         target_type=target_type,
         case_ids=json.dumps(data.case_ids),
         suite_id=data.suite_id,
+        perf_group_id=data.perf_group_id,
         env_id=data.env_id,
         browsers=_check_browsers(data.browsers),
         workers=max(1, min(int(data.workers), 16)),
@@ -239,7 +248,7 @@ async def create_schedule(
 async def update_schedule(
     task_id: int,
     data: ScheduleUpdate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("exec:run")),
     db: AsyncSession = Depends(get_db),
 ):
     """局部更新定时任务（改配置 / 启停）。"""
@@ -276,6 +285,8 @@ async def update_schedule(
     # 行内那个启停开关只发 {"enabled": ...}，不在 fields_set 里，依旧不受影响。
     if "suite_id" in data.model_fields_set:
         t.suite_id = data.suite_id
+    if "perf_group_id" in data.model_fields_set:
+        t.perf_group_id = data.perf_group_id
     if "env_id" in data.model_fields_set:
         t.env_id = data.env_id
     if data.browsers is not None:
@@ -289,7 +300,7 @@ async def update_schedule(
         current_case_ids = json.loads(t.case_ids or "[]")
     except (TypeError, ValueError):
         current_case_ids = []
-    _check_target(t.target_type, current_case_ids, t.suite_id)
+    _check_target(t.target_type, current_case_ids, t.suite_id, t.perf_group_id)
 
     # 改了调度参数就得重排下一次：不重排的话把「每 30~60 分钟」改成「每天 02:00」后，
     # 那个按旧口径算出来的 next_run_at 还挂在半小时后，用户会看到它照旧那时候跑。
@@ -308,7 +319,7 @@ async def update_schedule(
 @router.delete("/{task_id}")
 async def delete_schedule(
     task_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("exec:run")),
     db: AsyncSession = Depends(get_db),
 ):
     """删除定时任务。执行记录不跟着删（`last_record_id` 刻意没建外键）。"""
@@ -322,7 +333,7 @@ async def delete_schedule(
 @router.post("/{task_id}/run-now")
 async def run_schedule_now(
     task_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("exec:run")),
     db: AsyncSession = Depends(get_db),
 ):
     """立刻按当前配置跑一遍（多浏览器则串行跑多遍），走与定时触发完全相同的路径。

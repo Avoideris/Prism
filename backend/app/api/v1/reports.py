@@ -18,11 +18,14 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.auth import get_current_user_dep
+from app.api.v1.auth import require_permission
 from app.core.exceptions import BadRequestError, NotFoundError
+from app.core.pagination import PageParams, page_params, page_payload, paginate
 from app.database import get_db
 from app.models.execution import ExecutionRecord, TestReport
 from app.models.system import User
+from app.schemas.common import PageOut
+from app.schemas.execution import ReportOut
 from app.services.allure import build_allure_report, purge_generated_report
 from app.services.native_report import build_native_report, purge_native_report
 from app.services.report_package import (
@@ -92,24 +95,28 @@ def _build_summary(record: ExecutionRecord) -> dict:
     }
 
 
-@router.get("")
+@router.get("", response_model=PageOut[ReportOut])
 async def list_reports(
-    limit: int = 50,
-    _: User = Depends(get_current_user_dep),
+    params: PageParams = Depends(page_params),
+    _: User = Depends(require_permission("exec:view")),
     db: AsyncSession = Depends(get_db),
 ):
-    """报告列表。"""
-    result = await db.execute(
-        select(TestReport).order_by(TestReport.id.desc()).limit(limit)
-    )
-    reports = result.scalars().all()
+    """报告列表（分页，§1.12d）。
+
+    `test_reports` 只增不减（每跑一次执行就可能多一条），原先这里是
+    ``limit: int = 50`` —— 无上限、无 `total`，前端拿 50 条就以为全部，
+    第 51 条之后的报告**在界面上永远不存在**。现在统一到 `core/pagination`。
+    """
+    stmt = select(TestReport).order_by(TestReport.id.desc())
+    reports, total = await paginate(db, stmt, params)
 
     # 记录还在不在，要如实告诉前端。删记录时会把它的报告行与磁盘产物一起清掉
     # （execution.delete_record），所以正常情况下这里全是 True；但历史上删记录**没有**
     # 清报告行（SQLite 的外键约束是关的，ondelete=CASCADE 从未触发），库里存量的
     # 孤儿报告的 report_path 指向早被删掉的目录——点开就是 404。
-    # 只查本页出现的 record_id，比让前端拿 /execution/records 比对可靠：那个接口默认
-    # 只回最近 50 条，前端会把"老但仍在"的记录误判成已删。
+    # 只查**本页**出现的 record_id，而不是让前端拿 /execution/records 自己比对：
+    # 那种比对要求"报告那一页"与"记录那一页"恰好覆盖同一批 id，而两张表的分页
+    # 边界本就不同（报告可能多于记录、也可能少），必然出现"老但仍在"的记录被判已删。
     record_ids = {r.record_id for r in reports}
     alive: set[int] = set()
     if record_ids:
@@ -127,29 +134,29 @@ async def list_reports(
     for r in reports:
         summary = _parse_summary(r.summary)
         out.append(
-            {
-                "id": r.id,
-                "record_id": r.record_id,
-                "record_exists": r.record_id in alive,
-                "report_type": r.report_type,
-                "report_path": r.report_path,
-                "name": summary.get("name"),
-                "status": summary.get("status"),
-                "total": summary.get("total", 0),
-                "passed": summary.get("passed", 0),
-                "failed": summary.get("failed", 0),
-                "pass_rate": summary.get("pass_rate", 0),
-                "duration_ms": summary.get("duration_ms", 0),
-                "created_at": r.created_at.isoformat() if r.created_at else None,
-            }
+            ReportOut(
+                id=r.id,
+                record_id=r.record_id,
+                record_exists=r.record_id in alive,
+                report_type=r.report_type,
+                report_path=r.report_path,
+                name=summary.get("name"),
+                status=summary.get("status"),
+                total=summary.get("total", 0),
+                passed=summary.get("passed", 0),
+                failed=summary.get("failed", 0),
+                pass_rate=summary.get("pass_rate", 0),
+                duration_ms=summary.get("duration_ms", 0),
+                created_at=r.created_at.isoformat() if r.created_at else None,
+            )
         )
-    return {"code": 200, "message": "success", "data": out}
+    return page_payload(out, total, params)
 
 
 @router.post("/generate")
 async def generate_report(
     payload: GenerateIn,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("exec:run")),
     db: AsyncSession = Depends(get_db),
 ):
     """为指定执行记录生成报告。
@@ -214,7 +221,7 @@ async def generate_report(
 @router.get("/{report_id}")
 async def get_report(
     report_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("exec:view")),
     db: AsyncSession = Depends(get_db),
 ):
     """报告详情。"""
@@ -284,7 +291,7 @@ def _artifact_path(report: TestReport, *, allow_dir: bool = False) -> str:
 @router.get("/{report_id}/download")
 async def download_report(
     report_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("exec:view")),
     db: AsyncSession = Depends(get_db),
 ):
     """下载报告本体（§3.14 报告生命周期：能打开，也要能拿走）。
@@ -330,7 +337,7 @@ async def download_report(
 @router.get("/{report_id}/package")
 async def package_report(
     report_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("exec:view")),
     db: AsyncSession = Depends(get_db),
 ):
     """打包下载：zip = 报告产物 + 摘要 + 说明，**截图一并本地化**。
@@ -378,7 +385,7 @@ async def package_report(
 @router.delete("/{report_id}")
 async def delete_report(
     report_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("exec:run")),
     db: AsyncSession = Depends(get_db),
 ):
     """删除报告，并清掉**为这条报告生成**的磁盘产物（否则 allure/html 目录成孤儿）。
@@ -425,7 +432,7 @@ async def delete_report(
 @router.post("/allure")
 async def generate_allure(
     payload: GenerateIn,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("exec:run")),
     db: AsyncSession = Depends(get_db),
 ):
     """为执行记录生成 Allure 报告。

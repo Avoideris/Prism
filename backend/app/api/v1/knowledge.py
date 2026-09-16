@@ -10,11 +10,11 @@ import os
 import secrets
 
 from fastapi import APIRouter, Depends, File, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.auth import get_current_user_dep
+from app.api.v1.auth import require_permission
 from app.config import settings
 from app.core.exceptions import BadRequestError, NotFoundError
 from app.core.paths import safe_filename, safe_join
@@ -23,6 +23,7 @@ from app.database import get_db
 from app.models.ai import KBChunk, KBDocument, KnowledgeBase
 from app.models.system import User
 from app.services.embedding import EmbeddingError, chunk_text, embed_batch
+from app.services.rerank import resolve_rerank_provider
 from app.services.knowledge import (
     index_groups,
     kb_index_health,
@@ -67,7 +68,7 @@ async def _validate_provider(db: AsyncSession, kb: KnowledgeBase) -> str:
 
 @router.get("/bases")
 async def list_bases(
-    _: User = Depends(get_current_user_dep), db: AsyncSession = Depends(get_db)
+    _: User = Depends(require_permission("kb:manage")), db: AsyncSession = Depends(get_db)
 ):
     """知识库列表（含文档数、切片数、向量化来源与索引健康度）。"""
     result = await db.execute(select(KnowledgeBase).order_by(KnowledgeBase.id.desc()))
@@ -102,7 +103,7 @@ async def list_bases(
 @router.post("/bases")
 async def create_base(
     payload: KBCreate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("kb:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     kb = KnowledgeBase(
@@ -127,7 +128,7 @@ async def create_base(
 async def update_base(
     kb_id: int,
     payload: KBUpdate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("kb:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """编辑知识库（§7.2 要求可编辑）。改了向量化通道会回 needs_revectorize=true。"""
@@ -161,7 +162,7 @@ async def update_base(
 @router.delete("/bases/{kb_id}")
 async def delete_base(
     kb_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("kb:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     kb = await db.get(KnowledgeBase, kb_id)
@@ -179,7 +180,7 @@ async def delete_base(
 @router.post("/bases/{kb_id}/revectorize")
 async def revectorize(
     kb_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("kb:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """用当前向量化通道重算整库向量（换模型后的唯一补救手段）。
@@ -203,7 +204,7 @@ async def revectorize(
 @router.get("/bases/{kb_id}/documents")
 async def list_documents(
     kb_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("kb:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     result = await db.execute(
@@ -230,7 +231,7 @@ async def list_documents(
 async def upload_document(
     kb_id: int,
     file: UploadFile = File(...),
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("kb:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """上传文档 → 保存 → 切片 → 向量化 → 入库。"""
@@ -324,7 +325,7 @@ async def upload_document(
 @router.delete("/documents/{doc_id}")
 async def delete_document(
     doc_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("kb:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     doc = await db.get(KBDocument, doc_id)
@@ -339,18 +340,29 @@ async def delete_document(
 class SearchIn(BaseModel):
     query: str
     top_k: int = 5
+    # semantic=纯语义（余弦）；fulltext=纯 BM25（不依赖向量通道）；hybrid=双路召回 + RRF 融合
+    mode: str = "hybrid"
+    min_score: float = Field(default=0.0, ge=0, le=1)  # 只作用于余弦；BM25 无量纲不适用
 
 
 @router.post("/bases/{kb_id}/search")
 async def search(
     kb_id: int,
     payload: SearchIn,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("kb:manage")),
     db: AsyncSession = Depends(get_db),
 ):
-    """语义检索：对查询向量化，与库内切片算余弦相似度，返回 top_k。"""
+    """知识库检索：semantic / fulltext / hybrid 三模式，默认混合（双路召回 + RRF 融合）。"""
     try:
-        res = await search_kb(db, kb_id, payload.query, top_k=payload.top_k)
+        res = await search_kb(
+            db,
+            kb_id,
+            payload.query,
+            top_k=payload.top_k,
+            min_score=payload.min_score,
+            mode=payload.mode,
+            rerank_provider=resolve_rerank_provider(),
+        )
     except EmbeddingError as exc:
         # 维度不一致/远端不可用都在这里收口：回 400 带可读原因，
         # 不能回 200 + 空数组 —— 那会被当成"知识库里没这内容"。
@@ -365,5 +377,8 @@ async def search(
             "scanned": res.scanned,
             "stale_count": res.stale_count,
             "warning": res.warning,
+            "mode": res.mode,
+            "kb_name": res.kb_name,
+            "rerank_applied": res.rerank_applied,
         },
     }

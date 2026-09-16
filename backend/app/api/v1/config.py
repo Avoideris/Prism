@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.auth import get_current_user_dep
+from app.api.v1.auth import require_permission
 from app.core.crypto import decrypt, encrypt
 from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.database import get_db
@@ -33,7 +33,7 @@ router = APIRouter(prefix="/config", tags=["项目配置"])
 
 
 @router.get("/db-dialects")
-async def list_db_dialects(_: User = Depends(get_current_user_dep)):
+async def list_db_dialects(_: User = Depends(require_permission("db:manage"))):
     """返回支持的数据库方言列表（供前端下拉渲染）。
 
     kingdata 已按基线脚注合并到人大金仓 kingbase，不再作为独立方言暴露。
@@ -56,7 +56,7 @@ async def list_db_dialects(_: User = Depends(get_current_user_dep)):
 async def list_variables(
     project_id: int | None = None,
     scope: str | None = None,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("project:read")),
     db: AsyncSession = Depends(get_db),
 ):
     """变量列表，可按项目与类型过滤。"""
@@ -72,7 +72,7 @@ async def list_variables(
 @router.post("/variables", response_model=VariableOut)
 async def create_variable(
     data: VariableCreate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("project:write")),
     db: AsyncSession = Depends(get_db),
 ):
     """新建变量。"""
@@ -87,7 +87,7 @@ async def create_variable(
 async def update_variable(
     var_id: int,
     data: VariableUpdate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("project:write")),
     db: AsyncSession = Depends(get_db),
 ):
     """更新变量。"""
@@ -104,7 +104,7 @@ async def update_variable(
 @router.delete("/variables/{var_id}")
 async def delete_variable(
     var_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("project:write")),
     db: AsyncSession = Depends(get_db),
 ):
     """删除变量。"""
@@ -192,7 +192,7 @@ async def _dataset_url(db: AsyncSession, db_conn_id: int | None) -> str:
 @router.get("/param-datasets", response_model=list[ParamDatasetListItem])
 async def list_param_datasets(
     project_id: int | None = None,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("project:read")),
     db: AsyncSession = Depends(get_db),
 ):
     """参数化数据集列表。只回列名与行数，行数据在详情接口取。"""
@@ -206,7 +206,7 @@ async def list_param_datasets(
 @router.get("/param-datasets/{ds_id}", response_model=ParamDatasetOut)
 async def get_param_dataset(
     ds_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("project:read")),
     db: AsyncSession = Depends(get_db),
 ):
     """数据集详情（含列与全部行）。"""
@@ -219,7 +219,7 @@ async def get_param_dataset(
 @router.post("/param-datasets", response_model=ParamDatasetOut)
 async def create_param_dataset(
     data: ParamDatasetCreate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("project:write")),
     db: AsyncSession = Depends(get_db),
 ):
     """新建数据集。列名合法性与项目内名称唯一性在此校验。"""
@@ -253,7 +253,7 @@ async def create_param_dataset(
 async def update_param_dataset(
     ds_id: int,
     data: ParamDatasetUpdate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("project:write")),
     db: AsyncSession = Depends(get_db),
 ):
     """更新数据集。columns/rows 一起归一化后落库（新行在此拿到行 id）。"""
@@ -290,7 +290,7 @@ async def update_param_dataset(
 @router.delete("/param-datasets/{ds_id}")
 async def delete_param_dataset(
     ds_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("project:write")),
     db: AsyncSession = Depends(get_db),
 ):
     """删除数据集。仍被用例绑定时拒绝并列出用例名——静默删会让那些用例下次执行整体跳过。"""
@@ -313,7 +313,7 @@ async def delete_param_dataset(
 @router.post("/param-datasets/parse")
 async def parse_param_data(
     data: ParamParseIn,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("project:write")),
 ):
     """CSV / JSON 文本 → 列 + 行预览。只解析不落库，用户确认后再走 PUT 保存。"""
     if data.format == "json":
@@ -330,7 +330,7 @@ async def parse_param_data(
 @router.post("/param-datasets/preview-sql")
 async def preview_param_sql(
     data: ParamPreviewSqlIn,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("db:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """SQL 取数预览：连被测库跑一次 SELECT，回列与行。
@@ -356,7 +356,7 @@ async def preview_param_sql(
 @router.get("/db-connections", response_model=list[DBConnOut])
 async def list_db_connections(
     project_id: int | None = None,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("db:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """数据库连接列表。"""
@@ -370,7 +370,7 @@ async def list_db_connections(
 @router.post("/db-connections", response_model=DBConnOut)
 async def create_db_connection(
     data: DBConnCreate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("db:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """新建数据库连接（密码加密落库）。"""
@@ -388,7 +388,7 @@ async def create_db_connection(
 async def update_db_connection(
     conn_id: int,
     data: DBConnUpdate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("db:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """更新数据库连接（传入新密码则加密落库，空则不变）。"""
@@ -407,7 +407,7 @@ async def update_db_connection(
 @router.delete("/db-connections/{conn_id}")
 async def delete_db_connection(
     conn_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("db:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """删除数据库连接。
@@ -439,7 +439,7 @@ async def delete_db_connection(
 @router.post("/db-connections/{conn_id}/test")
 async def test_db_connection(
     conn_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("db:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """测试数据库连通性：按 dialect 加载驱动并真连 SELECT 1（非仅 TCP 探测）。

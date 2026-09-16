@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.auth import get_current_user_dep
+from app.api.v1.auth import require_permission
 from app.core.exceptions import NotFoundError
 from app.database import get_db
 from app.models.project import Environment, Project
@@ -25,7 +25,7 @@ router = APIRouter(prefix="/projects", tags=["项目管理"])
 # ==================== 项目 ====================
 @router.get("", response_model=list[ProjectOut])
 async def list_projects(
-    _: User = Depends(get_current_user_dep), db: AsyncSession = Depends(get_db)
+    _: User = Depends(require_permission("project:read")), db: AsyncSession = Depends(get_db)
 ):
     """项目列表（带环境数、用例数聚合）。"""
     result = await db.execute(select(Project).order_by(Project.id.desc()))
@@ -55,7 +55,7 @@ async def list_projects(
 @router.post("", response_model=ProjectOut)
 async def create_project(
     data: ProjectCreate,
-    current_user: User = Depends(get_current_user_dep),
+    current_user: User = Depends(require_permission("project:write")),
     db: AsyncSession = Depends(get_db),
 ):
     """新建项目。"""
@@ -69,7 +69,7 @@ async def create_project(
 @router.get("/{project_id}", response_model=ProjectOut)
 async def get_project(
     project_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("project:read")),
     db: AsyncSession = Depends(get_db),
 ):
     """项目详情。"""
@@ -83,7 +83,7 @@ async def get_project(
 async def update_project(
     project_id: int,
     data: ProjectUpdate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("project:write")),
     db: AsyncSession = Depends(get_db),
 ):
     """更新项目。"""
@@ -102,7 +102,7 @@ async def update_project(
 @router.get("/{project_id}/delete-impact")
 async def project_delete_impact(
     project_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("project:read")),
     db: AsyncSession = Depends(get_db),
 ):
     """删除前的影响预览：这个项目名下有哪些数据会被一起删掉。
@@ -118,7 +118,7 @@ async def project_delete_impact(
 @router.delete("/{project_id}")
 async def delete_project(
     project_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("project:write")),
     db: AsyncSession = Depends(get_db),
 ):
     """删除项目，并级联清掉名下全部派生数据（用例 / 接口 / 报告 / 磁盘产物…）。
@@ -138,7 +138,7 @@ async def delete_project(
 @router.get("/{project_id}/environments", response_model=list[EnvOut])
 async def list_envs(
     project_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("project:read")),
     db: AsyncSession = Depends(get_db),
 ):
     """环境列表。"""
@@ -152,7 +152,7 @@ async def list_envs(
 async def create_env(
     project_id: int,
     data: EnvCreate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("env:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """新增环境。"""
@@ -172,7 +172,7 @@ async def create_env(
 async def update_env(
     env_id: int,
     data: EnvUpdate,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("env:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """更新环境。"""
@@ -193,7 +193,7 @@ async def update_env(
 @router.delete("/environments/{env_id}")
 async def delete_env(
     env_id: int,
-    _: User = Depends(get_current_user_dep),
+    _: User = Depends(require_permission("env:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """删除环境。"""

@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models  # noqa: F401  注册全部模型，否则建表时 FK 找不到目标表
 from app.api.v1.execution import delete_record
+from app.core.pagination import PageParams
 from app.database import Base
 from app.models.execution import ExecutionRecord, ScheduleTask, TestReport
 from app.models.notification import CATEGORY_AI_CHAT, CATEGORY_EXECUTION, Notification
@@ -192,7 +193,8 @@ async def test_report_list_flags_orphans(db):
     """孤儿报告的 report_path 指向早被删掉的目录，点开必然 404。
 
     前端要靠这个标记决定还画不画「打开报告」，所以不能让它自己拿
-    /execution/records 比对——那个接口默认只回最近 50 条。
+    /execution/records 比对 —— 两张表的分页边界不同（报告可能多于记录、
+    也可能少），拿一页去比另一页必然把"老但仍在"的记录判成已删。
     """
     from app.api.v1.reports import list_reports
 
@@ -208,9 +210,14 @@ async def test_report_list_flags_orphans(db):
     )
     await db.commit()
 
-    rows = (await list_reports(50, None, db))["data"]
-    flags = {r["record_id"]: r["record_exists"] for r in rows}
+    # 直接调端点函数（不经 FastAPI）：§1.12d 起签名是 (params, _, db)，
+    # 分页参数要显式给一个 `PageParams`。响应也从 `{code,data}` 换成了分页信封。
+    body = await list_reports(PageParams(page=1, page_size=50), None, db)
+    # 直接调时 `items` 里是 `ReportOut` **对象**（经 FastAPI 的 `response_model`
+    # 才会序列化成 dict），所以这里用属性访问而不是下标。
+    flags = {r.record_id: r.record_exists for r in body["items"]}
     assert flags == {alive.id: True, 9999: False}, flags
+    assert body["total"] == 2
 
 
 @pytest.mark.asyncio
