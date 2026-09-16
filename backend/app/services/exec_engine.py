@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import time
 from dataclasses import dataclass, field
 
@@ -747,15 +746,25 @@ async def build_plan(
 
 
 async def create_record(
-    db: AsyncSession, plan: ExecPlan, *, name: str, triggered_by: str
+    db: AsyncSession,
+    plan: ExecPlan,
+    *,
+    name: str,
+    triggered_by: str,
+    status: str = "running",
 ) -> ExecutionRecord:
-    """创建 running 状态的执行记录并 flush 出 ID。"""
+    """创建执行记录并 flush 出 ID。
+
+    ``status`` 默认 `running`（同步 `/run` 与 CI 触发的语义：建好就开始跑）。异步端点
+    （`/run-async`）传 `queued`——那条路径的执行由持久化队列的消费循环认领，
+    "已建记录"与"正在跑"之间隔着一段排队时间（§1.3）。
+    """
     record = ExecutionRecord(
         project_id=plan.project_id,
         name=name,
         target_type=plan.target_type,
         target_id=plan.target_id,
-        status="running",
+        status=status,
         # 总数按**执行项**算：一条用例参数化成 N 行就是 N 项，否则进度条永远走不满
         total=len(plan.items),
         triggered_by=triggered_by,
