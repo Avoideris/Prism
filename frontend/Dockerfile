@@ -74,14 +74,28 @@ ENV NEXT_DIST_DIR=.next
 ARG NEXT_PUBLIC_API_URL=http://backend:3088
 ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
 
+# 非 root 运行。前端这边没有 bind mount、运行期也不写文件（next start 只读 .next），
+# 所以降权零障碍——但同一套 uid/gid 与后端保持一致，运维排查时少一个变量。
+# node 官方镜像自带 uid=1000 的 node 用户，这里仍显式建 10001：两个镜像用同一个
+# 数字，`docker top` / 宿主 ps 里看到的属主就是同一个，不必再对照哪个容器是哪个。
+ARG APP_UID=10001
+ARG APP_GID=10001
+RUN set -eux; \
+    groupadd --gid "$APP_GID" appuser; \
+    useradd --uid "$APP_UID" --gid "$APP_GID" --create-home --shell /usr/sbin/nologin appuser
+
 WORKDIR /app
 
 # next start 需要这四样：依赖、构建产物、静态资源、配置（rewrites 在里面）
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/.next ./.next
-COPY --from=builder /app/public ./public
-COPY --from=builder /app/package.json ./package.json
-COPY --from=builder /app/next.config.js ./next.config.js
+COPY --from=builder --chown=appuser:appuser /app/node_modules ./node_modules
+COPY --from=builder --chown=appuser:appuser /app/.next ./.next
+COPY --from=builder --chown=appuser:appuser /app/public ./public
+COPY --from=builder --chown=appuser:appuser /app/package.json ./package.json
+COPY --from=builder --chown=appuser:appuser /app/next.config.js ./next.config.js
+
+# next start 会往 .next 里写编译缓存，所以这份产物必须归 appuser 所有（上面的
+# --chown 已保证）。切 USER 放在所有 COPY 之后：之前的层还需要 root 写 /app。
+USER appuser
 
 # 3066 是写死在 package.json 的 "start": "next start -p 3066" 里的，
 # 改端口要同时改那一行，光改环境变量不生效。

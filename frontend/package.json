@@ -39,10 +39,11 @@
   },
   "dependencies": {
     "@monaco-editor/react": "^4.6.0",
+    "@xmldom/xmldom": "^0.9.12",
     "axios": "^1.6.8",
     "clsx": "^2.1.0",
+    "fflate": "^0.8.3",
     "lucide-react": "^0.363.0",
-    "monaco-editor": "^0.47.0",
     "next": "14.2.0",
     "playwright-core": "^1.62.1",
     "react": "18.3.0",
@@ -50,6 +51,7 @@
     "recharts": "^2.12.3",
     "swr": "^2.2.5",
     "tailwind-merge": "^2.2.2",
+    "xlsx": "^0.18.5",
     "zustand": "^4.5.2"
   },
   "devDependencies": {
