@@ -9,7 +9,17 @@ from app.models.mixins import IDMixin, TimestampMixin, UTCDateTime
 
 
 class ExecutionRecord(IDMixin, TimestampMixin, Base):
-    """执行记录：可执行单个用例或套件。"""
+    """执行记录：可执行单个用例或套件。
+
+    **这张表同时是异步执行的持久化队列**（§1.3）。`POST /execution/run-async` 建的行
+    先落 ``status="queued"``，由进程内的消费循环（`services/exec_queue.py`）认领并推进到
+    ``running`` → 终态。之所以不另起一张 `execution_jobs` 表：队列项与执行结果本就是同一个
+    实体的两个阶段，分开会让「这条记录到底排没排上队」变成一次 join，而 SSE 总线、记录
+    列表、通知归属全都已经以 `record_id` 为键。
+
+    为什么必须落库：`asyncio.create_task` 是**单进程内存态**——进程一重启任务就没了，
+    记录永远停在 `running`，前端日志面板一直转圈、通知永远不发。落库之后重启能恢复。
+    """
     __tablename__ = "execution_records"
 
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
@@ -18,7 +28,11 @@ class ExecutionRecord(IDMixin, TimestampMixin, Base):
     target_type: Mapped[str] = mapped_column(String(16), default="case")
     target_id: Mapped[int] = mapped_column(Integer)
     env_id: Mapped[int | None] = mapped_column(ForeignKey("environments.id"), nullable=True)
-    # 状态: pending / running / passed / failed / error
+    # 状态: pending / queued / running / passed / failed / error
+    #   pending —— 建了行但没入队（CI 同步路径 / 老库遗留），不进队列
+    #   queued  —— 已入队、等消费循环认领（异步执行的起始态）
+    #   running —— 已被认领，正在跑
+    #   其余三个是终态。终态一旦落定不再被队列触碰（见 exec_queue.recover_stuck）。
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
     total: Mapped[int] = mapped_column(Integer, default=0)
     passed: Mapped[int] = mapped_column(Integer, default=0)
@@ -40,6 +54,30 @@ class ExecutionRecord(IDMixin, TimestampMixin, Base):
     # 夹具"恰恰是把"夹具没装载"和"装载了但没生效"分开的唯一线索。老库由
     # main._heal_missing_columns 补列。
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # ── 异步执行的持久化队列字段（§1.3）────────────────────────────────────
+    # 为什么执行参数要落库而不是留在内存里：进程重启后队列里那条待跑的任务只剩一行
+    # 记录，没有参数就重建不出计划，只能把它判死。存的是 build_plan 的入参原样
+    # （{"case_ids": [...], "suite_id": ..., "env_id": ...}），消费侧 `build_plan(db, **json.loads(...))`
+    # 即可——刻意不存 ExecPlan 本身：那里面挂着从请求会话查出来的 ORM 对象，
+    # 会话一关就是过期实例，反序列化回来一样是 DetachedInstanceError。
+    plan_args: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 并发 worker 数。独立成列而不是塞进 plan_args：它是 RunRequest 的一等参数（1~16），
+    # 且页面上的执行记录有理由显示"这次是几并发"。
+    workers: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    # 触发人 user_id。`execution_records` 原先不记触发人，站内通知的归属只能靠请求
+    # 顺参数传（见 exec_engine.finalize 的长注释）；异步执行横跨进程重启，参数传丢了
+    # 通知就变成广播，所以必须落库。
+    run_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 已尝试次数（认领时 +1，不是跑完才加）。用它做退避与重试上限判定。
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # 下次可被认领的时刻（UTC）。None = 立即可领。重试时设为 now + 指数退避，
+    # 避免"基础设施刚坏就原地疯狂重试"把日志刷满。
+    next_attempt_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True, index=True)
+    # 基础设施失败原因（不是断言失败）。与 notes 分开：notes 是计划期提示（参数化展开
+    # 几条、装载几个夹具），是给用户读的执行上下文；这一列是"任务为什么没跑起来"，
+    # 是给运维读的。混在一起会让两种信息互相淹没。
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class TestReport(IDMixin, TimestampMixin, Base):
@@ -175,6 +213,10 @@ class CiTrigger(IDMixin, TimestampMixin, Base):
     target_id: Mapped[int] = mapped_column(Integer)  # perf 时是 perf_thread_groups.id
     # 压测触发时选用的执行环境（case/suite 走 build_plan 的 env 参数）。可空 = 不指定。
     env_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 状态回调地址：执行完成后平台主动 POST 终态 JSON 过去。可空 = 不回调
+    # （老行天然如此，所以迁移不需要回填）。形状见 `services/ci_callback.build_payload`。
+    # 存 URL 而不存"回调配置 JSON"：这里只有一个字段，JSON 会让它无法被校验、也无法查询。
+    callback_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     enabled: Mapped[int] = mapped_column(Integer, default=1)
 
 

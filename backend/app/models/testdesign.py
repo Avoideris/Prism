@@ -95,6 +95,11 @@ class TestScript(IDMixin, TimestampMixin, Base):
     content: Mapped[str] = mapped_column(Text, default="")
     # 依赖，JSON 数组字符串，如 [{"name":"requests","version":"2.31"}]
     dependencies: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 来源：manual = 人写的前置脚本；recording = UI 录制落下的 codegen 产物。
+    # 两者同居一张表但用途不交：前置条件面板要的是前者，后者只是录制回放的
+    # 正文存档。没这一列时脚本库列表把录制产物一并摆出来，真正能引用的
+    # 那几条反而被淡化。默认 manual：旧行与新建脚本行为不变。
+    source: Mapped[str] = mapped_column(String(16), default="manual", server_default="manual")
 
 
 class ApiFixture(IDMixin, TimestampMixin, Base):
