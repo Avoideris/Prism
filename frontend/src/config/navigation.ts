@@ -53,10 +53,10 @@ export const navigation: NavFallbackItem[] = [
     icon: "Bot",
     sort_order: 30,
     children: [
-      { title: "AI 对话", path: "/ai/chat", page_key: "ai.chat", sort_order: 0 },
-      { title: "Skills 市场", path: "/ai/skills-market", page_key: "ai.skills-market", sort_order: 10 },
-      { title: "Skills 产物库", path: "/ai/skills-artifacts", page_key: "ai.skills-artifacts", sort_order: 20 },
-      { title: "知识库管理", path: "/ai/knowledge", page_key: "ai.knowledge", sort_order: 30 },
+      { title: "AI 对话", path: "/ai/chat", page_key: "ai.chat", required_permission: "ai:manage", sort_order: 0 },
+      { title: "Skills 市场", path: "/ai/skills-market", page_key: "ai.skills-market", required_permission: "skill:manage", sort_order: 10 },
+      { title: "Skills 产物库", path: "/ai/skills-artifacts", page_key: "ai.skills-artifacts", required_permission: "skill:manage", sort_order: 20 },
+      { title: "知识库管理", path: "/ai/knowledge", page_key: "ai.knowledge", required_permission: "kb:manage", sort_order: 30 },
     ],
   },
   {
@@ -69,7 +69,7 @@ export const navigation: NavFallbackItem[] = [
       { title: "报告管理", path: "/execution/reports", page_key: "execution.reports", sort_order: 20 },
       { title: "CI 触发", path: "/execution/ci", page_key: "execution.ci", sort_order: 30 },
       { title: "定时任务", path: "/execution/schedules", page_key: "execution.schedules", sort_order: 40 },
-      { title: "通知配置", path: "/execution/notifications", page_key: "execution.notifications", sort_order: 50 },
+      { title: "通知配置", path: "/execution/notifications", page_key: "execution.notifications", required_permission: "notify:manage", sort_order: 50 },
     ],
   },
   {
@@ -80,6 +80,7 @@ export const navigation: NavFallbackItem[] = [
       { title: "用户管理", path: "/system/users", page_key: "system.users", required_permission: "user:manage", sort_order: 0 },
       { title: "角色管理", path: "/system/roles", page_key: "system.roles", required_permission: "role:manage", sort_order: 10 },
       { title: "菜单管理", path: "/system/menus", page_key: "system.menus", required_permission: "menu:read", sort_order: 20 },
+      { title: "操作审计", path: "/system/audit", page_key: "system.audit", required_permission: "audit:view", sort_order: 30 },
     ],
   },
 ];

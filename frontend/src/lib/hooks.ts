@@ -16,4 +16,5 @@ export * from "./hooks/reports";
 export * from "./hooks/knowledge";
 export * from "./hooks/skills";
 export * from "./hooks/notifications";
+export * from "./hooks/audit";
 export * from "./hooks/_shared";

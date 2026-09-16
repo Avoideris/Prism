@@ -40,6 +40,7 @@ export const PAGE_REGISTRY: PageRegistryEntry[] = [
   { key: "system.users", label: "用户管理", load: () => import("@/app/(main)/system/users/page") },
   { key: "system.roles", label: "角色管理", load: () => import("@/app/(main)/system/roles/page") },
   { key: "system.menus", label: "菜单管理", load: () => import("@/app/(main)/system/menus/page") },
+  { key: "system.audit", label: "操作审计", load: () => import("@/app/(main)/system/audit/page") },
 ];
 
 export const PAGE_BY_KEY: Record<string, PageRegistryEntry> = Object.fromEntries(
