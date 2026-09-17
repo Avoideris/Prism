@@ -93,6 +93,13 @@ frontend/tmp/
 .archive/
 .landing-out.txt
 
+# ==== 打包产物与本机状态（2026-09-17 补）====
+# dist/ 是 scripts/build-push-acr.sh 的打包输出：源码 tar.gz（约 38MB 二进制）+ .sha256 校验和。
+# 每次打包都带当时 commit 的 -dirty 后缀，属可再生产物，不入库。
+dist/
+# Docker 镜像标签由构建脚本写在这里，随本机与当次构建而变
+.image-tag
+
 # ==== 本机 AI / CLI 工具状态 ====
 # 注意：.claude/ 与 .superpowers/ 是有意入库的共享配置，不在此列。
 # 下面这些是纯本机会话态与缓存（.workflow/ 是 maestro 的索引与搜索缓存）。
@@ -100,6 +107,8 @@ frontend/tmp/
 .reasonix/
 .cli-manager/
 .workflow/
+# .zcode/ 与上面同类：另一个 CLI 的会话态（config.json + 按 session id 命名的 plans/）
+.zcode/
 
 # ==== 与本项目无关的本机文件（如需共享请删掉对应行）====
 update-claude.bat
