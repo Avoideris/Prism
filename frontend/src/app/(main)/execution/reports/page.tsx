@@ -17,6 +17,7 @@ import {
   Card,
   Column,
   EmptyState,
+  Input,
   Modal,
   PageHeader,
   Pagination,
@@ -35,6 +36,11 @@ import {
   getReportDetail,
   useExecRecords,
   useReports,
+  activeReportFilterCount,
+  REPORT_TYPE_OPTIONS,
+  type ReportFilters,
+  // 本地时间 → 带时区 ISO：复用 `hooks/audit.ts` 那份，别再写第二份。
+  toIsoFromLocalInput,
 } from "@/lib/hooks";
 import { apiErrorMessage } from "@/lib/api";
 import { formatDateTime } from "@/lib/utils";
@@ -58,8 +64,31 @@ export default function ReportsPage() {
   // **没有任何提示** —— 第 51 条之后的报告在界面上等于不存在。
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
-  const { data: pageData, isLoading } = useReports(page, pageSize);
+  // 过滤（§1.12g）。草稿与已生效条件分开：文本项即时生效会边打字边发请求。
+  const [draft, setDraft] = useState({ report_type: "", recordId: "", startLocal: "", endLocal: "" });
+  const [filters, setFilters] = useState<ReportFilters>({});
+
+  const { data: pageData, isLoading } = useReports(filters, page, pageSize);
   const reports = pageData?.items;
+
+  function applyFilters() {
+    setFilters({
+      report_type: draft.report_type,
+      // 记录 id 是数字：空串 → undefined（整个条件不出现），非法输入也当没填
+      record_id: /^\d+$/.test(draft.recordId.trim()) ? Number(draft.recordId.trim()) : undefined,
+      start: toIsoFromLocalInput(draft.startLocal),
+      end: toIsoFromLocalInput(draft.endLocal),
+    });
+    setPage(1); // 换条件必须回第 1 页，否则看到一片空白还以为"没有记录"
+  }
+
+  function resetFilters() {
+    setDraft({ report_type: "", recordId: "", startLocal: "", endLocal: "" });
+    setFilters({});
+    setPage(1);
+  }
+
+  const appliedCount = activeReportFilterCount(filters);
   // 在末页删掉最后几条后 `page` 会指向空页；后端刻意不报 404，这里按 `pages` 拉回来。
   useEffect(() => {
     if (!pageData) return;
@@ -69,7 +98,8 @@ export default function ReportsPage() {
   // 记录下拉用**自己的**分页参数，与列表页互不影响：一个 hook 实例一份 key，
   // 各页各自缓存（`useExecRecords` 的 key 里带 page/page_size）。
   const [pickerPage, setPickerPage] = useState(1);
-  const { data: recordPicker } = useExecRecords(pickerPage, RECORD_PICKER_SIZE);
+  // 记录下拉不带过滤（filters-first 签名，第一个参数是过滤条件）
+  const { data: recordPicker } = useExecRecords({}, pickerPage, RECORD_PICKER_SIZE);
   const records = recordPicker?.items;
 
   const [genOpen, setGenOpen] = useState(false);
@@ -426,6 +456,54 @@ export default function ReportsPage() {
         }
       />
 
+      {/* 过滤（§1.12g）。`test_reports` 只增不减，翻页找一份几周前的报告不现实。
+          `report_type` 用 `Select`：后端**校验**它（域外 400），自由输入抄错
+          不是"少一个选项"而是"选它就报错"。取值域是**落库那一套**（5 个），
+          与「生成报告」时可传的 `html` 不是一回事 —— 库里没有 `html`。 */}
+      <Card className="space-y-4 p-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <LabeledSelect
+            label="报告类型"
+            value={draft.report_type}
+            onChange={(v) => setDraft((d) => ({ ...d, report_type: v }))}
+            options={REPORT_TYPE_OPTIONS.map((v) => ({ value: v, label: v }))}
+          />
+          <LabeledInput
+            label="执行记录 id"
+            placeholder="如 42，留空不限"
+            value={draft.recordId}
+            onChange={(v) => setDraft((d) => ({ ...d, recordId: v }))}
+          />
+          <LabeledInput
+            label="起始时间"
+            type="datetime-local"
+            value={draft.startLocal}
+            onChange={(v) => setDraft((d) => ({ ...d, startLocal: v }))}
+          />
+          <LabeledInput
+            label="结束时间"
+            type="datetime-local"
+            value={draft.endLocal}
+            onChange={(v) => setDraft((d) => ({ ...d, endLocal: v }))}
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button onClick={applyFilters}>查询</Button>
+          <Button
+            variant="default"
+            onClick={resetFilters}
+            disabled={appliedCount === 0 && !Object.values(draft).some(Boolean)}
+          >
+            重置
+          </Button>
+          {appliedCount > 0 && (
+            <span className="text-caption text-muted-foreground">
+              已应用 {appliedCount} 个筛选条件
+            </span>
+          )}
+        </div>
+      </Card>
+
       {err && (
         <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-small text-destructive">
           {err}
@@ -442,7 +520,20 @@ export default function ReportsPage() {
         <div className="py-16 text-center text-small text-muted-foreground">加载中…</div>
       ) : (pageData?.total ?? 0) === 0 ? (
         // 判据是全量条数而不是本页条数：分页之后"本页为空"与"库里没有"是两件事。
-        <EmptyState title="暂无报告，先执行测试后点击右上角生成" />
+        <EmptyState
+          title={
+            appliedCount > 0
+              ? `没有匹配的报告（已应用 ${appliedCount} 个筛选条件）`
+              : "暂无报告，先执行测试后点击右上角生成"
+          }
+          action={
+            appliedCount > 0 ? (
+              <Button variant="default" onClick={resetFilters}>
+                清空筛选条件
+              </Button>
+            ) : undefined
+          }
+        />
       ) : (
         <>
           <Table columns={columns} data={reports ?? []} />
@@ -674,5 +765,61 @@ export default function ReportsPage() {
         )}
       </Modal>
     </div>
+  );
+}
+
+
+/** 带标签的输入框（与审计页 / 计量页 / 执行记录页同形）。 */
+function LabeledInput({
+  label,
+  value,
+  onChange,
+  placeholder,
+  type = "text",
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  type?: string;
+}) {
+  return (
+    <label className="block">
+      <span className="mb-1.5 block text-caption text-muted-foreground">{label}</span>
+      <Input
+        className="w-full"
+        type={type}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    </label>
+  );
+}
+
+/** 带标签的下拉。**只用于封闭取值域**（后端会校验，选错就 400）。 */
+function LabeledSelect({
+  label,
+  value,
+  onChange,
+  options,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: { value: string; label: string }[];
+}) {
+  return (
+    <label className="block">
+      <span className="mb-1.5 block text-caption text-muted-foreground">{label}</span>
+      <Select className="w-full" value={value} onChange={(e) => onChange(e.target.value)}>
+        <option value="">全部</option>
+        {options.map((o) => (
+          <option key={o.value} value={o.value}>
+            {o.label}
+          </option>
+        ))}
+      </Select>
+    </label>
   );
 }

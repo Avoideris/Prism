@@ -29,8 +29,63 @@ export interface ReportItem {
  * `useExecRecords`：摊平会丢掉 `total` / `pages`，而那正是"有没有看到全部"的依据。
  * `test_reports` 只增不减，原先固定只回最近 50 条且界面上**没有任何提示**。
  */
-export function useReports(page = 1, pageSize = DEFAULT_PAGE_SIZE) {
-  return usePagedApi<ReportItem>("/reports", page, pageSize);
+export function useReports(
+  filters: ReportFilters = {},
+  page = 1,
+  pageSize = DEFAULT_PAGE_SIZE
+) {
+  return usePagedApi<ReportItem>("/reports", page, pageSize, { ...filters });
+}
+
+/* ============================================================
+   过滤（§1.12g）
+   ============================================================ */
+
+/**
+ * 报告类型的取值域 —— **落库的那一套**（5 个），与后端
+ * `core/exec_vocab.py::REPORT_TYPES` 相等（跨端守卫在
+ * `backend/tests/test_exec_filters.py`）。
+ *
+ * **与"生成报告"时的可选值不是一回事**：生成接口能传 `html`
+ * （"收编执行期已产出的 HTML"），但它落库前会被翻译成 `xhtml` / `builtin`，
+ * 所以库里**永远没有 `html`** —— 拿它筛会被后端 400。
+ * 生成侧的可选值见报告页的「生成报告」对话框，两处刻意分开。
+ */
+export const REPORT_TYPE_OPTIONS = [
+  "json",
+  "allure",
+  "xhtml",
+  "builtin",
+  "native_html",
+] as const;
+
+/**
+ * 报告列表的过滤条件。字段名与后端查询参数逐字一致。
+ * 时间字段是已带时区的 ISO 串（见 `hooks/audit.ts::toIsoFromLocalInput`）。
+ */
+export interface ReportFilters {
+  report_type?: string;
+  record_id?: number;
+  start?: string;
+  end?: string;
+}
+
+/** 参与"筛选了几个条件"计数的键。 */
+const REPORT_FILTER_KEYS: (keyof ReportFilters)[] = [
+  "report_type",
+  "record_id",
+  "start",
+  "end",
+];
+
+/** 实际生效的筛选条件个数（空值不算；`record_id` 是数字，0 也算"填了"）。 */
+export function activeReportFilterCount(filters: ReportFilters): number {
+  return REPORT_FILTER_KEYS.filter((k) => {
+    const v = filters[k];
+    if (v === undefined || v === null) return false;
+    if (typeof v === "string") return v.trim() !== "";
+    return true;
+  }).length;
 }
 
 /** 报告列表改过数据后调用：让**所有页**的缓存失效。 */

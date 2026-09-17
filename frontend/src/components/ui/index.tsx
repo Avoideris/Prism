@@ -191,6 +191,38 @@ export function Card({
   );
 }
 
+/**
+ * 状态 → 中文。**唯一来源**（§1.12g 从 `StatusBadge` 内部提出来）。
+ *
+ * 提出来的理由：执行记录的筛选框也要显示同一套中文 —— 各写一份的话，
+ * 列表里显示「排队中」而筛选框里显示 `queued`，用户对不上是同一个东西；
+ * 而且两份表会各自漏键（`error` 就这么在界面上以英文原值露过一次）。
+ *
+ * `?? status` 的兜底把认不出的值**原样透出**（而不是"未知"）：新增枚举时
+ * 露出原值才有人来补一行 —— 这是本仓对枚举文案的统一处置。
+ */
+export const STATUS_LABELS: Record<string, string> = {
+  passed: "通过",
+  installed: "已安装",
+  completed: "已完成",
+  failed: "失败",
+  // error 此前没进这张表：`?? status` 会把它原样渲染成英文 `error`，
+  // 而且落到灰色兜底色上——一个跑挂了的执行显示成中性灰，语言和严重度一起错。
+  // 执行记录的状态枚举是 pending / queued / running / passed / failed / error
+  // （见后端 `core/exec_vocab.py::EXEC_STATUSES`）。
+  error: "错误",
+  running: "运行中",
+  processing: "处理中",
+  queued: "排队中",
+  pending: "待完成",
+  idle: "未启用",
+};
+
+/** 取状态的中文文案。筛选框、详情弹窗等**一律走这个**，别在别处再写一张表。 */
+export function statusLabel(status: string): string {
+  return STATUS_LABELS[status] ?? status;
+}
+
 /** 状态徽章 C9 —— macOS 药丸：rounded-full + 状态色圆点 + 低饱和底，替代方形 tag。
  *  running 仍走朱砂生命色：圆点保留脉冲（既是状态色又显"活着"），其余状态圆点静止。
  *  底色降到 /8 tint，药丸在密集表格里不抢列宽。 */
@@ -245,21 +277,6 @@ export function StatusBadge({ status }: { status: string }) {
     idle: "bg-muted-foreground/50",
     未启用: "bg-muted-foreground/50",
   };
-  const labels: Record<string, string> = {
-    passed: "通过",
-    installed: "已安装",
-    completed: "已完成",
-    failed: "失败",
-    // error 此前没进这张表：`labels[status] ?? status` 会把它原样渲染成英文 `error`，
-    // 而且落到灰色兜底色上——一个跑挂了的执行显示成中性灰，语言和严重度一起错。
-    // 执行记录的状态枚举是 pending / running / passed / failed / error（见后端模型注释）。
-    error: "错误",
-    running: "运行中",
-    processing: "处理中",
-    queued: "排队中",
-    pending: "待完成",
-    idle: "未启用",
-  };
   // queued **刻意不进 live**：圆点脉冲表示"正在动"，而排队中是"等着被认领"——
   // 让它一起脉冲会让"队列卡住了"看起来和"正在跑"一样，恰是本轮要能分辨的症状。
   const live = status === "running" || status === "运行中" || status === "processing" || status === "处理中";
@@ -279,7 +296,7 @@ export function StatusBadge({ status }: { status: string }) {
           live && "animate-pulse"
         )}
       />
-      {labels[status] ?? status}
+      {STATUS_LABELS[status] ?? status}
     </span>
   );
 }

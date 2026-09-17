@@ -44,6 +44,8 @@ RECORDS = "/api/v1/execution/records"
 REPORTS = "/api/v1/reports"
 REPO = Path(__file__).resolve().parents[2]
 UI_INDEX = REPO / "frontend" / "src" / "components" / "ui" / "index.tsx"
+HOOKS_EXEC = REPO / "frontend" / "src" / "lib" / "hooks" / "execution.ts"
+HOOKS_REPORTS = REPO / "frontend" / "src" / "lib" / "hooks" / "reports.ts"
 
 
 # ==================== 夹具 ====================
@@ -292,19 +294,26 @@ async def test_bad_report_type_is_400(db):
 
 
 # ==================== 4. 跨端守卫 ====================
-def _status_badge_object_keys(marker: str) -> set[str]:
-    """从 `StatusBadge` 里取出某个对象字面量的键集。
+def _object_keys(src: str, marker: str, *, after: str | None = None) -> set[str]:
+    """取出某个对象字面量的键集。
 
-    锚在函数定义之后，避免误取到同文件里另一个组件同名的 `map`。
-    键里既有 ASCII 标识符也有中文（`通过:` 是合法的 JS 标识符键），都要收。
+    `after` 用来把搜索锚在某个函数定义之后 —— 同文件里另一个组件也有个叫 `map`
+    的对象，不锚就会取错。键里既有 ASCII 标识符也有中文（`通过:` 是合法的 JS 标识符键）。
     """
-    src = UI_INDEX.read_text(encoding="utf-8")
-    fn = src.index("export function StatusBadge")
-    start = src.index(marker, fn)
-    body = src[start:src.index("};", start)]
+    hay = src[src.index(after):] if after else src
+    start = hay.index(marker)
+    body = hay[start:hay.index("};", start)]
     return set(
         re.findall(r"^\s*([A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*:", body, re.M)
     )
+
+
+def _const_array(path: Path, name: str) -> set[str]:
+    """取出 `export const NAME = ["a","b"] as const;` 里的字符串集合。"""
+    src = path.read_text(encoding="utf-8")
+    start = src.index(f"export const {name} = [")
+    body = src[start:src.index("] as const", start)]
+    return set(re.findall(r'"([^"]+)"', body))
 
 
 def test_every_exec_status_has_a_badge_landing():
@@ -316,15 +325,37 @@ def test_every_exec_status_has_a_badge_landing():
     漏一处的症状是 `labels[status] ?? status` 把英文原值渲染到界面上
     （`error` 就这么露过一次），同时落到灰色兜底色上 —— **语言和严重度一起错**。
     """
+    src = UI_INDEX.read_text(encoding="utf-8")
     for marker, name in (
         ("const map: Record<string, string> = {", "map"),
         ("const dot: Record<string, string> = {", "dot"),
-        ("const labels: Record<string, string> = {", "labels"),
+        # labels 在 §1.12g 从组件内部提到了**模块级**（`STATUS_LABELS`）——
+        # 筛选框也要显示同一套中文，两份表会各自漏键。所以这一处不锚函数。
+        ("export const STATUS_LABELS: Record<string, string> = {", "STATUS_LABELS"),
     ):
-        keys = _status_badge_object_keys(marker)
-        assert keys, f"没解析出 StatusBadge 的 {name}（源码结构变了？）"
+        keys = _object_keys(
+            src, marker,
+            after=None if name == "STATUS_LABELS" else "export function StatusBadge",
+        )
+        assert keys, f"没解析出 {name}（源码结构变了？）"
         missing = sorted(EXEC_STATUSES - keys)
-        assert not missing, f"StatusBadge 的 {name} 缺执行状态：{missing}"
+        assert not missing, f"{name} 缺执行状态：{missing}"
+
+
+def test_frontend_filter_options_match_backend_vocabularies():
+    """四个筛选取值域**跨端集合相等**。
+
+    后端对它们做取值域校验（域外 400），所以前端抄错一个值不是"少一个选项"，
+    而是"选它就报错"；反过来前端多一个值，用户选了就 400。两侧必须逐字相等。
+    """
+    from app.core.exec_vocab import (
+        EXEC_STATUSES, EXEC_TARGET_TYPES, EXEC_TRIGGERED_BY, REPORT_TYPES,
+    )
+
+    assert _const_array(HOOKS_EXEC, "EXEC_STATUS_OPTIONS") == set(EXEC_STATUSES)
+    assert _const_array(HOOKS_EXEC, "EXEC_TARGET_TYPE_OPTIONS") == set(EXEC_TARGET_TYPES)
+    assert _const_array(HOOKS_EXEC, "EXEC_TRIGGERED_BY_OPTIONS") == set(EXEC_TRIGGERED_BY)
+    assert _const_array(HOOKS_REPORTS, "REPORT_TYPE_OPTIONS") == set(REPORT_TYPES)
 
 
 def test_report_types_include_native_html():

@@ -14,11 +14,23 @@ import {
   Pagination,
   StatusBadge,
   EmptyState,
+  // 状态中文文案的**唯一来源**（`StatusBadge` 那张表，§1.12g 提到模块级并导出）：
+  // 筛选框与列表用同一份，别在页面里再写一张表 —— 两份会各自漏键，
+  // 症状是列表显示「排队中」而筛选框显示 `queued`。
+  statusLabel,
   type Column,
 } from "@/components/ui";
 import { DEFAULT_PAGE_SIZE } from "@/lib/swr";
 import {
   useExecRecords,
+  activeExecFilterCount,
+  EXEC_STATUS_OPTIONS,
+  EXEC_TARGET_TYPE_OPTIONS,
+  EXEC_TRIGGERED_BY_OPTIONS,
+  type ExecRecordFilters,
+  // 本地时间 → 带时区 ISO：`hooks/audit.ts` 里那份，**别再写第二份**
+  // （不转换就是 8 小时时差，且症状是"查出来空一片"）。
+  toIsoFromLocalInput,
   invalidateExecRecords,
   useProjects,
   useCases,
@@ -78,8 +90,51 @@ export default function ExecutionRecordsPage() {
   // 且界面上没有任何提示 —— 用户看到 50 行就认为库里有 50 条。
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
-  const { data: pageData, isLoading } = useExecRecords(page, pageSize);
+
+  // 过滤（§1.12g）。草稿（表单里的值）与已生效的条件分开：文本项即时生效会在打字
+  // 过程中连发请求（"登录" 两个字两次查询），草稿态 + 一次提交更可预测。
+  const [draft, setDraft] = useState({
+    status: "",
+    target_type: "",
+    triggered_by: "",
+    name: "",
+    startLocal: "",
+    endLocal: "",
+  });
+  const [filters, setFilters] = useState<ExecRecordFilters>({});
+
+  const { data: pageData, isLoading } = useExecRecords(filters, page, pageSize);
   const records = pageData?.items;
+
+  function applyFilters() {
+    setFilters({
+      status: draft.status,
+      target_type: draft.target_type,
+      triggered_by: draft.triggered_by,
+      name: draft.name,
+      // 空输入框 → undefined（整个条件不出现），不是空串。
+      // `datetime-local` 给的是不带偏移量的本地串，后端按 UTC 解释 —— 不转换就是 8 小时时差。
+      start: toIsoFromLocalInput(draft.startLocal),
+      end: toIsoFromLocalInput(draft.endLocal),
+    });
+    // 换了筛选条件必须回第 1 页：停在第 5 页会看到一片空白并以为"没有记录"。
+    setPage(1);
+  }
+
+  function resetFilters() {
+    setDraft({
+      status: "",
+      target_type: "",
+      triggered_by: "",
+      name: "",
+      startLocal: "",
+      endLocal: "",
+    });
+    setFilters({});
+    setPage(1);
+  }
+
+  const appliedCount = activeExecFilterCount(filters);
   // 越界自动回退：在末页删掉最后几条后，`page` 会指向一个空页。
   // 后端**刻意**不报 404（翻到最后一页后又删了几条，报错比空列表更让人困惑），
   // 所以这里按它给的 `pages` 把页码拉回来，而不是把空页当成"没有数据"。
@@ -379,6 +434,71 @@ export default function ExecutionRecordsPage() {
         }
       />
 
+      {/* 过滤（§1.12g）。分页解决了"看不到全部"，但"找某条特定记录"仍要靠翻页 ——
+          这张表只增不减，翻页找一条几周前的执行是不现实的。
+          取值域用 `Select` 而不是自由输入：后端会**校验**它们（域外直接 400），
+          自由输入抄错一个值不是"少一个选项"，而是"选它就报错"。
+          `name` 是开放集合（子串匹配）→ 自由输入。 */}
+      <Card className="space-y-4 p-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <LabeledSelect
+            label="状态"
+            value={draft.status}
+            onChange={(v) => setDraft((d) => ({ ...d, status: v }))}
+            options={EXEC_STATUS_OPTIONS.map((v) => ({ value: v, label: statusLabel(v) }))}
+          />
+          <LabeledSelect
+            label="目标类型"
+            value={draft.target_type}
+            onChange={(v) => setDraft((d) => ({ ...d, target_type: v }))}
+            options={EXEC_TARGET_TYPE_OPTIONS.map((v) => ({
+              value: v,
+              label: v === "case" ? "用例" : "套件",
+            }))}
+          />
+          <LabeledSelect
+            label="触发方式"
+            value={draft.triggered_by}
+            onChange={(v) => setDraft((d) => ({ ...d, triggered_by: v }))}
+            // 文案复用 `lib/utils.ts::triggerLabel`（与列表那一列同源）
+            options={EXEC_TRIGGERED_BY_OPTIONS.map((v) => ({ value: v, label: triggerLabel(v) }))}
+          />
+          <LabeledInput
+            label="名称（子串）"
+            placeholder="如 登录，留空不限"
+            value={draft.name}
+            onChange={(v) => setDraft((d) => ({ ...d, name: v }))}
+          />
+          <LabeledInput
+            label="起始时间"
+            type="datetime-local"
+            value={draft.startLocal}
+            onChange={(v) => setDraft((d) => ({ ...d, startLocal: v }))}
+          />
+          <LabeledInput
+            label="结束时间"
+            type="datetime-local"
+            value={draft.endLocal}
+            onChange={(v) => setDraft((d) => ({ ...d, endLocal: v }))}
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button onClick={applyFilters}>查询</Button>
+          <Button
+            variant="default"
+            onClick={resetFilters}
+            disabled={appliedCount === 0 && !Object.values(draft).some(Boolean)}
+          >
+            重置
+          </Button>
+          {appliedCount > 0 && (
+            <span className="text-caption text-muted-foreground">
+              已应用 {appliedCount} 个筛选条件
+            </span>
+          )}
+        </div>
+      </Card>
+
       {isLoading ? (
         <Card className="p-10 text-center text-small text-muted-foreground">加载中…</Card>
       ) : (pageData?.total ?? 0) === 0 ? (
@@ -386,11 +506,23 @@ export default function ExecutionRecordsPage() {
         // 是两件事 —— 在第 2 页删光了当前页时，说"还没有执行记录"是假话
         // （第 1 页还满满一屏），而用户会据此以为数据丢了。
         <EmptyState
-          title="还没有执行记录"
+          // 有筛选条件时**不能**说"还没有执行记录"：那会让用户以为库是空的，
+          // 而真相是他的条件没匹配上（§1.12b 在审计页踩过同一个误读）。
+          title={
+            appliedCount > 0
+              ? `没有匹配的执行记录（已应用 ${appliedCount} 个筛选条件）`
+              : "还没有执行记录"
+          }
           action={
-            <Button onClick={() => setRunOpen(true)}>
-              <Play className="h-4 w-4" /> 新建执行
-            </Button>
+            appliedCount > 0 ? (
+              <Button variant="default" onClick={resetFilters}>
+                清空筛选条件
+              </Button>
+            ) : (
+              <Button onClick={() => setRunOpen(true)}>
+                <Play className="h-4 w-4" /> 新建执行
+              </Button>
+            )
           }
         />
       ) : (
@@ -907,5 +1039,61 @@ export default function ExecutionRecordsPage() {
       </Modal>
 
     </div>
+  );
+}
+
+
+/** 带标签的输入框。与审计页 / 计量页那份同形 —— 全站列表页的过滤表单共用一种写法。 */
+function LabeledInput({
+  label,
+  value,
+  onChange,
+  placeholder,
+  type = "text",
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  type?: string;
+}) {
+  return (
+    <label className="block">
+      <span className="mb-1.5 block text-caption text-muted-foreground">{label}</span>
+      <Input
+        className="w-full"
+        type={type}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    </label>
+  );
+}
+
+/** 带标签的下拉。**只用于封闭取值域**（后端会校验，选错就 400）。 */
+function LabeledSelect({
+  label,
+  value,
+  onChange,
+  options,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: { value: string; label: string }[];
+}) {
+  return (
+    <label className="block">
+      <span className="mb-1.5 block text-caption text-muted-foreground">{label}</span>
+      <Select className="w-full" value={value} onChange={(e) => onChange(e.target.value)}>
+        <option value="">全部</option>
+        {options.map((o) => (
+          <option key={o.value} value={o.value}>
+            {o.label}
+          </option>
+        ))}
+      </Select>
+    </label>
   );
 }

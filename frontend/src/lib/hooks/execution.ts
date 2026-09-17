@@ -34,13 +34,81 @@ export interface ExecRecord {
  *
  * `page` / `pageSize` 不在这里夹取（夹取是后端 `PageParams` 的事）。
  */
-export function useExecRecords(page = 1, pageSize = DEFAULT_PAGE_SIZE) {
-  return usePagedApi<ExecRecord>("/execution/records", page, pageSize);
+export function useExecRecords(
+  filters: ExecRecordFilters = {},
+  page = 1,
+  pageSize = DEFAULT_PAGE_SIZE
+) {
+  return usePagedApi<ExecRecord>("/execution/records", page, pageSize, { ...filters });
 }
 
 /** 执行记录列表改过数据后调用：让**所有页**的缓存失效（见 `swr.invalidatePaged`）。 */
 export function invalidateExecRecords() {
   return invalidatePaged("/execution/records");
+}
+
+/* ============================================================
+   过滤（§1.12g）
+   ============================================================ */
+
+/**
+ * 执行状态的取值域 —— **必须与后端 `core/exec_vocab.py::EXEC_STATUSES` 集合相等**。
+ *
+ * 后端对这三个字段做**取值域校验**（域外直接 400），所以前端抄错一个值不是
+ * "少一个选项"，而是"选它就报错"。集合相等由
+ * `backend/tests/test_exec_filters.py` 的跨端守卫钉着（解析本文件 + 比对 `core.exec_vocab`）。
+ *
+ * 为什么不像 `notify/meta` 那样从后端取：那会多一次请求、且多一个失败模式
+ * （meta 挂了筛选框就是空的，用户以为"没有这个筛选项"）。取值域是**封闭**的
+ * 六个/两个/三个值，用守卫钉住比运行时取更稳。
+ *
+ * **注意别抄成压测那一套**（`running/done/failed/stopped`）：`done` 不属执行记录，
+ * 用它筛只会得到空列表。
+ */
+export const EXEC_STATUS_OPTIONS = [
+  "pending",
+  "queued",
+  "running",
+  "passed",
+  "failed",
+  "error",
+] as const;
+
+/** `target_type` 取值域（后端 `EXEC_TARGET_TYPES`）。 */
+export const EXEC_TARGET_TYPE_OPTIONS = ["case", "suite"] as const;
+
+/** `triggered_by` 取值域（后端 `EXEC_TRIGGERED_BY`）。文案复用 `lib/utils.ts::triggerLabel`。 */
+export const EXEC_TRIGGERED_BY_OPTIONS = ["manual", "ci", "schedule"] as const;
+
+/**
+ * 执行记录的过滤条件。字段名与后端查询参数**逐字一致**（下划线命名）：
+ * 中间再包一层驼峰映射，就是同一份契约的第二个名字，改名时必然漏一处。
+ *
+ * 时间字段是**已带时区的 ISO 串**（见 `hooks/audit.ts::toIsoFromLocalInput`）。
+ */
+export interface ExecRecordFilters {
+  status?: string;
+  target_type?: string;
+  triggered_by?: string;
+  /** 子串匹配（后端转义了 LIKE 通配符，所以 `_` 是字面量）。 */
+  name?: string;
+  start?: string;
+  end?: string;
+}
+
+/** 参与"筛选了几个条件"计数的键。加字段时这里要一起加，否则空态文案会说少。 */
+const EXEC_FILTER_KEYS: (keyof ExecRecordFilters)[] = [
+  "status",
+  "target_type",
+  "triggered_by",
+  "name",
+  "start",
+  "end",
+];
+
+/** 实际生效的筛选条件个数（空值不算）。 */
+export function activeExecFilterCount(filters: ExecRecordFilters): number {
+  return EXEC_FILTER_KEYS.filter((k) => (filters[k] ?? "").trim() !== "").length;
 }
 
 export async function getExecRecord(id: number) {
