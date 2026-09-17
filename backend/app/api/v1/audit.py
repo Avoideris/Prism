@@ -48,6 +48,26 @@ def _check_vocabulary(field: str, value: str | None, allowed: frozenset[str]) ->
         )
 
 
+def _blank_to_none(value: str | None) -> str | None:
+    """空串按"没传"处理（§1.12e 发现）。
+
+    `?action=`（参数给了、值留空）在 FastAPI 里拿到的是**空串而不是 None**，
+    于是两个方向都错：
+
+    - **有取值域校验的**（`outcome` / `actor_type`）会 400，报文是
+      「只接受 ['denied', 'failure', 'success'] 之一，收到 ''」—— 用户看到的是
+      "这个值不合法"，而他的意思只是"这个筛选项我没填"。
+    - **没有取值域校验的**（`action` / `path` / `target_type` / `target_id` /
+      `request_id` / `method`）会拼出 `WHERE action = ''`，**静默返回空列表** ——
+      用户以为"这段时间没人做过这个动作"，而真相是筛选框留空了。
+      审计页上的误读代价尤其高：看到"零条越权"就放心了。
+
+    筛选值留空 = 不筛。这是所有调用方的共识（浏览器表单、脚本、前端 hook），
+    所以归一的唯一位置在这里，而不是"让每个调用方自己别发空值"。
+    """
+    return value or None
+
+
 @router.get(
     "",
     response_model=PageOut[AuditLogOut],
@@ -73,7 +93,19 @@ async def list_audit_logs(
     排序是 `created_at DESC, id DESC` —— **`id` 这个 tiebreaker 不能省**：
     同一秒内的多行若没有全序，`LIMIT/OFFSET` 翻页会重复或漏掉行
     （同一行在第二页再出现一次、另一行永远看不到）。
+
+    过滤值里的空串一律按"没传"处理（见 `_blank_to_none`）。
     """
+    # 空串归一必须在取值域校验**之前**：否则 `?outcome=` 会被当成非法值拒掉。
+    actor_type = _blank_to_none(actor_type)
+    action = _blank_to_none(action)
+    target_type = _blank_to_none(target_type)
+    target_id = _blank_to_none(target_id)
+    outcome = _blank_to_none(outcome)
+    method = _blank_to_none(method)
+    path = _blank_to_none(path)
+    request_id = _blank_to_none(request_id)
+
     _check_vocabulary("outcome", outcome, OUTCOMES)
     _check_vocabulary("actor_type", actor_type, ACTOR_TYPES)
 

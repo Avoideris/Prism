@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from app.core.sse import SSE_HEADERS, sse
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -42,9 +43,6 @@ FINISHED_TTL_SECONDS = 600
 _HEARTBEAT_SECONDS = 15.0
 
 
-def sse(obj: dict) -> str:
-    """把 dict 包成一条 SSE data 帧（与 `ai._sse` 同格式，供本模块自造帧用）。"""
-    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
 
 
 @dataclass

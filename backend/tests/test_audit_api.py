@@ -300,3 +300,66 @@ async def test_a_misspelled_filter_value_is_rejected_loudly(audit_db, params):
     res = await _get(app, "/api/v1/audit-logs", **params)
     assert res.status_code == 400
     assert "只接受" in res.json()["message"]
+
+
+# ==================== 6. 空串过滤值 = "不筛"（§1.12e）====================
+def test_blank_to_none_treats_only_empty_as_absent():
+    """单元面：只有空串与 None 归一成 None，别的值原样过（含空格）。"""
+    assert audit_api._blank_to_none("") is None
+    assert audit_api._blank_to_none(None) is None
+    assert audit_api._blank_to_none("POST") == "POST"
+    # 空格是"值"不是"空"：用户真在筛选框里打了空格，那就是他要筛的东西。
+    # 顺手 trim 会把筛选条件悄悄改掉（后端不做这层猜测，trim 由前端输入层负责）。
+    assert audit_api._blank_to_none(" ") == " "
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "outcome",
+        "actor_type",
+        "method",
+        "action",
+        "path",
+        "request_id",
+        "target_type",
+        "target_id",
+    ],
+)
+async def test_a_blank_filter_value_does_not_narrow_the_result(audit_db, field):
+    """`?field=`（参数给了、值留空）必须等价于"没传这个条件"。
+
+    这是 §1.12e 侦察时发现的真缺陷：`?action=` 在 FastAPI 里拿到的是**空串而不是
+    None**，于是拼出 `WHERE action = ''` —— **静默返回空列表**。审计页上用户会把它
+    读成"这段时间没人做过这个动作"，而真相只是筛选框留空了。审计页的误读代价尤其高：
+    看到"零条越权"就放心了。
+
+    带取值域校验的两个（`outcome` / `actor_type`）更早暴露：直接 400，
+    报文是「只接受 [...] 之一，收到 ''」—— 用户看到的是"这个值不合法"，
+    而他的意思只是"这一项我没填"。
+    """
+    await _seed(audit_db, 3)
+    app = _app(audit_db, _User("audit:view"))
+    baseline = (await _get(app, "/api/v1/audit-logs")).json()
+    blank = (await _get(app, "/api/v1/audit-logs", **{field: ""})).json()
+    assert baseline["total"] == 3  # 先确认基线不是空的，否则下面等于在比两个 0
+    assert blank["total"] == baseline["total"]
+
+
+async def test_a_real_filter_value_still_narrows(audit_db):
+    """反向锁：归一不能把**真值**也一起抹掉。
+
+    没有这条的话，把 `list_audit_logs` 里的过滤条件整段删掉也能让上面那条全绿
+    —— 那测的是"过滤没生效"，不是"空串不筛"。
+    """
+    await _seed(audit_db, 2, outcome=OUTCOME_SUCCESS)
+    await _seed(audit_db, 1, outcome=OUTCOME_DENIED)
+    app = _app(audit_db, _User("audit:view"))
+
+    denied = (await _get(app, "/api/v1/audit-logs", outcome=OUTCOME_DENIED)).json()
+    assert denied["total"] == 1
+    assert denied["items"][0]["outcome"] == OUTCOME_DENIED
+
+    # 空串与真值走同一条路，结果必须不同 —— 这才说明归一没有过度
+    blank = (await _get(app, "/api/v1/audit-logs", outcome="")).json()
+    assert blank["total"] == 3
