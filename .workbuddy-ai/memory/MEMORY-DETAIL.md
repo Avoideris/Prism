@@ -870,3 +870,81 @@ tests/test_js_precondition.py::test_perf_level_unknown_language_is_recorded
 **文档早就按"归位后"的位置写了链接**，说明这次归位是还原而不是新决定。
 （`docs/需求覆盖审计_2026-08-20.md:70` 仍把 `test.ps1` 列为项目入口 —— 那是一份
 **带日期的审计快照**，刻意不改：改了就篡改了当时的事实。）
+
+---
+
+## AI 用量计量（§1.12f · 2026-09-17）
+
+**提交**：`5a06d8a`（后端端点 + 空串归一收口）、`8d8ed0e`（前端页 + 数据层 + 菜单三处）。
+
+### 缺口与边界
+
+§1.12c 把四个 token 列落进了 `chat_messages`，但**没有任何查询入口** ——
+想知道"这个月用了多少 token、哪家在漏计量"只能连库敲 SQL（§23.5 记的就是这条）。
+本轮补读侧：`GET /ai/usage`（真分页）+ `GET /ai/usage/summary`（合计 + `by_provider` 分组）
++ 前端页 `/ai/usage` + 菜单三处。
+
+### 三条硬规则
+
+**① `NULL` ≠ `0`（本模块存在的理由）。**
+`total_tokens IS NULL` 有两种完全不同的成因：「这轮压根没连上模型」（正常，`model` 也为 NULL）
+与「连上了、但上游没回 usage」（**计量有洞**，靠 `usage_note` 标注）。
+- 行级：`ChatUsageOut` 的 token 字段全是 `int | None`，原样返回 `None`；
+- 汇总：`gap_rows` **只数 `usage_note IS NOT NULL`** —— "没连上模型"**不算洞**；
+- `SUM` 无行可加时给 0：那是"合计"的正确语义，与行级 NULL 不冲突（docstring 里写明）；
+- 前端 `formatTokens(null)` → `"—"`（`lib/hooks/aiUsage.ts`），**别写 `?? 0`**。
+渲染成 0 会让"洞"与"没用过"变成同一个数 —— 而这一列唯一的用途就是对账。
+
+**② 汇总单独一个端点，不塞进列表响应。**
+列表响应的形状是分页信封（`schemas/common.py::PageOut`）；混进合计会破掉
+"分页信封只有一个形状"这条约定，而前端 `isPageEnvelope` 正是靠这个形状把
+"后端换了返回结构"变成**响亮报错**。另：合计是**对整个结果集**的，不是当前页 ——
+对账时"本页 20 条加起来多少"翻一页数就变。
+
+**③ 两个端点的过滤条件共用一份 `_conditions()`。**
+各写一遍的症状是"列表的 `total` 与汇总的 `rows` 对不上"，而两边都不报错 ——
+**对账工具本身对不上账最难查**。
+
+### 权限点：用现成的 `ai:manage`，不新立
+
+§1.1b 的规矩是权限点按**端点域**切、不按页面切，而 `/api/v1/ai` 整个前缀已受 `ai:manage` 管
+（`test_rbac_guards.py::GUARDED_PREFIXES`）。新立一个点要同时改词表 + 菜单三处 +
+**给存量角色补勾**（§1.12e 踩过），却带不来任何"这一页该不该单独授权"的区分度。
+
+### 空串归一收口到 `app/core/query.py`
+
+`?provider=` 给的是**空串**不是 `None`，不归一会拼出 `WHERE provider = ''`
+**静默返回空列表**。`audit.py` 里那份实现迁到 `app/core/query.py`，`audit.py` 改为引用 ——
+**与 `core/body.py`（请求体解析单点）、`core/kv.py`（KV 解析单点）同一个理由**：
+同一件判断有两个以上消费方时，实现只能有一份。`audit.py` 保留 `_blank_to_none` 名字
+（`test_audit_api.py` 直接调它）。
+
+### 变异验证：7 发全抓住，但 **M6 第一轮漏了**
+
+M1 空串归一失效 / M2 丢 tiebreaker / M3 token 字段把 NULL 变 0 / M4 不限制 assistant /
+M5 摘掉权限守卫 / M6 `gap_rows` 数错东西 / M7 **打判据本身**（改测试期望值）。
+
+**M6 漏的原因**：夹具只有"有 token 无 note"与"有 note 无 token"两类行 ——
+"数 note 非空"与"数 token 为空"给出**同一个数**，判据根本分不出对错。
+补一行"**没连上模型**（NULL token、无 note）"后抓住。
+> **夹具不区分，判据就是空的** —— 与"0 红先分清变异无效还是判据漏输入"同源。
+
+### `tsc` 抓出两处「同一件事有两份」（报错位置都指向别处）
+
+1. **`TS2308` barrel 名字撞车**：`frontend/src/lib/hooks.ts` 是 `export *` 的 barrel，
+   `hooks/audit.ts` 已有 `activeFilterCount`，新 hook 也叫这个名 →
+   **报错落在 barrel 那一行，看不出是谁撞的**。改名 `activeUsageFilterCount`。
+2. **`TS2345` 类型声明分了两处**：`toQueryString` 的参数类型与 `usePagedApi` 的
+   `extraQuery` 各写了一遍。把前者放宽到收 `boolean`（三态筛选 `gaps` 需要）后，
+   **报错落在调用方**。收口成一个导出的 `lib/swr.ts::QueryValue`，两处共用。
+   > 语义写进类型注释：`false` **会被发出去**（`String(false)` = `"false"` 非空）——
+   > 这正是"只看无缺口"需要的，`false` 与"不传"是两件事。
+
+### 未覆盖
+
+真机冒烟没做（只到三口径 + 后端用例）；**金额换算没有**（价格表不在系统里）；
+**缓存类 token 未单列**（要动写入侧，读侧补不了）；`usage_note` 未按供应商细分；
+`provider` 是"真正答话那条"的、**不是**"尝试过哪些"；没有导出（CSV/JSON）；
+没有按天/按模型分桶；`session_id` 没做成跳转链接。
+`_conditions()` 的"共用一份"只有行为断言（`summary.rows == list.total`），
+没有源码级守卫禁止再写一份。
