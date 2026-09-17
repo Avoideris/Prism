@@ -64,6 +64,22 @@ RUN apt-get update \
         git ca-certificates tzdata unixodbc \
     && rm -rf /var/lib/apt/lists/*
 
+# ── 非 root 运行身份 ────────────────────────────────────────────────────────────
+#
+# 为什么必须有这一段：容器里跑的是**用户提供的代码**（前置脚本、导入的技能、UI 用例、
+# 压测脚本）。以 root 跑意味着任何一次脚本逃逸都直接是容器内 root，配上内核提权漏洞
+# 或误挂的 docker.sock 就能落到宿主 root。降权不能消除逃逸，但把"逃出去=拿到 root"
+# 变成"逃出去=拿到一个只能写自己那几个目录的普通用户"。
+#
+# uid/gid 写死 10001 而不是让系统随机分配：三个 bind mount（uploads、reports_output、
+# .secrets）的属主在**宿主**上，容器内的 uid 必须与宿主目录属主的数字一致才写得进去。
+# 数字固定，已有部署才有一条确定的迁移命令可执行（见 docker-entrypoint.sh 的提示）。
+ARG APP_UID=10001
+ARG APP_GID=10001
+RUN set -eux; \
+    groupadd --gid "$APP_GID" appuser; \
+    useradd --uid "$APP_UID" --gid "$APP_GID" --create-home --shell /usr/sbin/nologin appuser
+
 WORKDIR /app/backend
 
 COPY requirements.txt ./
@@ -146,10 +162,29 @@ RUN set -eux; \
 #    保证 WITH_CHROMIUM=false 单独用录制时也不缺字体。apt 重复装是幂等的。）
 # ln index.html：让 http://<host>:6080/ 直接进 VNC 页面，不用手打 /vnc.html。
 
-COPY . .
+COPY --chown=appuser:appuser . .
 
 # 入口脚本可能带着 Windows 的 CRLF 进镜像，sh 会报 "\r: not found"，这里就地剥掉。
 RUN sed -i 's/\r$//' docker-entrypoint.sh && chmod +x docker-entrypoint.sh
+
+# 运行期要写的目录先建好并交给 appuser。这一步必须在切 USER **之前**：
+# 切完就没有 chown 的权限了。空目录也要建 —— bind mount 挂上来时 docker 会用
+# 宿主目录覆盖这里的内容，但没挂 mount 的部署（docker run 裸跑）就靠这几行。
+#
+# /ms-playwright 刻意不 chown：浏览器内核是 root 装的 755，appuser 只读即可执行；
+# 给它写权限反而让逃逸出来的脚本能改浏览器二进制。
+# /tmp/.X11-unix 也要预建：服务器录制（WITH_RECORDER_VNC=true）时 Xvfb 要在那里建
+# unix socket。root 跑会自己建，非 root 建不出来 → 录制起不来，而现场只有一句
+# "Missing X server or $DISPLAY"，很难反查到是权限问题。
+RUN set -eux; \
+    mkdir -p uploads reports_output/allure reports_output/html reports_output/perf \
+             runtime logs .secrets; \
+    chown -R appuser:appuser /app/backend; \
+    mkdir -p /tmp/.X11-unix; \
+    chmod 1777 /tmp/.X11-unix
+
+# 到此为止都需要 root（apt / pip / playwright install / chown）。之后一律降权。
+USER appuser
 
 EXPOSE 3088
 

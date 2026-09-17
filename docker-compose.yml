@@ -117,6 +117,24 @@ services:
     # `python -m playwright codegen` → node driver → chrome 三层子进程，
     # 没有 init 的话退出的孙进程会一直挂成 <defunct> 攒在容器里。
     init: true
+    # ── 降权与限额 ──────────────────────────────────────────────────────────
+    # 镜像里已经 USER appuser(10001)，这里再收三样内核层面的能力：
+    #
+    # cap_drop ALL：这个容器一个 capability 都不需要。绑的是 3088（非特权端口）、
+    #   不改网络、不 mount。留着 CAP_NET_RAW / CAP_CHOWN 之类只是给逃逸出来的
+    #   进程多几件工具。
+    # no-new-privileges：禁止通过 setuid 二进制提权。Debian 底子里 su/mount/passwd
+    #   都带 setuid 位，没这一条的话降权到 appuser 也可能被绕回去。
+    # pids_limit：跑用户脚本的容器必须有这个上限。一个 `while True: fork()` 的前置
+    #   脚本能把宿主的 pid 表打满，那时受影响的不是这一个容器而是整台机器。
+    #   512 留的是余量而非实测值：正常峰值是 uvicorn + 若干 pytest/locust 子进程 +
+    #   录制那三层（codegen → node → chrome，chrome 自己就有十几个进程）。
+    #   真撞上限会表现为"起不了新进程"，日志里是 fork/BlockingIOError，按需上调。
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
     depends_on:
       mysql:
         condition: service_healthy
@@ -234,6 +252,30 @@ services:
       # 服务器：在 .env 里写 BIND_HOST=0.0.0.0，然后 http://<服务器IP>:3066
       #        —— 但先把口令改强、再用防火墙只放行自己的 IP，见 .env.docker.example。
       - "${BIND_HOST:-127.0.0.1}:${FRONTEND_HOST_PORT:-3066}:3066"
+
+  # 分布式压测施压节点，可选。启用：docker compose --profile perf up -d --scale perf-worker=4
+  # 并在根目录 .env 里设 PERF_ENGINE=distributed。复用 backend 镜像（locust 已在生产
+  # 依赖里），command 覆盖入口跑 worker 守护（docker-entrypoint.sh 对显式命令直接 exec）。
+  # worker 连 master 走 compose 网络服务名（backend:5557），端口不映射到宿主机。
+  # PERF_ENGINE=local（默认）时这个服务起了也闲置——不收配置就不施压。
+  perf-worker:
+    build:
+      context: ./backend
+      args:
+        IMAGE_PREFIX: ${IMAGE_PREFIX-docker.m.daocloud.io/library/}
+        PIP_INDEX_URL: "${PIP_INDEX_URL:-}"
+    profiles: ["perf"]
+    restart: unless-stopped
+    init: true
+    depends_on:
+      backend:
+        condition: service_started
+    environment:
+      PERF_MASTER_HOST: backend
+      PERF_MASTER_BIND_PORT: "${PERF_MASTER_BIND_PORT:-5557}"
+      TZ: ${TZ:-Asia/Shanghai}
+      # worker 进程只 import locust 与引擎工厂，不碰数据库/密钥——不透传 DATABASE_URL
+      # /SECRET_KEY（与 core/child_env.py 的剥离约定同口径）。
 
   # SSE 背板，可选。只有一个消费者（services/exec_stream.py），ping 不通就退回进程内总线。
   # 单实例部署不需要它；要用就 docker compose --profile redis up -d，
