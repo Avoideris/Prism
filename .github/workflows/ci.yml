@@ -12,6 +12,14 @@
 #      OCR 依赖（ddddocr）在上面第 1 条里被过滤掉了，且 runner 没有 X server。
 #      `run-tests.ps1` 在本机也是把它们拆成独立会话跑的。这是**已知的覆盖缺口**，
 #      不是"跑过了"。
+#   4. **JS 前后置脚本在 CI 上不执行**：quickjs 同样在第 1 条里被过滤（Linux 上不一定有
+#      现成 wheel），所以 `tests/test_js_precondition.py` 里"JS 真的在跑"那一组
+#      （`@requires_quickjs`）**整体跳过**（11 条）—— 这是**第二条已知的覆盖缺口**：
+#      JS 沙箱的边界（没有 `require` / `setTimeout` / `fetch`、`console` 是本仓补的）
+#      在 CI 上得不到验证。
+#      「未知语言 / 未装 quickjs 必须留痕」那一类**照常跑**，它们证明的是降级行为本身。
+#      **注意**：这一组原来是硬断言"本机装了 quickjs"，在本 job 里**必然红** ——
+#      一条常驻红会把真正的新红淹掉，所以改成诚实跳过（见该文件顶部的 `requires_quickjs`）。
 name: CI
 
 on:

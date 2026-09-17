@@ -3,8 +3,11 @@
 这一组要钉的不是"有没有 run_pre_js 这个函数"（那早就有），而是三件更容易在后续
 改动里悄悄失效的事：
 
-1. **JS 真的在跑**，不是被跳过：quickjs 在 `requirements.txt` 里是硬依赖、本机已装，
-   所以 `run_pre_js` 必须回 ``ok=True``；前置与后置两条路都要证明。
+1. **JS 真的在跑**，不是被跳过：quickjs 在 `requirements.txt` 里是硬依赖，本机装了
+   就必须回 ``ok=True``；前置与后置两条路都要证明。
+   **但 CI 上它被过滤掉了**（`.github/workflows/ci.yml` 头部第 1 条：Linux 上不一定有
+   现成 wheel）→ 这一组用 `@requires_quickjs` **诚实跳过**，并在 reason 里写明这是
+   **已知的覆盖缺口**。缺件报红等于把"没装包"说成"功能坏了"。
 2. **沙箱边界是真的**（不是文档里写的）：`require` / `setTimeout` / `fetch` 在
    QuickJS 上下文里没有，`console` 是本仓在 `_JS_PRELUDE` 里补的——所以不能给
    "console 是运行环境自带的" 这种错觉留口子。
@@ -29,24 +32,43 @@ from app.runner.pytest_driver import ExecSession, run_postcondition
 
 REQUIREMENTS = Path(__file__).resolve().parents[1] / "requirements.txt"
 
+# CI 会过滤掉 quickjs（见 `.github/workflows/ci.yml` 头部第 1 条），而本仓对它的态度是
+# **探测式降级**：没装时 `run_pre_js` 回 ``skipped`` 并留痕，不诈称执行。
+# 所以"JS 真的在跑"这一类用例在缺件时必须**诚实跳过**、不是报红 —— 报红会把
+# "环境缺件"说成"代码坏了"，而 CI 上这个缺件是**故意的**。
+# 「跑不了的时候必须留痕」那一类（未知语言 / 未装 quickjs 的降级提示）照常跑。
+requires_quickjs = pytest.mark.skipif(
+    not pre_mod._quickjs_available(),
+    reason="本机没有 quickjs（CI 会过滤掉它，见 .github/workflows/ci.yml）："
+           "JS 执行类用例跳过，属**已知的覆盖缺口**；降级留痕类仍会跑。"
+           "装法：pip install quickjs",
+)
+
 
 # ==================== 1. JS 真的在跑 ====================
 
 
-def test_quickjs_is_actually_available():
-    """前置条件：本机装了 quickjs。
+def test_quickjs_availability_is_declared_not_assumed():
+    """把"本机有没有 quickjs"做成一条**看得见**的结果，而不是让它静默消失。
 
-    装不上时下面的用例会全线飘红，与其让人对着"set_var 没生效"排查半天，不如
-    在这里一句话说清是环境缺件。quickjs 是二进制 wheel，换平台可能没有对应
-    wheel——真遇到那种机器，这条的报错就是答案。
+    有 → 通过，下面那批"JS 真的在跑"照跑。
+    没有 → **跳过并写明原因**（CI 上就是这样）。quickjs 是二进制 wheel，换平台可能
+           没有对应 wheel —— 真遇到那种机器，这条的 reason 就是答案。
+
+    **为什么这里不报红**：缺件是环境事实，不是代码坏了。原来这里写的是
+    `assert _quickjs_available()`，在 CI 上**必然红**（CI 故意过滤掉 quickjs），
+    于是"CI 有一条常驻红"会被当成噪声，真正的新红反而没人看。
+    "跑不了的时候必须留痕"这件事由下面第 3 组用例负责证明，不靠这条。
     """
-    assert pre_mod._quickjs_available(), (
-        "未安装 quickjs，JS 前后置脚本会全部降级为 skipped。"
-        "装法：venv\\Scripts\\python.exe -m pip install quickjs "
-        "-i https://pypi.tuna.tsinghua.edu.cn/simple"
-    )
+    if not pre_mod._quickjs_available():
+        pytest.skip(
+            "本机没有 quickjs（CI 会过滤掉它，见 .github/workflows/ci.yml 头部第 1 条）"
+            "→ JS 前后置脚本降级为 skipped，本文件里「JS 真的在跑」那一组全部跳过。"
+            "这是**已知的覆盖缺口**，不是「跑过了」。装法：pip install quickjs"
+        )
 
 
+@requires_quickjs
 def test_js_precondition_really_executes_and_writes_variables():
     """`set_var` / `VARIABLES` / `console.log` / 中文，四样一起过。
 
@@ -66,6 +88,7 @@ def test_js_precondition_really_executes_and_writes_variables():
     assert res["output"] == "准备完成 中文入参", repr(res["output"])
 
 
+@requires_quickjs
 def test_js_postcondition_really_executes():
     """后置走的是同一个沙箱：`run_postcondition` 的 js 分支必须真跑。
 
@@ -84,6 +107,7 @@ def test_js_postcondition_really_executes():
     assert res["teardown"]["status"] == "ok", res["teardown"]
 
 
+@requires_quickjs
 def test_js_alias_lang_js_is_accepted():
     """`js` 是历史别名：前端下拉不发这个值，但老数据里可能存着。
 
@@ -99,6 +123,7 @@ def test_js_alias_lang_js_is_accepted():
     assert res["teardown"]["status"] == "ok", res["teardown"]
 
 
+@requires_quickjs
 def test_js_precondition_feeds_the_step_url_end_to_end():
     """端到端：接口资产上的 JS 前置 → `set_var` → 该步 URL 的 `${var}` 被替掉。
 
@@ -135,6 +160,7 @@ def test_js_precondition_feeds_the_step_url_end_to_end():
 # ==================== 2. 沙箱边界 ====================
 
 
+@requires_quickjs
 @pytest.mark.parametrize(
     "expr",
     ["require('fs')", "setTimeout(function(){}, 1)", "fetch('http://x')"],
@@ -151,6 +177,7 @@ def test_node_only_globals_are_absent(expr):
     assert "ReferenceError" in (res.get("error") or ""), res.get("error")
 
 
+@requires_quickjs
 def test_console_is_provided_by_our_own_prelude():
     """`console` 不是运行环境自带的，是本仓 `_JS_PRELUDE` 补的。
 
@@ -164,6 +191,7 @@ def test_console_is_provided_by_our_own_prelude():
     assert res["output"] == "x", repr(res["output"])
 
 
+@requires_quickjs
 def test_infinite_loop_is_cut_off_by_the_time_limit():
     """`while(true){}` 必须被掐断，且报错要说人话。
 
@@ -324,6 +352,7 @@ def test_language_table_has_a_single_source_of_truth():
     )
 
 
+@requires_quickjs
 def test_js_result_shape_matches_python_so_the_panel_can_render_both():
     """JS 的返回结构必须与 Python 逐键对齐。
 
