@@ -15,8 +15,9 @@
      自己）和**收到的报文**（证接口资产的 headers/params/body 真发出去了——旧实现只发
      method+url，缺失不报错，只让被测接口回 4xx，看着像"被测服务的问题"）。
   ② 造两个接口资产（GET 带 query params、POST 带自定义头 + JSON 体；绝对 URL 绕开环境
-     拼接）→ 建计划 → 建线程组 → POST /perf/run。
-  ③ 断言指标是真数据：engine / total / tps / avg_rt / error_rate 互相对得上，
+     拼接）→ 建计划 → 建线程组 → POST /perf/run 立案。
+  ③ 订阅 `GET /perf/results/{id}/stream`：压测真正的负载窗口在这里——逐秒 tick、
+     终帧 metrics、活性探针（压测中其它接口还答不答）三样一起取证；指标间互相对得上，
      且与回声服务侧独立计数一致；装了 locust 就必须真用 locust，不许静默降级。
   ④ 读回 `GET /perf/plans/{id}/results`：人事后是从历史里看的，那条路是从表里读的。
 
@@ -76,6 +77,42 @@ def call(method: str, path: str, body=None, tok: str | None = None, timeout: int
         return 0, f"{type(exc).__name__}: {exc}"
 
 
+def stream_perf(tok: str, rid, timeout: int = 180):
+    """订阅一次压测的 SSE 流：GET /perf/results/{rid}/stream，读到服务端收线。
+
+    后端会先重放历史帧再跟随，终帧（done/stopped/failed）后服务端关闭流。
+    返回 (ticks, terminal_frame, wall_seconds)。
+    """
+    req = urllib.request.Request(
+        f"{API}/perf/results/{rid}/stream",
+        headers={"Authorization": f"Bearer {tok}", "Accept": "text/event-stream"},
+    )
+    ticks: list[dict] = []
+    terminal: dict | None = None
+    t0 = time.time()
+    try:
+        with _opener.open(req, timeout=timeout) as resp:
+            buf = b""
+            for raw in resp:
+                buf += raw
+                while b"\n\n" in buf:  # SSE 以空行分帧，半帧留缓冲
+                    frame, buf = buf.split(b"\n\n", 1)
+                    for line in frame.decode("utf-8", "replace").splitlines():
+                        if not line.startswith("data:"):
+                            continue  # ": keep-alive" 注释帧走这里
+                        try:
+                            evt = json.loads(line[5:].strip())
+                        except json.JSONDecodeError:
+                            continue
+                        if evt.get("type") == "tick":
+                            ticks.append(evt.get("tick") or {})
+                        elif evt.get("type") in ("done", "stopped", "failed", "idle"):
+                            terminal = evt
+    except Exception as exc:  # noqa: BLE001  流断了也要能拿着已收的帧往下判
+        print(f"  [WARN] 流读取异常：{type(exc).__name__}: {exc}")
+    return ticks, terminal, time.time() - t0
+
+
 # ---------- ① 回声服务 ----------
 class _Echo(BaseHTTPRequestHandler):
     """被压目标：数请求数，并留下「收到的到底是什么报文」的取证。
@@ -90,6 +127,9 @@ class _Echo(BaseHTTPRequestHandler):
     seen_headers: set[str] = set()
     seen_bodies: set[str] = set()
     seen_paths: set[str] = set()
+    # 逐请求报文（供场景取证：whoami 的 X-Auth 头值要逐请求看）。
+    # 压测每秒几百请求、每请求留一份 dict，5 秒的量级内存毫无压力。
+    received: list[dict] = []
     lock = threading.Lock()
 
     def _reply(self) -> None:
@@ -103,7 +143,13 @@ class _Echo(BaseHTTPRequestHandler):
                 _Echo.seen_headers.add(self.headers["X-Prism-Perf"])
             if raw:
                 _Echo.seen_bodies.add(raw.decode("utf-8", "replace"))
-        payload = b'{"ok":true}'
+            _Echo.received.append({"path": self.path, "headers": dict(self.headers)})
+        # 登录路径回固定 token，供「提取器→变量→后续请求」链路取证：
+        # /perf/whoami 收到的 X-Auth 头是不是 /perf/login 回的那个值，一眼可判。
+        if self.path.startswith("/perf/login"):
+            payload = b'{"ok":true,"token":"e2e-token-123"}'
+        else:
+            payload = b'{"ok":true}'
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -144,8 +190,12 @@ def main() -> int:  # noqa: C901
     try:
         # ---------- ② 造资产 → 建计划/线程组 ----------
         print("\n== ② 造接口资产 + 计划 + 线程组 ==")
-        # 两个接口：一个 GET 带 query params，一个 POST 带自定义头 + JSON 体。
-        # 后者专门用来证「接口资产的 headers/body 真被发出去了」。
+        # 四个接口，各证一件事：
+        #   GET ping    —— query params 真发出去（旧实现只发 method+url）；
+        #   POST echo   —— 自定义头 + JSON 体真发出去；
+        #   POST login  —— 提取器从响应取 token（场景五件套：变量链路的起点）；
+        #   GET whoami  —— ${token} 渲染进请求头 + 断言（提取-变量-断言链路的终点）。
+        # 权重：login/whoami 配 2，ping/echo 配 1——压完后回声侧计数比可判加权生效。
         wanted = [
             {
                 "project_id": pid,
@@ -162,13 +212,32 @@ def main() -> int:  # noqa: C901
                 "headers": json.dumps([{"key": "X-Prism-Perf", "value": "gate"}]),
                 "body": json.dumps({"from": "prism-perf-gate"}),
             },
+            {
+                "project_id": pid,
+                "name": "取证 压测目标 登录（提取 token）",
+                "method": "POST",
+                "path": f"http://127.0.0.1:{ECHO_PORT}/perf/login",
+                "extractors": json.dumps([
+                    {"name": "token", "source": "body", "expr": "$.token"},
+                ]),
+            },
+            {
+                "project_id": pid,
+                "name": "取证 压测目标 鉴权（断言+变量）",
+                "method": "GET",
+                "path": f"http://127.0.0.1:{ECHO_PORT}/perf/whoami",
+                "headers": json.dumps([{"key": "X-Auth", "value": "${token}"}]),
+                "assertions": json.dumps([
+                    {"type": "contains", "expected": "ok"},
+                ]),
+            },
         ]
         for spec in wanted:
             status, api = call("POST", "/design/apis", spec, tok)
             if status == 200 and (api or {}).get("id"):
                 api_ids.append(api["id"])
-        ok("两个接口资产建好（绝对 URL，压测不依赖环境）", len(api_ids) == 2, str(api_ids))
-        if len(api_ids) != 2:
+        ok("四个接口资产建好（含提取器与断言两件）", len(api_ids) == 4, str(api_ids))
+        if len(api_ids) != 4:
             return 1
 
         status, res = call("POST", "/perf/plans", {"project_id": pid, "name": "取证 性能计划"}, tok)
@@ -176,26 +245,29 @@ def main() -> int:  # noqa: C901
         ok("性能计划建好", status == 200 and bool(plan_id), str(res)[:120])
 
         users, duration, spawn = 8, 5, 4
+        # 权重 [1,1,2,2]：ping/echo 各 1/6，login/whoami 各 2/6
         status, res = call(
             "POST",
             f"/perf/plans/{plan_id}/groups",
             {"name": "取证 基准压测", "users": users, "spawn_rate": spawn,
-             "duration_sec": duration, "api_ids": api_ids},
+             "duration_sec": duration, "api_ids": api_ids,
+             "api_weights": [1, 1, 2, 2]},
             tok,
         )
         group_id = ((res or {}).get("data") or {}).get("id")
-        ok("线程组建好", status == 200 and bool(group_id), str(res)[:120])
+        ok("线程组建好（带权重）", status == 200 and bool(group_id), str(res)[:120])
         if not group_id:
             return 1
 
-        # 线程组读回来：users/duration/spawn_rate 三个入参别在往返里丢
+        # 线程组读回来：users/duration/spawn_rate/weights 别在往返里丢
         status, groups = call("GET", f"/perf/plans/{plan_id}/groups", tok=tok)
         g = next((x for x in ((groups or {}).get("data") or []) if x["id"] == group_id), {})
-        ok("线程组参数原样读回", g.get("users") == users and g.get("duration_sec") == duration
-           and g.get("spawn_rate") == spawn, json.dumps(g, ensure_ascii=False))
+        ok("线程组参数原样读回（含权重数组）", g.get("users") == users and g.get("duration_sec") == duration
+           and g.get("spawn_rate") == spawn and g.get("api_weights") == [1, 1, 2, 2],
+           json.dumps(g, ensure_ascii=False))
 
         # ---------- ③ 压测：另起活性探针 ----------
-        print(f"\n== ③ 压测 {users} 并发 × {duration}s（同时探后端还答不答）==")
+        print(f"\n== ③ 压测 {users} 并发 × {duration}s（立案 → 订阅 SSE 逐秒帧；同时探后端还答不答）==")
         probe = {"ok": 0, "bad": 0, "worst_ms": 0.0}
         stop = threading.Event()
 
@@ -213,24 +285,37 @@ def main() -> int:  # noqa: C901
 
         echo_before = echo_total()
         t0 = time.time()
-        status, run = call("POST", "/perf/run", {"group_id": group_id, "env_id": None}, tok, timeout=90)
-        wall = time.time() - t0
+        status, run = call("POST", "/perf/run", {"group_id": group_id, "env_id": None}, tok, timeout=30)
+        accepted_wall = time.time() - t0
+        ok("立案立刻返回（同步时代这里要吊满整个 duration）",
+           status == 200 and (run or {}).get("data", {}).get("status") == "running",
+           f"{accepted_wall:.1f}s {str(run)[:160]}")
+        if status != 200:
+            stop.set()
+            return 1
+        data = (run or {}).get("data") or {}
+        rid = data.get("result_id")
+
+        # 实时帧是压测真正的负载窗口：订阅 SSE 到服务端收线（终帧后服务端会关闭流）
+        ticks, terminal, stream_wall = stream_perf(tok, rid)
         stop.set()
         pt.join(timeout=10)
 
-        print(f"  HTTP {status}  墙钟 {wall:.1f}s")
+        print(f"  立案 {accepted_wall:.1f}s · 流历时 {stream_wall:.1f}s · tick {len(ticks)} 帧")
         print(f"  压测期间 GET /perf/plans：成功 {probe['ok']} 次 / 失败 {probe['bad']} 次"
               f" / 最慢 {probe['worst_ms']:.0f}ms")
-        ok("压测请求本身返回了（没把事件循环卡死）", status == 200, str(run)[:200])
         ok("压测期间其它接口照样答（后端没被 monkey_patch 冻住）",
            probe["ok"] > 0 and probe["bad"] == 0, f"ok={probe['ok']} bad={probe['bad']}")
-        if status != 200:
-            return 1
+        ok("收到了逐秒 tick（SSE 实时图的数据源）", len(ticks) > 0, f"{len(ticks)} 帧")
+        ok("终帧是 done（订阅者靠它收线）", (terminal or {}).get("type") == "done",
+           str((terminal or {}).get("type")))
 
-        data = (run or {}).get("data") or {}
-        m = data.get("metrics") or {}
+        m = (terminal or {}).get("metrics") or {}
         print("  metrics: " + json.dumps(m, ensure_ascii=False))
         echo_hits = echo_total() - echo_before
+        ok("tick 的累计口径与终态对得上（末帧 total ≤ 终态 total）",
+           not ticks or (ticks[-1].get("total") or 0) <= (m.get("total") or 0),
+           f"tick={ticks[-1].get('total') if ticks else '—'} vs total={m.get('total')}")
 
         ok("引擎报了名字", bool(m.get("engine")), str(m.get("engine")))
         # locust 装着就必须真用 locust；静默降级 httpx 属于「装了但零 import」那类偏移
@@ -260,13 +345,42 @@ def main() -> int:  # noqa: C901
             bodies_seen = set(_Echo.seen_bodies)
             paths_seen = set(_Echo.seen_paths)
         print("  回声侧按端点计数：" + json.dumps(hit_keys, ensure_ascii=False))
-        ok("两个接口都被压到（多接口线程组是轮转的）",
-           len([k for k, v in hit_keys.items() if v > 0]) == 2, str(list(hit_keys)))
+        ok("四个接口都被压到（含登录/鉴权两件场景资产）",
+           len([k for k, v in hit_keys.items() if v > 0]) == 4, str(list(hit_keys)))
         ok("接口资产的 query params 发到了目标",
            any("probe=prism" in p for p in paths_seen), str(list(paths_seen))[:160])
         ok("接口资产的自定义请求头发到了目标", "gate" in headers_seen, str(headers_seen))
         ok("接口资产的 JSON 请求体发到了目标",
            any("prism-perf-gate" in b for b in bodies_seen), str(list(bodies_seen))[:160])
+
+        # ---------- ③b 场景五件套取证：提取→变量→断言→加权 ----------
+        print("\n== ③b 场景取证（提取器/变量/断言/加权）==")
+        ok("四个接口都被压到（含登录/鉴权两件场景资产）",
+           len([k for k, v in hit_keys.items() if v > 0]) == 4, str(list(hit_keys)))
+        with _Echo.lock:
+            all_received = list(_Echo.received)
+            whoami_hits = _Echo.hits.get("GET /perf/whoami", 0)
+        ok("whoami 接口被压到（提取-变量链路跑过）", whoami_hits > 0, str(whoami_hits))
+        auth_values = {
+            r["headers"].get("X-Auth") for r in all_received
+            if r["path"].startswith("/perf/whoami")
+        }
+        ok("登录接口提取的 token 渲染进了后续请求（X-Auth: e2e-token-123）",
+           "e2e-token-123" in auth_values, str(sorted(v for v in auth_values if v)[:5]))
+        ok("token 是登录后才有值的（不是模板字面量）", "${token}" not in auth_values,
+           str(sorted(v for v in auth_values if v)[:5]))
+        # 断言（contains ok）全过：错误率应为 0——断言参与了成功判定
+        ok("断言全过时错误率为 0（断言参与了成功判定）", (m.get("error_rate") or 0) == 0,
+           str(m.get("error_rate")))
+        # 加权轮转：权重 [1,1,2,2] → (ping+echo):(login+whoami) ≈ 1:2（±40% 给轮转相位差）
+        ping_n, echo_n = hit_keys.get("GET /perf/ping", 0), hit_keys.get("POST /perf/echo", 0)
+        login_n, whoami_n = hit_keys.get("POST /perf/login", 0), hit_keys.get("GET /perf/whoami", 0)
+        light, heavy = (ping_n + echo_n) / 2, (login_n + whoami_n) / 2
+        ratio = heavy / light if light else 0
+        ok(f"加权轮转流量比 ≈ 2:1（实测 {ratio:.2f}）", 1.2 <= ratio <= 2.8,
+           json.dumps(hit_keys, ensure_ascii=False))
+        # 高频错误榜：断言全过时没有失败样本，top_errors 应为空/缺省（诚实退化）
+        print(f"  top_errors: {json.dumps(m.get('top_errors'), ensure_ascii=False)}")
 
         # ---------- ④ 事后从历史里读回来 ----------
         print("\n== ④ 压测历史（人事后看的那条路，从表里读）==")
@@ -308,7 +422,7 @@ def main() -> int:  # noqa: C901
            bool(hist) and sum(b.get("count", 0) for b in hist) == m.get("total"),
            f"{len(hist)} 桶 合计 {sum(b.get('count', 0) for b in hist)} vs total {m.get('total')}")
         per_api = m.get("per_api") or []
-        ok("逐接口明细两行（GET+POST 都被压到）", len(per_api) == 2,
+        ok("逐接口明细四行（四件接口资产都在）", len(per_api) == 4,
            json.dumps([r.get("name") for r in per_api], ensure_ascii=False))
         ok("逐接口计数之和=总请求", sum(r.get("count", 0) for r in per_api) == m.get("total"),
            f"{sum(r.get('count', 0) for r in per_api)} vs {m.get('total')}")

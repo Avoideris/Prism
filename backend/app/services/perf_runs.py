@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from app.core.sse import SSE_HEADERS, sse
 import threading
 import time
 from dataclasses import dataclass, field
@@ -46,9 +47,6 @@ _HEARTBEAT_SECONDS = 15.0
 _TERMINAL_TYPES = {"done", "stopped", "failed"}
 
 
-def sse(obj: dict) -> str:
-    """把 dict 包成一条 SSE data 帧（与 chat_runs.sse 同格式，各自独立小函数）。"""
-    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
 
 
 def _is_terminal(frame: str) -> bool:
@@ -173,7 +171,7 @@ def live_run_count() -> int:
 def start_run(result_id: int, **ctx: Any) -> PerfRun:
     """把一次压测挂成后台 run。ctx 见 PerfRun 字段——全部由 API 层在**请求会话内**
     组装成静态值：请求会话随响应关闭，后台任务里绝不复用它查库（需要库时自己开
-    async_session_maker，与 execution._run_in_background 同纪律）。"""
+    async_session_maker，与 exec_queue.run_job 同纪律）。"""
     prune()
     run = PerfRun(result_id=result_id, **ctx)
     run.loop = asyncio.get_running_loop()

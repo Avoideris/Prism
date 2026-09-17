@@ -206,9 +206,9 @@ def _run_load(
                         # 前置失败不真发请求（发了也全 4xx，只会污染指标），
                         # 直接按失败采样。on_start 失败时再睡一小拍避免空转热循环；
                         # per_request 失败不睡——它本身已经花了取图+OCR 的真实耗时。
-                        samples.append({
-                            "rt": 0, "ok": False, "ts": time.time(), "name": name, "err": err,
-                        })
+                        samples.append(perf_scenario.build_sample(
+                            rt=0, ok=False, name=name, err=err,
+                        ))
                         if per_req_err is None:
                             time.sleep(min(per_user_interval, 1.0) if per_user_interval else 0.2)
                         continue
@@ -230,43 +230,20 @@ def _run_load(
                         )
                         perf_scenario.record_request_sample(
                             requests,
-                            {
-                                "ts": time.time(),
-                                "name": name,
-                                "method": t["method"],
-                                "url": t["url"],
-                                "req_headers": t.get("headers") or {},
-                                "req_params": t.get("params") or {},
-                                "req_body": perf_scenario.truncate_text(t.get("body"), 4000),
-                                "status_code": status_code,
-                                "resp_body": perf_scenario.truncate_text(body, 16000),
-                                "rt_ms": duration_ms,
-                                "ok": ok,
-                                **({"err": err} if err else {}),
-                                **({"assertions": assertion_rows} if assertion_rows else {}),
-                            },
+                            perf_scenario.build_request_sample(
+                                name=name, t=t, rt_ms=duration_ms, ok=ok, err=err,
+                                status_code=status_code, body=body,
+                                assertion_rows=assertion_rows or None,
+                            ),
                             cap=perf_scenario.REQUEST_SAMPLES_CAP,
                         )
                     except Exception as exc:  # noqa: BLE001  连接失败也是一次有效样本
                         duration_ms = int((time.time() - t0) * 1000)
                         err = f"连接失败: {type(exc).__name__}: {exc}"
-                    samples.append(
-                        {
-                            "rt": duration_ms,
-                            "ok": ok,
-                            "ts": time.time(),
-                            "name": name,
-                            **({"err": err} if err else {}),
-                            # 错误样本的报文细节（错误钻取）：只留失败请求的，节省内存
-                            **({
-                                "err_detail": {
-                                    "status_code": status_code,
-                                    "body": (body if isinstance(body, str)
-                                             else json.dumps(body, ensure_ascii=False))[:20000],
-                                }
-                            } if not ok and err else {}),
-                        }
-                    )
+                    samples.append(perf_scenario.build_sample(
+                        rt=duration_ms, ok=ok, name=name, err=err,
+                        status_code=status_code, body=body,
+                    ))
                     if per_user_interval and not stopped():
                         time.sleep(per_user_interval)
         finally:
@@ -316,11 +293,16 @@ def _run_load(
         if pre_pool is not None:
             pre_pool.close()
 
+    # 峰值并发 = 实测在场人数的逐秒高水位。不能用 started_users：它只增不减
+    # （累计入场人数），ramp-down 时会把"曾经入场过"当成"同时在跑"，并发虚高。
+    # 采样线程已 join（见 finally），此处读取安全。
+    peak_users = max(users_measured.values(), default=live_users)
+
     return locust_runner.summarize(
         samples,
         elapsed=max(time.time() - t_start, 0.001),
         users=users,
-        peak_users=started_users,
+        peak_users=peak_users,
         spawn_rate=spawn_rate,
         duration_sec=duration_sec,
         engine="httpx",

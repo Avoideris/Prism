@@ -58,14 +58,15 @@ import threading
 import time
 from typing import Any
 
-from app.config import settings
 from app.core.child_env import build_child_env
 from app.runner.varsub import render_deep
 from app.services import perf_scenario
 from app.services.perf_scenario import (
     REQUEST_SAMPLES_CAP,
     UserContext,
+    build_steps,
     collect_error_samples,
+    initial_start,
     record_request_sample,
     effective_duration,
     response_dict,
@@ -570,25 +571,12 @@ def build_api_user_class(
             body: Any = ""
             if err is not None:
                 duration_ms = 0
-                samples.append({
-                    "rt": 0, "ok": False, "ts": time.time(), "name": name, "err": err,
-                })
+                samples.append(perf_scenario.build_sample(rt=0, ok=False, name=name, err=err))
                 record_request_sample(
                     requests,
-                    {
-                        "ts": time.time(),
-                        "name": name,
-                        "method": t["method"],
-                        "url": t["url"],
-                        "req_headers": t.get("headers") or {},
-                        "req_params": t.get("params") or {},
-                        "req_body": perf_scenario.truncate_text(t.get("body"), 4000),
-                        "status_code": None,
-                        "resp_body": "",
-                        "rt_ms": 0,
-                        "ok": False,
-                        "err": err,
-                    },
+                    perf_scenario.build_request_sample(
+                        name=name, t=t, rt_ms=0, ok=False, err=err,
+                    ),
                     cap=REQUEST_SAMPLES_CAP,
                 )
                 return
@@ -625,42 +613,19 @@ def build_api_user_class(
             except Exception as exc:  # noqa: BLE001  读体炸了等引擎层意外也按失败采样
                 duration_ms = int((time.time() - t0) * 1000)
                 err = f"{type(exc).__name__}: {exc}"
-            samples.append(
-                {
-                    "rt": duration_ms,
-                    "ok": ok,
-                    "ts": time.time(),
-                    "name": name,
-                    **({"err": err} if err else {}),
-                    # 错误样本的报文细节（错误钻取）：只留失败请求的，节省内存
-                    **({
-                        "err_detail": {
-                            "status_code": status_code,
-                            "body": (body if isinstance(body, str)
-                                     else json.dumps(body, ensure_ascii=False))[:20000],
-                        }
-                    } if not ok and err else {}),
-                }
-            )
+            samples.append(perf_scenario.build_sample(
+                rt=duration_ms, ok=ok, name=name, err=err,
+                status_code=status_code, body=body,
+            ))
             # 请求历史样本（View Results Tree 对标）：上限由调用方 config 控制，
             # 满了失败顶替成功（perf_scenario.record_request_sample）
             record_request_sample(
                 requests,
-                {
-                    "ts": time.time(),
-                    "name": name,
-                    "method": t["method"],
-                    "url": t["url"],
-                    "req_headers": t.get("headers") or {},
-                    "req_params": t.get("params") or {},
-                    "req_body": perf_scenario.truncate_text(t.get("body"), 4000),
-                    "status_code": status_code,
-                    "resp_body": perf_scenario.truncate_text(body, 16000),
-                    "rt_ms": duration_ms,
-                    "ok": ok,
-                    **({"err": err} if err else {}),
-                    **({"assertions": assertion_rows} if assertion_rows else {}),
-                },
+                perf_scenario.build_request_sample(
+                    name=name, t=t, rt_ms=duration_ms, ok=ok, err=err,
+                    status_code=status_code, body=body,
+                    assertion_rows=assertion_rows or None,
+                ),
                 cap=REQUEST_SAMPLES_CAP,
             )
 
@@ -737,37 +702,18 @@ def _run_locust_inprocess(
         # 并发恒为 10 上不去 + 卡死）。
         segs = schedule_from(stages, fallback_users=users, fallback_duration=duration_sec)
         stepping = bool(stages)
-        # 段表 → (切换时刻, 目标并发, 爬坡率) 的调度点列表（ramp 段一个点，hold 不产点）
-        steps: list[tuple[float, int, int]] = []
-        for t0, t1, seg_users, seg_from in segs:
-            if seg_users != seg_from:
-                steps.append((t0, seg_users, max(1, int(round(abs(seg_users - seg_from) / max(t1 - t0, 0.001))))))
-        # 起点：恒并发阶梯（无 ramp 段 → steps 为空）用首段目标；有 step 且首段
-        # ramp=0（立即到达）时其 hold 段首就是第一个 step 的目标。
-        first_step = steps[0] if steps and steps[0][0] == 0.0 else None
-        initial = (
-            first_step[1]
-            if first_step
-            else (users_at(segs, 0.0) if stepping else users) or users
-        )
-        initial = max(1, int(initial or users))  # 兜底：None/0 都不许传给 locust
-        # **起步的加压速率也得来自段表**：首段自带爬坡率（steps[0][2]），沿用线程组级
-        # spawn_rate 会把段表的语义整个吃掉——2026-09-10 真机取证：首段
-        # {users:10, ramp_sec:0, hold_sec:20}（立即到达）配 spawn_rate=1，实际用
-        # 1 用户/秒爬了 10 秒才到 10，20 秒的 hold 只剩 10 秒，用户看到的就是
-        # 「没持住时间、一个用户一个用户压」。首段**目标**本来就取自段表，只有
-        # **速率**漏了没取，是同一处的半截修复。后续阶段走主循环的 steps[i][2]，
-        # 本来就是段表速率，所以只有第一段错。
-        initial_rate = first_step[2] if first_step else spawn_rate
+        # 段表 → 调度点与起步参数：单源在 perf_scenario（本地/主从两引擎共用，
+        # 起步速率取段表的同款缺陷不再各修各的）
+        steps = build_steps(segs)
+        initial, initial_rate = initial_start(segs, stepping, users, spawn_rate)
         env.runner.start(
             user_count=initial if stepping else users,
             # 速率夹到本次要起的人数：ramp_sec=0 时段表算出的是天文数字（除以 0.001），
             # 夹完就是「1 秒内全部到位」，即立即到达的忠实实现。
             spawn_rate=max(1, min(initial_rate, max(1, initial if stepping else users))),
         )
-        step_idx = 0
-        if first_step:
-            step_idx = 1  # 首段已在 initial 里启动
+        first_step = bool(stepping and steps and steps[0][0] == 0.0)
+        step_idx = 1 if first_step else 0  # 首段已在 initial 里启动
 
         started = time.time()
         peak_users = 0
@@ -1134,22 +1080,12 @@ def _run_locust_master(
     # spawning greenlet，高频调用打断爬坡）。
     segs = schedule_from(stages, fallback_users=users, fallback_duration=duration_sec)
     stepping = bool(stages)
-    steps: list[tuple[float, int, int]] = []
-    for t0, t1, seg_users, seg_from in segs:
-        if seg_users != seg_from:
-            steps.append((t0, seg_users, max(1, int(round(abs(seg_users - seg_from) / max(t1 - t0, 0.001))))))
+    # 段表 → 调度点与起步参数：单源在 perf_scenario（与本地引擎共用）
+    steps = build_steps(segs)
     started = _time.monotonic()
-    first_step = steps[0] if stepping and steps and steps[0][0] == 0.0 else None
-    initial = (
-        first_step[1]
-        if first_step
-        else (users_at(segs, 0.0) if stepping else users) or users
-    )
-    initial = max(1, int(initial or users))
-    # 起步速率取段表而非线程组级 spawn_rate（同本地引擎，同一个缺陷）：沿用后者
-    # 会把首段的「立即到达」降级成 1 用户/秒，白吃掉首段的 hold。
-    initial_rate = first_step[2] if first_step else spawn_rate
+    initial, initial_rate = initial_start(segs, stepping, users, spawn_rate)
     runner.start(user_count=initial, spawn_rate=max(1, min(initial_rate, max(1, initial))))
+    first_step = bool(stepping and steps and steps[0][0] == 0.0)
     peak_users = 0
     step_idx = 1 if first_step else 0
     stopped = False
@@ -1189,18 +1125,6 @@ def _run_locust_master(
                                          stopped=stopped)
     runner.quit()
     return metrics
-
-
-class _PlaceholderUser:
-    """master 侧占位 user class：locust 按类名分发数量，worker 用同名类本地重建。
-
-    **不能**在模块级继承 HttpUser——那等于在本模块 import locust（monkey patch 死锁，
-    模块头铁律）。master 子进程里用 :func:`_materialize_placeholder` 把它换成真
-    HttpUser 子类；在外层（未 patch 的进程）它只是个普通标记类。
-    """
-
-    abstract = True
-    host = "http://localhost"
 
 
 def _materialize_placeholder() -> Any:

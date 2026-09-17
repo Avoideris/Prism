@@ -17,7 +17,6 @@ child_env 的 REDIS_URL/SECRET_KEY 剥离约定也不用破坏。
 """
 from __future__ import annotations
 
-import json
 import os
 import sys
 import time

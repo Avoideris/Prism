@@ -487,14 +487,6 @@ def json_dump_pretty(v: Any) -> str:
         return str(v)
 
 
-def json_dump_cn(v: Any) -> str:
-    import json as _json
-
-    try:
-        return _json.dumps(v, ensure_ascii=False)
-    except Exception:  # noqa: BLE001
-        return str(v)
-
 
 def _cpu_timeline_chart(m: dict[str, Any]) -> str:
     """被测端 CPU 曲线（SSH 周期采样）：metrics.cpu_timeline = [{sec, cpu}]。

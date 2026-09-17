@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
 
-from app.api.v1.auth import get_current_user_dep, require_permission
+from app.api.v1.auth import require_permission
 from app.config import settings
 from app.core.body import parse_body_payload
 from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
@@ -219,6 +219,29 @@ class GroupUpdate(BaseModel):
     pre_mode: str | None = None
 
 
+def _group_out(g: PerfThreadGroup) -> dict:
+    """线程组 → API 响应 dict。三处（列表/详情/更新返回）共用，键集只维护这一份。"""
+    api_ids, weights = _parse_group_apis(g.apis)
+    return {
+        "id": g.id,
+        "plan_id": g.plan_id,
+        "name": g.name,
+        "users": g.users,
+        "spawn_rate": g.spawn_rate,
+        "duration_sec": g.duration_sec,
+        "api_ids": api_ids,
+        # 统一回与 api_ids 等长的数组（没有自定义权重的位填 1），前端好渲染
+        "api_weights": [weights.get(a, 1) for a in api_ids],
+        "rps": g.rps,
+        "stages": (json.loads(g.stages) if g.stages else []),
+        "param_dataset_id": g.param_dataset_id,
+        "sla_tps": g.sla_tps,
+        "sla_p95_ms": g.sla_p95_ms,
+        "sla_error_rate": g.sla_error_rate,
+        "pre_mode": g.pre_mode,
+    }
+
+
 class GroupIn(BaseModel):
     name: str
     users: int = 10
@@ -253,29 +276,7 @@ async def list_groups(
     rows = await db.execute(
         select(PerfThreadGroup).where(PerfThreadGroup.plan_id == plan_id)
     )
-    out = []
-    for g in rows.scalars().all():
-        api_ids, weights = _parse_group_apis(g.apis)
-        out.append(
-            {
-                "id": g.id,
-                "plan_id": g.plan_id,
-                "name": g.name,
-                "users": g.users,
-                "spawn_rate": g.spawn_rate,
-                "duration_sec": g.duration_sec,
-                "api_ids": api_ids,
-                # 统一回与 api_ids 等长的数组（没有自定义权重的位填 1），前端好渲染
-                "api_weights": [weights.get(a, 1) for a in api_ids],
-                "rps": g.rps,
-                "stages": (json.loads(g.stages) if g.stages else []),
-                "param_dataset_id": g.param_dataset_id,
-                "sla_tps": g.sla_tps,
-                "sla_p95_ms": g.sla_p95_ms,
-                "sla_error_rate": g.sla_error_rate,
-                "pre_mode": g.pre_mode,
-            }
-        )
+    out = [_group_out(g) for g in rows.scalars().all()]
     return {"code": 200, "message": "success", "data": out}
 
 
@@ -290,28 +291,7 @@ async def get_group(
     g = await db.get(PerfThreadGroup, group_id)
     if not g or g.plan_id != plan_id:
         raise NotFoundError("线程组不存在")
-    api_ids, weights = _parse_group_apis(g.apis)
-    return {
-        "code": 200,
-        "message": "success",
-        "data": {
-            "id": g.id,
-            "plan_id": g.plan_id,
-            "name": g.name,
-            "users": g.users,
-            "spawn_rate": g.spawn_rate,
-            "duration_sec": g.duration_sec,
-            "api_ids": api_ids,
-            "api_weights": [weights.get(a, 1) for a in api_ids],
-            "rps": g.rps,
-            "stages": (json.loads(g.stages) if g.stages else []),
-            "param_dataset_id": g.param_dataset_id,
-            "sla_tps": g.sla_tps,
-            "sla_p95_ms": g.sla_p95_ms,
-            "sla_error_rate": g.sla_error_rate,
-            "pre_mode": g.pre_mode,
-        },
-    }
+    return {"code": 200, "message": "success", "data": _group_out(g)}
 
 
 @router.put("/plans/{plan_id}/groups/{group_id}")
@@ -388,28 +368,7 @@ async def update_group(
     await db.flush()
     await db.commit()  # 编辑立即生效（请求级 get_db 也会 commit；测试直调函数时靠它）
     await db.refresh(g)
-    api_ids, weights = _parse_group_apis(g.apis)
-    return {
-        "code": 200,
-        "message": "已保存",
-        "data": {
-            "id": g.id,
-            "plan_id": g.plan_id,
-            "name": g.name,
-            "users": g.users,
-            "spawn_rate": g.spawn_rate,
-            "duration_sec": g.duration_sec,
-            "api_ids": api_ids,
-            "api_weights": [weights.get(a, 1) for a in api_ids],
-            "rps": g.rps,
-            "stages": (json.loads(g.stages) if g.stages else []),
-            "param_dataset_id": g.param_dataset_id,
-            "sla_tps": g.sla_tps,
-            "sla_p95_ms": g.sla_p95_ms,
-            "sla_error_rate": g.sla_error_rate,
-            "pre_mode": g.pre_mode,
-        },
-    }
+    return {"code": 200, "message": "已保存", "data": _group_out(g)}
 
 
 @router.post("/plans/{plan_id}/groups")
