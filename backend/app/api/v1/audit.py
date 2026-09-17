@@ -32,6 +32,11 @@ from app.api.v1.auth import require_permission
 from app.core.audit import ACTOR_TYPES, OUTCOMES
 from app.core.exceptions import BadRequestError
 from app.core.pagination import PageParams, page_params, page_payload, paginate
+# 空串归一的**唯一实现**在 `app.core.query`（§1.12f 铺开时收口）：AI 计量查询
+# 也要做同一件判断，两份实现会让"什么算没传"出现两套口径 —— 症状是同一个筛选框
+# 在两个页面上行为不同，而且都不会报错。这里保留 `_blank_to_none` 这个名字，
+# 因为 `tests/test_audit_api.py` 直接调它。
+from app.core.query import blank_to_none as _blank_to_none
 from app.database import get_db
 from app.models.audit import AuditLog
 from app.schemas.audit import AuditLogOut
@@ -46,26 +51,6 @@ def _check_vocabulary(field: str, value: str | None, allowed: frozenset[str]) ->
         raise BadRequestError(
             f"{field} 只接受 {sorted(allowed)} 之一，收到 {value!r}"
         )
-
-
-def _blank_to_none(value: str | None) -> str | None:
-    """空串按"没传"处理（§1.12e 发现）。
-
-    `?action=`（参数给了、值留空）在 FastAPI 里拿到的是**空串而不是 None**，
-    于是两个方向都错：
-
-    - **有取值域校验的**（`outcome` / `actor_type`）会 400，报文是
-      「只接受 ['denied', 'failure', 'success'] 之一，收到 ''」—— 用户看到的是
-      "这个值不合法"，而他的意思只是"这个筛选项我没填"。
-    - **没有取值域校验的**（`action` / `path` / `target_type` / `target_id` /
-      `request_id` / `method`）会拼出 `WHERE action = ''`，**静默返回空列表** ——
-      用户以为"这段时间没人做过这个动作"，而真相是筛选框留空了。
-      审计页上的误读代价尤其高：看到"零条越权"就放心了。
-
-    筛选值留空 = 不筛。这是所有调用方的共识（浏览器表单、脚本、前端 hook），
-    所以归一的唯一位置在这里，而不是"让每个调用方自己别发空值"。
-    """
-    return value or None
 
 
 @router.get(

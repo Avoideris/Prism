@@ -42,6 +42,11 @@ DEFAULT_MENUS: list[tuple[str | None, str, list[tuple[str, str, str, str | None]
         ("Skills 市场", "/ai/skills-market", "ai.skills-market", "skill:manage"),
         ("Skills 产物库", "/ai/skills-artifacts", "ai.skills-artifacts", "skill:manage"),
         ("知识库管理", "/ai/knowledge", "ai.knowledge", "kb:manage"),
+        # §1.12f：用量计量的入口。§1.12c 把四列 token 落进了 `chat_messages`，
+        # 但当时**没有查询入口**（只能连库敲 SQL）；后端 `/ai/usage*` 与本菜单
+        # 同批落地。权限点用现成的 `ai:manage`：§1.1b 的规矩是权限点按**端点域**切，
+        # 而 `/api/v1/ai` 整个前缀已经受它管 —— 不新立点，也就不用给存量角色补勾。
+        ("用量计量", "/ai/usage", "ai.usage", "ai:manage"),
     ]),
     ("PlayCircle", "测试执行", [
         ("执行记录", "/execution/records", "execution.records", "exec:view"),

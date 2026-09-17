@@ -57,9 +57,12 @@ from .llm_configs import router as llm_configs_router
 from .sessions import router as sessions_router
 from .uploads import router as uploads_router
 from .chat import router as chat_router
+from .usage import router as usage_router
 
 router = APIRouter(prefix="/ai")
 router.include_router(llm_configs_router, tags=["AI 生态"])
 router.include_router(sessions_router, tags=["AI 生态"])
 router.include_router(uploads_router, tags=["AI 生态"])
 router.include_router(chat_router, tags=["AI 生态"])
+# §1.12c 的读侧：跨会话计量查询（`/ai/usage` + `/ai/usage/summary`）。
+router.include_router(usage_router, tags=["AI 生态"])
