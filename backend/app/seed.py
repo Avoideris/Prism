@@ -38,10 +38,10 @@ DEFAULT_MENUS: list[tuple[str | None, str, list[tuple[str, str, str, str | None]
         ("用例套件", "/design/suites", "design.suites", "suite:manage"),
     ]),
     ("Bot", "AI 生态", [
-        ("AI 对话", "/ai/chat", "ai.chat", None),
-        ("Skills 市场", "/ai/skills-market", "ai.skills-market", None),
-        ("Skills 产物库", "/ai/skills-artifacts", "ai.skills-artifacts", None),
-        ("知识库管理", "/ai/knowledge", "ai.knowledge", None),
+        ("AI 对话", "/ai/chat", "ai.chat", "ai:manage"),
+        ("Skills 市场", "/ai/skills-market", "ai.skills-market", "skill:manage"),
+        ("Skills 产物库", "/ai/skills-artifacts", "ai.skills-artifacts", "skill:manage"),
+        ("知识库管理", "/ai/knowledge", "ai.knowledge", "kb:manage"),
     ]),
     ("PlayCircle", "测试执行", [
         ("执行记录", "/execution/records", "execution.records", "exec:view"),
@@ -49,12 +49,18 @@ DEFAULT_MENUS: list[tuple[str | None, str, list[tuple[str, str, str, str | None]
         ("报告管理", "/execution/reports", "execution.reports", None),
         ("CI 触发", "/execution/ci", "execution.ci", None),
         ("定时任务", "/execution/schedules", "execution.schedules", None),
-        ("通知配置", "/execution/notifications", "execution.notifications", None),
+        ("通知配置", "/execution/notifications", "execution.notifications", "notify:manage"),
     ]),
     ("Settings", "系统管理", [
         ("用户管理", "/system/users", "system.users", "user:manage"),
         ("角色管理", "/system/roles", "system.roles", "role:manage"),
         ("菜单管理", "/system/menus", "system.menus", "menu:read"),
+        # §1.12e：操作审计的**读入口**。§1.12b 把后端做完了
+        # （`GET /api/v1/audit-logs` + `audit:view` 权限点 + 取值域校验），
+        # 但当时**没有菜单也没有页面** —— 后端能查、UI 够不到，等于这个功能不存在：
+        # 管理员在角色页勾得到 `audit:view`，勾完却没有任何地方能点进去。
+        # 审计页此前只有"连库敲 SQL"一条路，而本仓最忌讳的就是"数据在、没有入口"。
+        ("操作审计", "/system/audit", "system.audit", "audit:view"),
     ]),
 ]
 
@@ -125,6 +131,14 @@ async def _seed_menus(db) -> None:
                 if m.parent_id != group.id or m.sort_order != expected_sort:
                     m.parent_id = group.id
                     m.sort_order = expected_sort
+                    touched = True
+                # required_permission 只补「库里还是 None」的那种（§1.1b 存量部署的现场就是 None）：
+                # 若只在新插入时写它，改 DEFAULT_MENUS 对存量库完全无效——菜单仍对所有人可见，
+                # 而端点已经要权限了，页面点进去全是 403，且库里看不出任何异常。
+                # 刻意**不**无条件覆盖：管理员在「菜单管理」里显式配成别的权限点时不动它，
+                # 否则那个字段对默认叶子等于失效、每次重启被打回。
+                if m.required_permission is None and perm is not None:
+                    m.required_permission = perm
                     touched = True
             else:
                 db.add(
