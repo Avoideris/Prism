@@ -8,7 +8,9 @@
   · SQLite 会**复用被删的 id**。库里 `projects` 最大 id 是 1 时，第 3 个新建的项目
     就会拿到 id=3，凭空继承 project_id=3 的那批孤儿 —— 页面上表现为"刚建的空项目里
     已经有用例了"。
-  · 磁盘同理：`reports_output/allure/record-N` 与 uploads 里的截图不跟着执行记录走。
+  · 磁盘同理：`reports_output/{html,allure}/record-N`、`reports_output/perf/result-N`
+    与 uploads 里的截图都不跟着执行记录/压测结果走（§1.6 把三支报告的判定统一收进了
+    `app/services/report_lifecycle.py`）。
 
 删除路径本身已在 `app/services/project_purge.py` 修好（新的删除会一次清干净），
 这支脚本只负责把**历史欠账**扫掉。
@@ -43,8 +45,6 @@ from app.models.execution import (  # noqa: E402
 from app.models.notification import CATEGORY_EXECUTION, Notification  # noqa: E402
 from app.models.project import Project  # noqa: E402
 from app.models.testdesign import Element, ElementPage, Suite, SuiteItem, TestCase  # noqa: E402
-from app.services.allure import ALLURE_ROOT  # noqa: E402
-from app.services.html_report import HTML_ROOT  # noqa: E402
 from app.services.project_purge import (  # noqa: E402
     _STEPS,
     _count_items,
@@ -52,6 +52,7 @@ from app.services.project_purge import (  # noqa: E402
     purge_project_data,
     screenshot_files,
 )
+from app.services.report_lifecycle import orphan_report_dirs  # noqa: E402
 from app.config import settings  # noqa: E402
 
 # 刚生成的截图不碰：正在跑的那次执行还没把 logs 写回库，此刻它的图看着就"没人引用"。
@@ -79,25 +80,6 @@ _DANGLING = (
     ("elements", "UI 元素（所属页面已不存在）", Element,
      lambda: Element.page_id.not_in(select(ElementPage.id))),
 )
-
-
-def _orphan_report_dirs(live_record_ids: set[int]) -> list[str]:
-    """`record-N` 目录里 N 不在 execution_records 中的，全是历史遗留。"""
-    found: list[str] = []
-    for root in (HTML_ROOT, os.path.join(ALLURE_ROOT)):
-        if not os.path.isdir(root):
-            continue
-        for name in sorted(os.listdir(root)):
-            path = os.path.join(root, name)
-            if not os.path.isdir(path) or not name.startswith("record-"):
-                continue
-            try:
-                record_id = int(name.removeprefix("record-"))
-            except ValueError:
-                continue
-            if record_id not in live_record_ids:
-                found.append(path)
-    return found
 
 
 def _orphan_screenshots(referenced: set[str]) -> list[str]:
@@ -198,16 +180,22 @@ async def main(apply: bool) -> int:
                 )
 
 
-        # 3) 磁盘：record-N 目录已经没有对应执行记录
+        # 3) 磁盘：报告目录已经没有对应的执行记录 / 压测结果。
+        # 三支报告（html / allure / perf）的根目录与命名约定都收在 report_lifecycle，
+        # 不在这里手写 —— 原先这里只扫了 html 与 allure，perf 那支的存量孤儿
+        # （reports_output/perf/result-N）一直没人扫（§1.6）。
         rows = (
             await db.execute(select(ExecutionRecord.id, ExecutionRecord.logs))
         ).all()
         live_records = {r[0] for r in rows}
+        live_perf_results = set(
+            (await db.execute(select(PerfResult.id))).scalars().all()
+        )
         referenced: set[str] = set()
         for _, logs in rows:
             referenced.update(screenshot_files(logs))
 
-        dirs = _orphan_report_dirs(live_records)
+        dirs = orphan_report_dirs(live_records, live_perf_results)
         if dirs:
             total += len(dirs)
             print(f"{'[已删]' if apply else '[待删]'} 无主报告目录：{len(dirs)} 个")

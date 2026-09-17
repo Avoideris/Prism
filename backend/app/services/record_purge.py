@@ -81,8 +81,14 @@ async def purge_orphans(db: AsyncSession) -> dict[str, int]:
     ``purge_record_side_effects`` 只管"从现在起删记录不再留孤儿"，追不回历史。
     这个函数补的是存量，另外「删项目」那条路至今不清通知，孤儿还会从那边进来。
 
-    磁盘产物不在这里管：孤儿报告行的 ``report_path`` 指向的目录在删记录时就随
-    ``purge_html_report`` / ``purge_allure_report`` 清掉了，此刻已无从查起。
+    磁盘产物不在这里管，但**不是"无从查起"**——原注释这么写是错的。目录名本身编码了
+    归属 id（``record-N`` / ``result-N``），不靠 ``report_path`` 也能判定主人还在不在，
+    所以存量清理一直是可做的。盘上孤儿归 `services/report_lifecycle.sweep_orphan_report_dirs`，
+    运维入口是 ``scripts/purge_project_orphans.py``。
+
+    两件事分开是有理由的：**产生原因不同**。库行孤儿来自"删父行没级联"（本机 SQLite 的
+    外键是关的），盘上孤儿来自"删除路径漏了一支"（``reports_output/perf`` 长期不在任何
+    清理路径里，§1.6）。按原因分头修，比在一个函数里混着做更容易看出漏了哪边。
     """
     alive = select(ExecutionRecord.id)
     reports = await db.execute(delete(TestReport).where(TestReport.record_id.not_in(alive)))

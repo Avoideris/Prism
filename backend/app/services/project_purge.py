@@ -51,8 +51,7 @@ from app.models.testdesign import (
     TestCase,
     TestScript,
 )
-from app.services.allure import ALLURE_ROOT
-from app.services.html_report import report_dir as html_report_dir
+from app.services.report_lifecycle import existing_perf_dirs, existing_report_dirs
 
 # ---- 子表定位用的相关子查询 ------------------------------------------------
 # 一律用子查询而不是"先把 id 查到内存再 IN (...)"：大项目的记录/用例可能上千条，
@@ -203,7 +202,13 @@ def screenshot_files(logs: str | None) -> list[str]:
 
 
 async def _disk_targets(db: AsyncSession, project_id: int) -> tuple[list[str], list[str]]:
-    """(报告目录, 截图文件)。都只收**当下真实存在**的路径，好让预览的数字对得上磁盘。"""
+    """(报告目录, 截图文件)。都只收**当下真实存在**的路径，好让预览的数字对得上磁盘。
+
+    报告目录走 `report_lifecycle` 那套枚举，**不是**在这里手写 html/allure 两条路径：
+    原先正是这么写的，于是压测那支（``reports_output/perf/result-N``）掉在了所有清理
+    路径之外——删项目不清、存量脚本也不扫（§1.6）。目录名的 id 前缀与根目录都收在
+    那个模块里，加第四支报告时这里一行都不用改。
+    """
     rows = (
         await db.execute(
             select(ExecutionRecord.id, ExecutionRecord.logs).where(
@@ -211,13 +216,22 @@ async def _disk_targets(db: AsyncSession, project_id: int) -> tuple[list[str], l
             )
         )
     ).all()
-    dirs: list[str] = []
+    record_ids = [r[0] for r in rows]
+    # 压测结果要经 plan 绕一道（PerfResult 没有 project_id 列），与 `_STEPS` 里
+    # 删 perf_results 的判据保持同源，别在这里另写一个 join。
+    result_ids = list(
+        (
+            await db.execute(
+                select(PerfResult.id).where(PerfResult.plan_id.in_(_plan_ids(project_id)))
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    dirs = existing_report_dirs(record_ids) + existing_perf_dirs(result_ids)
     shots: set[str] = set()
-    for record_id, logs in rows:
-        # HTML 与 Allure 两支报告各有自己的目录树，删记录时历史上只清了 HTML 那支
-        for path in (html_report_dir(record_id), os.path.join(ALLURE_ROOT, f"record-{record_id}")):
-            if os.path.isdir(path):
-                dirs.append(path)
+    for _, logs in rows:
         shots.update(p for p in screenshot_files(logs) if os.path.isfile(p))
     return dirs, sorted(shots)
 

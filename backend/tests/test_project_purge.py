@@ -60,7 +60,6 @@ from app.models.testdesign import (
     TestCase,
     TestScript,
 )
-from app.services import project_purge as pp
 from app.services.project_purge import (
     _STEPS,
     collect_impact,
@@ -111,16 +110,28 @@ async def db(tmp_path):
 
 @pytest.fixture(autouse=True)
 def isolate_disk(tmp_path, monkeypatch):
-    """把三个磁盘根目录挪进 tmp。
+    """把报告根与截图根挪进 tmp。
 
     **autouse 是刻意的**：被测代码用相对路径（``reports_output/html/record-N``），
     而测试的 cwd 就是 backend/，那里真躺着开发机的报告目录和几十兆截图。少patch一个用例，
     这份测试自己就成了删数据的工具。
+
+    用 ``chdir`` 而不是 patch 模块常量：报告根的**唯一来源**是
+    `services/report_lifecycle.REPORT_ROOTS`（§1.6），它把 html/allure/perf 三支收在一处，
+    不再是 project_purge 模块上那两个可 patch 的属性。chdir 对三支同时生效，也与
+    `test_report_delete_cleanup.py` 的隔离方式一致——两处手法不同的话，总有一处会在
+    某次改动后悄悄失效，而失效的代价是删掉开发机的真实报告目录。
     """
-    monkeypatch.setattr(pp, "ALLURE_ROOT", str(tmp_path / "allure"))
-    monkeypatch.setattr(pp, "html_report_dir", lambda rid: str(tmp_path / "html" / f"record-{rid}"))
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path / "uploads"))
     return tmp_path
+
+
+def _report_dir(key: str, name: str) -> str:
+    """按报告族在 tmp 里定位一个报告目录（根与命名都取自 report_lifecycle，不手写）。"""
+    from app.services.report_lifecycle import report_root
+
+    return os.path.join(report_root(key).abs_path, name)
 
 
 def _shots_dir() -> str:
@@ -200,11 +211,14 @@ async def _seed(db, name: str, *, shots: list[str] | None = None) -> dict[str, i
     db.add_all([case, suite, plan, fixture, record])
     await db.flush()
 
+    # 压测结果单独留个引用：`test_disk_artifacts_go_with_the_project` 要按它的 id
+    # 造 reports_output/perf/result-N（§1.6 补的那一支）。
+    perf_result = PerfResult(plan_id=plan.id, tps=120)
     db.add_all(
         [
             SuiteItem(suite_id=suite.id, case_id=case.id),
             PerfThreadGroup(plan_id=plan.id, name="50 并发"),
-            PerfResult(plan_id=plan.id, tps=120),
+            perf_result,
             TestReport(record_id=record.id, report_type="allure"),
             # 定时任务带上 env_id：这条引用正是它必须排在 environments 之前的原因，
             # 不填的话"顺序错了"在 MySQL 上才炸，这里测不出来。
@@ -227,6 +241,7 @@ async def _seed(db, name: str, *, shots: list[str] | None = None) -> dict[str, i
         "conn": conn.id,
         "record": record.id,
         "plan": plan.id,
+        "perf_result": perf_result.id,
     }
 
 
@@ -443,10 +458,13 @@ async def test_cross_project_references_are_cleared_not_deleted(db):
 
 
 async def test_disk_artifacts_go_with_the_project(db, isolate_disk):
-    """报告目录（HTML + Allure 两支）和 UI 截图一起删，并计入预览清单。
+    """报告目录（HTML + Allure + **Perf** 三支）和 UI 截图一起删，并计入预览清单。
 
     Allure 那支是特意点出来的：删单条执行记录的老路径只清了 HTML 目录，
     磁盘上攒了 43 个无主的 allure/record-N。
+
+    Perf 那支是 §1.6 补的：它长期不在 `_disk_targets` 里——删项目不清、预览也不提，
+    用户完全看不到这笔磁盘账（压测报告里有 request_samples 全文，单次就能到几十 MB）。
     """
     shots_dir = _shots_dir()
     kept, gone = os.path.join(shots_dir, "keep.png"), os.path.join(shots_dir, "gone.png")
@@ -455,9 +473,10 @@ async def test_disk_artifacts_go_with_the_project(db, isolate_disk):
             fh.write(b"png")
 
     a = await _seed(db, "甲项目", shots=[gone])
-    html_dir = str(isolate_disk / "html" / f"record-{a['record']}")
-    allure_dir = str(isolate_disk / "allure" / f"record-{a['record']}")
-    for d in (html_dir, allure_dir):
+    html_dir = _report_dir("html", f"record-{a['record']}")
+    allure_dir = _report_dir("allure", f"record-{a['record']}")
+    perf_dir = _report_dir("perf", f"result-{a['perf_result']}")
+    for d in (html_dir, allure_dir, perf_dir):
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "report.html"), "w", encoding="utf-8") as fh:
             fh.write("<html>报告</html>")
@@ -465,9 +484,10 @@ async def test_disk_artifacts_go_with_the_project(db, isolate_disk):
     result = await purge_project(db, a["project"])
 
     counts = {i["key"]: i["count"] for i in result.items}
-    assert counts["report_dirs"] == 2, "HTML 与 Allure 两支目录都该算进去"
+    assert counts["report_dirs"] == 3, "HTML / Allure / Perf 三支目录都该算进去"
     assert counts["screenshots"] == 1
     assert not os.path.exists(html_dir) and not os.path.exists(allure_dir)
+    assert not os.path.exists(perf_dir), "压测报告目录没跟着项目走（§1.6）"
     assert not os.path.exists(gone), "被引用的截图没删掉"
     assert os.path.exists(kept), "没被这个项目引用的截图不该受影响"
 
