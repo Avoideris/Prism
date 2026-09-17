@@ -948,3 +948,73 @@ M5 摘掉权限守卫 / M6 `gap_rows` 数错东西 / M7 **打判据本身**（�
 没有按天/按模型分桶；`session_id` 没做成跳转链接。
 `_conditions()` 的"共用一份"只有行为断言（`summary.rows == list.total`），
 没有源码级守卫禁止再写一份。
+
+---
+
+## 执行 / 报告的过滤与取值域（§1.12g · 2026-09-17）
+
+**提交**：`1dc7794`（后端过滤 + 取值域收口）、`c6e0029`（前端过滤表单 + 状态文案收口）。
+
+### 取值域唯一来源 `core/exec_vocab.py`
+
+`EXEC_STATUSES` / `EXEC_TARGET_TYPES` / `EXEC_TRIGGERED_BY` / `REPORT_TYPES`，
+与 `core/audit.py::OUTCOMES` 同体例 —— 唯一职责是**给过滤参数做取值域校验**。
+不校验的症状：`?status=don` 拼出 `WHERE status = 'don'` **静默返回空列表**。
+
+**两个必须记住的坑**：
+
+| 坑 | 事实 |
+| --- | --- |
+| 两个 `status` 域 | `execution_records` = `pending/queued/running/passed/failed/error`；`perf_results` = `running/done/failed/stopped`。**混用不报错，只是筛选结果为空** |
+| `report_type` 两套 | 请求侧 4 个（`json/allure/html/native_html`）；**落库侧 5 个**（`json/allure/xhtml/builtin/native_html`）—— 请求的 `html` 落库前被翻译成 `record.report_html_kind or "builtin"`，**库里永远没有 `html`** |
+
+> 第二行是**实测抓出来的**：`models/execution.py` 的注释原先只写
+> `json/allure/xhtml/builtin`、**漏了 `native_html`** —— 照注释抄会把一个真实存在的
+> 筛选值判成非法。注释已修正 + 一条用例固化。
+
+### 查询参数的两道闸都在 `core/query.py`
+
+`blank_to_none`（空串=没传，**必须排在取值域校验之前**）+ `check_vocabulary`
+（域外 400 并列出合法值）。四个消费方共用：审计 / 执行记录 / 报告 / 各自的过滤维度。
+
+### `= Query(...)` 必须用 `Annotated`（§1.12d 立的规矩，§1.12g 真踩到）
+
+```python
+# ✗ 默认值本身是 `Query` 对象
+start: datetime | None = Query(None, description="...")
+# ✓ 默认值是真 None
+start: Annotated[datetime | None, Query(description="...")] = None
+```
+
+经 FastAPI 注入两种都对；但**直接调端点函数**（本仓测试常这么干）时前者拿到 `Query`
+实例，要到**运行时**才炸，报错是
+`sqlalchemy.exc.StatementError: 'Query' object has no attribute 'tzinfo'`
+—— **看不出根因是参数默认值**。
+`audit.py` 的 11 个参数仍是旧写法，但**没有直接调用方**，属潜在项（§28.5）。
+
+### 给端点插参数会让"按位置调用"的测试静默错位
+
+`test_record_purge.py` 直接调 `await list_reports(PageParams(...), None, db)` ——
+在中间插过滤参数后 `db` 错位到别的形参上，报错是
+`'Depends' object has no attribute 'scalar'`（同样看不出是参数顺序问题）。
+→ 测试**一律关键字传参**（`db=db`），以后再插参数也不会错位。
+
+### 状态中文文案唯一来源
+
+`StatusBadge` 的 `labels` 提到模块级（`STATUS_LABELS`）并导出 `statusLabel()`：
+筛选框也要显示同一套中文，两份表会各自漏键（`error` 就这么以英文原值露过一次）。
+跨端守卫钉 **`EXEC_STATUSES` ⊆ `map`/`dot`/`STATUS_LABELS` 三处**
+（方向是 ⊆ 不是 ==：徽章是跨域共享的，还管 installed / idle / completed）。
+
+### 变异验证：7 发全抓住，但第一轮 3 发"锚点命中 0 次"
+
+那 3 个锚点以 `\n` 结尾而目标文件是 **CRLF** → 多行锚点 `count=0` **静默跳过**。
+**这不是"没被抓住"，是变异无效**（另 4 个不带 `\n` 的锚点照样命中）。
+脚本对 `count != 1` 明确报"变异无效"而不是当绿 —— **否则会被误读成"判据被变异打过了"**。
+
+### 提交后必须 `git show --numstat` 复核
+
+`c6e0029` 第一次提交时 `records/page.tsx` 显示 **1099 增 / 911 删**（整份重写）——
+那是**行尾从 LF 变成 CRLF**，不是真改动；转回 LF 后真实差异是 **193 / 5**。
+**信号：增删数 ≈ 文件总行数 = 行尾翻转。**（`core.autocrlf=true`，仓里存 LF、工作区 CRLF，
+但工作区文件的行尾不一定与仓里一致 —— 别假设。）
