@@ -35,6 +35,7 @@
 一律按"没传"处理，归一的唯一实现在 `app.core.query`（§1.12f 与审计查询收口到一起）。
 """
 from datetime import datetime
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict
@@ -42,6 +43,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import require_permission
+from app.core.csv_export import csv_response, ensure_exportable, stamped_filename
 from app.core.pagination import PageParams, page_params, page_payload, paginate
 from app.core.query import blank_to_none
 from app.database import get_db
@@ -155,14 +157,14 @@ def _gap_count_expr():
 )
 async def list_ai_usage(
     params: PageParams = Depends(page_params),
-    provider: str | None = Query(None, description="供应商，精确匹配（openai / claude / …）"),
-    model: str | None = Query(None, description="模型名，精确匹配"),
-    session_id: int | None = Query(None, description="只看某个会话（从会话页跳过来时用）"),
+    provider: Annotated[str | None, Query(description="供应商，精确匹配（openai / claude / …）")] = None,
+    model: Annotated[str | None, Query(description="模型名，精确匹配")] = None,
+    session_id: Annotated[int | None, Query(description="只看某个会话（从会话页跳过来时用）")] = None,
     gaps: bool | None = Query(
         None, description="true=只看计量有洞的行（usage_note 非空）；false=只看无洞的"
     ),
-    start: datetime | None = Query(None, description="起始时间（含）。不带时区偏移时按 UTC 解释"),
-    end: datetime | None = Query(None, description="结束时间（含）。同上"),
+    start: Annotated[datetime | None, Query(description="起始时间（含）。不带时区偏移时按 UTC 解释")] = None,
+    end: Annotated[datetime | None, Query(description="结束时间（含）。同上")] = None,
     db: AsyncSession = Depends(get_db),
 ):
     """按时间倒序分页返回计量行。
@@ -197,12 +199,12 @@ async def list_ai_usage(
     dependencies=[Depends(require_permission("ai:manage"))],
 )
 async def summarize_ai_usage(
-    provider: str | None = Query(None, description="同 `/usage`"),
-    model: str | None = Query(None, description="同 `/usage`"),
-    session_id: int | None = Query(None, description="同 `/usage`"),
-    gaps: bool | None = Query(None, description="同 `/usage`"),
-    start: datetime | None = Query(None, description="同 `/usage`"),
-    end: datetime | None = Query(None, description="同 `/usage`"),
+    provider: Annotated[str | None, Query(description="同 `/usage`")] = None,
+    model: Annotated[str | None, Query(description="同 `/usage`")] = None,
+    session_id: Annotated[int | None, Query(description="同 `/usage`")] = None,
+    gaps: Annotated[bool | None, Query(description="同 `/usage`")] = None,
+    start: Annotated[datetime | None, Query(description="同 `/usage`")] = None,
+    end: Annotated[datetime | None, Query(description="同 `/usage`")] = None,
     db: AsyncSession = Depends(get_db),
 ):
     """当前筛选条件下的合计 + 按供应商分组。
@@ -264,4 +266,65 @@ async def summarize_ai_usage(
             )
             for g in grouped
         ],
+    )
+
+
+#: CSV 表头。**与 `ChatUsageOut` 的字段一一对应**，顺序也照它。
+USAGE_CSV_HEADER = [
+    "id", "时间", "会话id", "供应商", "模型",
+    "输入token", "输出token", "合计token", "计量缺口", "耗时ms",
+]
+
+
+def _usage_csv_row(r: ChatMessage) -> list:
+    return [
+        r.id, r.created_at, r.session_id, r.provider, r.model,
+        r.prompt_tokens, r.completion_tokens, r.total_tokens, r.usage_note,
+        r.duration_ms,
+    ]
+
+
+@router.get(
+    "/usage/export",
+    dependencies=[Depends(require_permission("ai:manage"))],
+)
+async def export_ai_usage(
+    provider: Annotated[str | None, Query(description="同 `/usage`")] = None,
+    model: Annotated[str | None, Query(description="同 `/usage`")] = None,
+    session_id: Annotated[int | None, Query(description="同 `/usage`")] = None,
+    gaps: Annotated[bool | None, Query(description="同 `/usage`")] = None,
+    start: Annotated[datetime | None, Query(description="同 `/usage`")] = None,
+    end: Annotated[datetime | None, Query(description="同 `/usage`")] = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """把**当前筛选下的全部**计量行导出成 CSV（§1.12h）。
+
+    与列表端点的差别只有三点，与审计的导出端点**完全同构**：
+    **不分页**（对账要全部行）、**有上限且超限响亮报错**（绝不静默截断）、
+    **权限点与列表相同**（`ai:manage`）。
+
+    **token 为 NULL 时 CSV 里是空单元格**，不是 `0`：`NULL` 有两种成因
+    （没连上 / 连上了但上游没给），写成 0 会让"洞"与"没用过"变成同一个数 ——
+    而导出唯一的用途就是对账（见 `core/csv_export.py` 的 docstring ①）。
+    缺口原因写在「计量缺口」那一列。
+    """
+    conds = _conditions(
+        provider=blank_to_none(provider),
+        model=blank_to_none(model),
+        session_id=session_id,
+        gaps=gaps,
+        start=start,
+        end=end,
+    )
+    stmt = select(ChatMessage).where(*conds)
+    total = await db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    ensure_exportable(total, what="计量记录")
+
+    rows = (
+        await db.execute(
+            stmt.order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+        )
+    ).scalars().all()
+    return csv_response(
+        stamped_filename("ai-usage"), USAGE_CSV_HEADER, (_usage_csv_row(r) for r in rows)
     )
