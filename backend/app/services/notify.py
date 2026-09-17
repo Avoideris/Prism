@@ -3,10 +3,15 @@
 从 notify 路由下沉而来，供「执行/CI 完成后自动通知」与「手动测试发送」复用，
 避免发送逻辑散落在多处造成不一致。
 
+**本模块只管"怎么发"**：SMTP、钉钉/飞书加签、线程池包阻塞 IO、按项目逐条扇出。
+"发不发"（阈值规则）与"发什么"（完成/失败模板、默认文案、状态/触发方式中文口径）
+都在 `app.services.notify_rules` 里——模板要用同一套口径，留在本模块会让它反向 import
+发送模块成环。
+
 设计点：
 - 同步发送用线程池包裹（SMTP 是阻塞 IO）。
-- 对单个执行记录构造一份「执行摘要」文案。
 - 按项目拉取 enabled 通知配置并逐条发送，返回每配置发送结果，单条失败不阻断其它。
+- 规则判成"不发"的配置以 `skipped=True` + 原因出现在结果里，**不静默消失**。
 """
 from __future__ import annotations
 
@@ -23,6 +28,32 @@ from typing import Any
 import httpx
 
 from app.models.execution import ExecutionRecord, NotifyConfig
+
+# 文案口径与规则都在 notify_rules；这里再导出一次是为了不破坏既有 import 面
+# （`exec_engine` 与测试都从本模块取 `build_exec_message` / `build_exec_inapp`）。
+# 新增代码请直接从 `app.services.notify_rules` 取，别把再导出当成第二个家。
+from app.services.notify_rules import (  # noqa: F401
+    STATUS_LABEL,
+    TRIGGER_LABEL,
+    build_exec_inapp,
+    build_exec_message,
+    parse_rules,
+    render_template,
+    status_label,
+    trigger_label,
+)
+
+__all__ = [
+    "STATUS_LABEL",
+    "TRIGGER_LABEL",
+    "build_exec_inapp",
+    "build_exec_message",
+    "notify_for_execution",
+    "send_email",
+    "send_webhook",
+    "status_label",
+    "trigger_label",
+]
 
 
 # ==================== 单渠道发送 ====================
@@ -103,83 +134,6 @@ async def send_webhook(channel: str, cfg: dict, content: str) -> str:
         return f"推送失败: {type(exc).__name__}: {exc}"
 
 
-# ==================== 执行摘要文案 ====================
-#: 触发方式枚举 → 中文。键是 `execution_records.triggered_by` 存的原值
-#: （`manual` / `ci` / `schedule`，见 `app/models/execution.py`）。
-#:
-#: 这几段文案对外是**中文**的（邮件正文、钉钉/飞书机器人、站内铃铛），把枚举原值直接
-#: 插进去就成了「触发方式：manual」。前端 `src/lib/utils.ts` 的 `TRIGGER_LABEL` 是同一份
-#: 口径——跨语言没法共用一份常量，两处字面量必须一起改。
-#:
-#: 认不出的值原样透出（而不是「未知」）：新增枚举时露出原值才有人来补一行。
-TRIGGER_LABEL = {"manual": "手动", "ci": "CI", "schedule": "定时"}
-
-#: 执行状态枚举 → 中文。键是 `execution_records.status` 存的原值
-#: （`pending` / `running` / `passed` / `failed` / `error`，见 `app/models/execution.py`）。
-#: 与前端 `StatusBadge` 的 `labels` 同一套字面量（`error` 是"跑挂了"，与断言失败分开）。
-STATUS_LABEL = {
-    "pending": "待执行",
-    "running": "运行中",
-    "passed": "通过",
-    "failed": "失败",
-    "error": "错误",
-}
-
-
-def trigger_label(value: str | None) -> str:
-    """展示用：触发方式中文名。文案里一律走这里，别各自写 dict 取值。"""
-    if not value:
-        return "—"
-    return TRIGGER_LABEL.get(value, value)
-
-
-def status_label(value: str | None) -> str:
-    """展示用：执行状态中文名。认不出的值原样透出（同 :func:`trigger_label`）。"""
-    if not value:
-        return "—"
-    return STATUS_LABEL.get(value, value)
-
-
-def build_exec_message(record: ExecutionRecord) -> str:
-    """根据执行记录生成中文通知文案（邮箱正文 / 机器人文本）。"""
-    status_emoji = {"passed": "✅", "failed": "❌", "error": "⚠️"}.get(record.status, "•")
-    pass_rate = (
-        round(record.passed / record.total * 100, 1) if record.total else 0.0
-    )
-    lines = [
-        f"【ATP 自动化测试平台】{status_emoji} 执行完成",
-        f"执行记录：{record.name}",
-        f"触发方式：{trigger_label(record.triggered_by)}",
-        f"状态：{status_label(record.status)}",
-        f"用例总数：{record.total}",
-        f"通过：{record.passed}  失败：{record.failed}",
-        f"通过率：{pass_rate}%",
-        f"耗时：{record.duration_ms} ms",
-    ]
-    return "\n".join(lines)
-
-
-def build_exec_inapp(record: ExecutionRecord) -> tuple[str, str]:
-    """同一次执行的**站内**文案：(标题, 正文)。
-
-    与 :func:`build_exec_message` 挨着放是刻意的：字段口径（状态图标、通过/失败、
-    通过率、耗时）必须与站外邮件/机器人一致，分开写迟早各自漂移。区别只在形态——
-    站外是多行正文，站内要塞进铃铛的一行标题 + 两行正文，所以压成单行。
-    """
-    status_emoji = {"passed": "✅", "failed": "❌", "error": "⚠️"}.get(record.status, "•")
-    pass_rate = round(record.passed / record.total * 100, 1) if record.total else 0.0
-    # 标题里的状态词走 status_label：原先是 `'通过' if passed else '失败'`，
-    # 把 error（跑挂了，图标已经是 ⚠️）也说成「失败」，标题和图标自己打架。
-    title = f"{status_emoji} 执行{status_label(record.status)}：{record.name}"
-    body = (
-        f"共 {record.total} 例 · 通过 {record.passed} · 失败 {record.failed}"
-        f"{f' · 跳过 {record.skipped}' if record.skipped else ''}"
-        f" · 通过率 {pass_rate}% · 耗时 {record.duration_ms} ms"
-        f" · 触发方式 {trigger_label(record.triggered_by)}"
-    )
-    return title, body
-
-
 # ==================== 按项目批量通知 ====================
 async def notify_for_execution(
     configs: list[NotifyConfig], record: ExecutionRecord
@@ -187,12 +141,23 @@ async def notify_for_execution(
     """对一组通知配置发送「执行完成」通知。
 
     逐条发送，单条失败不阻断；SMTP 同步 IO 放线程池。
-    :return: [{notify_id, channel, name, success, message}]
+
+    每条配置的**阈值规则**（`config` 里的 `when` / `min_pass_rate`）与**模板**
+    （`template_success` / `template_failure`）在这里生效：
+
+    - 规则判成"不发"→ 不发送，但结果里留 `skipped=True` + 原因。**不能静默跳过**：
+      用户在页面上看到"通知没来"时，唯一能自证的就是这条原因。
+    - 模板没配 / 认不出状态 → 回落到 :func:`build_exec_message`。
+
+    标题（邮件主题）刻意**不走模板**：收件箱列表里只看得到主题，主题必须是稳定的
+    `【ATP】执行<状态> - <名称>`，让用户扫一眼就能筛。正文才是可定制的部分。
+
+    :return: [{notify_id, channel, name, success, skipped, message}]
     """
     from starlette.concurrency import run_in_threadpool
 
-    content = build_exec_message(record)
-    # 标题同样走 status_label：邮件主题是最容易漏译的插值点（正文早就译了，主题
+    default_content = build_exec_message(record)
+    # 标题走 status_label：邮件主题是最容易漏译的插值点（正文早就译了，主题
     # 还在发「执行passed」）。收件箱列表里只看得到主题，漏在这儿等于全漏。
     subject = f"【ATP】执行{status_label(record.status)} - {record.name}"
 
@@ -204,6 +169,26 @@ async def notify_for_execution(
             cfg = json.loads(n.config) if n.config else {}
         except Exception:  # noqa: BLE001
             cfg = {}
+
+        rules = parse_rules(cfg)
+        send, reason = rules.gate(record)
+        if not send:
+            results.append(
+                {
+                    "notify_id": n.id,
+                    "channel": n.channel,
+                    "name": n.name,
+                    # success=False 是诚实的：这条配置这次确实没送出去任何东西。
+                    # 区分"被规则挡下"与"发送失败"靠 skipped 这个键，不靠 success。
+                    "success": False,
+                    "skipped": True,
+                    "message": f"按规则跳过：{reason}",
+                }
+            )
+            continue
+
+        template = rules.template_for(record)
+        content = render_template(template, record) if template else default_content
 
         msg = ""
         if n.channel == "email":
@@ -219,6 +204,7 @@ async def notify_for_execution(
                 "channel": n.channel,
                 "name": n.name,
                 "success": "成功" in msg,
+                "skipped": False,
                 "message": msg,
             }
         )
