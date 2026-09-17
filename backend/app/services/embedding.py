@@ -243,11 +243,6 @@ def embed_text(text: str, model: str = "local-hash") -> list[float]:
     return vec
 
 
-def embed_texts(texts: list[str], model: str = "local-hash") -> list[list[float]]:
-    """批量编码。"""
-    return [embed_text(t, model=model) for t in texts]
-
-
 def cosine_similarity(a: list[float], b: list[float]) -> float:
     """余弦相似度。输入若已归一化则等价于点积。"""
     if not a or not b or len(a) != len(b):
