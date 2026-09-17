@@ -57,8 +57,8 @@
 - 次级文字色唯一权威 `lib/themes.ts::muted-foreground`；**别拿 `toFixed(2)` 后的值比较**。**`rAF` 单窗是伪影制造机** → 多窗取最好值 + 对照组、**结构判据优先**。见 DETAIL。
 
 ## 门禁脚本与仓库状态（§1.11）
-- **门禁入口唯一权威 `package.json` 的 `ui:verify*`/`ui:shots*`**（守卫 `uiVerifyInventory.test.ts`）。**提交必须 `git commit -- <paths>` 聚焦**，绝不 `git add -A`（取**工作区**整份文件）。**CI 首次真跑前抽树量存量红**；**提交后 `git show --numstat` 复核**（增删 ≈ 文件行数 = **行尾翻转**）。
-- **合成树测「批次能否单独提交」：测试必须与代码同源**（只换代码 → 误报）。**`import` 闭包只判「能否起来」、是下界**（认「文件与名字」，不认**类型/文件内容**）→ 先收敛 import **再跑真门禁**。
+- **门禁入口唯一权威 `package.json` 的 `ui:verify*`/`ui:shots*`**（守卫 `uiVerifyInventory.test.ts`）。**提交必须 `git commit -- <paths>` 聚焦**，绝不 `git add -A`（取**工作区**整份文件）。**CI 首跑前抽树量存量红**；**提交后 `git show --numstat` 复核**（增删 ≈ 文件行数 = **行尾翻转**）。
+- **合成树测「批次能否单独提交」：测试必须与代码同源**（只换代码→误报）。**`import` 闭包只判「能否起来」、是下界**（认「文件与名字」，不认**类型/文件内容**）→ 先收敛 import **再跑真门禁**。
 - **分批脚本必须区分「全绿」与「没跑成」**：超时批次**二分重试**、单文件才记「显式缺口」，**绝不静默 `continue`**（曾藏 9 条红；跳过/超时/收集失败要单独补测）。
 - **切分落地：后端四格红数 55 → 40 → 25 → 1、前端六批 97 → 0、后端第 6 格 77 条**（**1602 / 0**）。**改动面从测试报错反查、别凭印象列**（曾漏 `elements.py`）。
 - **测试适配判据：改动是否被同批代码要求**（否则该测试必红）。切分顺序与 `monkeypatch` 坑（打在包上**静默失效**）见 DETAIL §1.11。
@@ -72,9 +72,9 @@
 ## 统一列表分页（§1.12b 立 · §1.12d 铺开）
 - 两类口径别混：真分页 → `PageParams`/`PageOut[T]`；「最近 N 条」→ `RecentLimit`（**不套 `PageOut`**，且**必须 `Annotated`**）；`MAX_RECENT=100 < MAX_PAGE_SIZE=200`（断言用**严格小于**）。
 - **FastAPI 对不认识的查询参数名静默忽略** → `limit` 必须带上限；前端**分页后必须 `invalidatePaged("/x")`**。见 DETAIL。
-- **过滤参数必须带取值域校验**（§1.12g）：唯一来源 `core/exec_vocab.py`；**两个 `status` 域别混**（执行 6 值 / 压测 4 值，混用只是筛选为空）；`report_type` 落库 5 值 ≠ 请求 4 值。见 DETAIL。
+- **过滤参数必须带取值域校验**（§1.12g）：唯一来源 `core/exec_vocab.py`；**两个 `status` 域别混**（执行 6 / 压测 4，混用只是筛空）。见 DETAIL。
 - **`= Query(...)` 必须写成 `Annotated[X, Query(...)] = None`**：前者默认值是 `Query` 对象，**直接调端点函数**时到运行时才炸（报错看不出根因）。见 DETAIL。
-- **`NULL` ≠ `0`**（§1.12f）：`total_tokens IS NULL` 有两种成因（没连上 / 连上了但上游没给）→ 行级返回 `None`、汇总 `gap_rows` **只数 `usage_note` 非空**。见 DETAIL §1.12f。
+- **`NULL` ≠ `0`**（§1.12f）：`total_tokens IS NULL` 有两种成因（没连上 / 连上了但上游没给）→ 行级返回 `None`、汇总 `gap_rows` **只数 `usage_note` 非空**；**导出 CSV 时 NULL 是空单元格**（§1.12h），且**超上限响亮报错、绝不静默截断**。见 DETAIL。
 - 前端 `lib/hooks.ts` 是 `export *` barrel → 新 hook 文件**不能有重名导出**（`TS2308` 报错落在 barrel 那行、看不出谁撞的）；查询值类型唯一来源 `lib/swr.ts::QueryValue`。
 
 ## 菜单与前端入口（§1.12e）
