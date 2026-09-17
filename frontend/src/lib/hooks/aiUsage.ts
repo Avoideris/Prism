@@ -155,6 +155,18 @@ export function useAiUsage(
 }
 
 /**
+ * 导出的 URL（§1.12h）。**不带 `page` / `page_size`** —— 导出的是"当前筛选下的
+ * 全部匹配行"，不是当前页（对账要的就是全部）。
+ *
+ * 与 `buildUsageQuery` 共用同一份 `toQueryString` 与同一个 `filters` 对象，
+ * 所以导出与列表筛出来的必然是同一批。
+ */
+export function buildUsageExportUrl(filters: UsageFilters): string {
+  const q = buildUsageQuery(filters);
+  return `/api/v1/ai/usage/export${q ? `?${q}` : ""}`;
+}
+
+/**
  * 当前筛选条件下的合计。
  *
  * **单独一个请求而不是从列表算**：列表只有一页，算出来的是"本页合计"——

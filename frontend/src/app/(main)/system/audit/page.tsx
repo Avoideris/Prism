@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Search, RotateCcw, ScrollText, ShieldAlert } from "lucide-react";
+import { Search, RotateCcw, ScrollText, ShieldAlert, Download } from "lucide-react";
 import {
   PageHeader,
   Button,
@@ -25,6 +25,8 @@ import {
   actorTypeLabel,
   targetLabel,
   activeFilterCount,
+  buildAuditExportUrl,
+  downloadCsv,
   toIsoFromLocalInput,
   AUDIT_OUTCOMES,
   AUDIT_ACTOR_TYPES,
@@ -124,6 +126,25 @@ export default function AuditPage() {
 
   const appliedCount = activeFilterCount(filters);
   const [detail, setDetail] = useState<AuditLogItem | null>(null);
+
+  // 导出（§1.12h）。与列表**共用同一个 `filters`** —— 导出的就是"当前筛选"，
+  // 而不是全表；这也让"导出与列表筛出来的不是同一批"这类不一致不可能发生。
+  const [exporting, setExporting] = useState(false);
+  const [exportErr, setExportErr] = useState("");
+
+  async function exportCsv() {
+    setExportErr("");
+    setExporting(true);
+    try {
+      await downloadCsv(buildAuditExportUrl(filters), "audit-logs.csv");
+    } catch (e) {
+      // 失败原因（**超上限要缩小范围**、没权限）全在后端那句 message 里 ——
+      // 这正是 `downloadCsv` 刻意走 fetch 而不是 axios 的原因。
+      setExportErr(e instanceof Error ? e.message : "导出失败");
+    } finally {
+      setExporting(false);
+    }
+  }
 
   const columns: Column<AuditLogItem>[] = [
     {
@@ -304,6 +325,9 @@ export default function AuditPage() {
           <Button variant="default" onClick={reset} disabled={appliedCount === 0 && !Object.values(draft).some(Boolean)}>
             <RotateCcw className="h-4 w-4" /> 重置
           </Button>
+          <Button variant="default" onClick={exportCsv} disabled={exporting}>
+            <Download className="h-4 w-4" /> {exporting ? "导出中…" : "导出 CSV"}
+          </Button>
           {appliedCount > 0 && (
             <span className="text-caption text-muted-foreground">
               已应用 {appliedCount} 个筛选条件
@@ -311,6 +335,17 @@ export default function AuditPage() {
           )}
         </div>
       </Card>
+
+      {exportErr && (
+        // 导出失败**单独一条**：它与"读列表失败"是两件事（前者多半是"匹配太多、
+        // 请缩小范围"），混进列表错误里会让人以为列表也坏了。
+        <ErrorBanner>
+          <span className="inline-flex items-center gap-1.5">
+            <ShieldAlert className="h-3.5 w-3.5" />
+            {exportErr}
+          </span>
+        </ErrorBanner>
+      )}
 
       {error ? (
         // 403（无 audit:view）走这里。**不能**渲染成空列表：那看起来就是

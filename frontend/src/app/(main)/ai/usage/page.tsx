@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Search, RotateCcw, ShieldAlert, CircleAlert } from "lucide-react";
+import { Search, RotateCcw, ShieldAlert, CircleAlert, Download } from "lucide-react";
 import {
   PageHeader,
   Button,
@@ -21,6 +21,8 @@ import {
   useAiUsage,
   useAiUsageSummary,
   activeUsageFilterCount,
+  buildUsageExportUrl,
+  downloadCsv,
   formatTokens,
   isGap,
   modelLabel,
@@ -104,6 +106,23 @@ export default function AiUsagePage() {
   }
 
   const appliedCount = activeUsageFilterCount(filters);
+
+  // 导出（§1.12h）。与列表**共用同一个 `filters`** —— 导出的就是"当前筛选"。
+  // 对账要的是全部行，所以导出走服务端（前端只有一页）。
+  const [exporting, setExporting] = useState(false);
+  const [exportErr, setExportErr] = useState("");
+
+  async function exportCsv() {
+    setExportErr("");
+    setExporting(true);
+    try {
+      await downloadCsv(buildUsageExportUrl(filters), "ai-usage.csv");
+    } catch (e) {
+      setExportErr(e instanceof Error ? e.message : "导出失败");
+    } finally {
+      setExporting(false);
+    }
+  }
 
   const columns: Column<ChatUsageItem>[] = [
     {
@@ -270,6 +289,9 @@ export default function AiUsagePage() {
           >
             <RotateCcw className="h-4 w-4" /> 重置
           </Button>
+          <Button variant="default" onClick={exportCsv} disabled={exporting}>
+            <Download className="h-4 w-4" /> {exporting ? "导出中…" : "导出 CSV"}
+          </Button>
           {appliedCount > 0 && (
             <span className="text-caption text-muted-foreground">
               已应用 {appliedCount} 个筛选条件
@@ -277,6 +299,16 @@ export default function AiUsagePage() {
           )}
         </div>
       </Card>
+
+      {exportErr && (
+        // 导出失败单独一条：多半是"匹配太多、请缩小范围"，与"读列表失败"是两件事。
+        <ErrorBanner>
+          <span className="inline-flex items-center gap-1.5">
+            <ShieldAlert className="h-3.5 w-3.5" />
+            {exportErr}
+          </span>
+        </ErrorBanner>
+      )}
 
       {error ? (
         // 403（无 ai:manage）走这里。**不能**渲染成空列表：那看起来就是

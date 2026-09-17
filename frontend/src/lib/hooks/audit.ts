@@ -186,6 +186,19 @@ export function toIsoFromLocalInput(value: string): string | undefined {
 }
 
 /**
+ * 导出的 URL（§1.12h）。**不带 `page` / `page_size`** —— 导出的是"当前筛选下的
+ * 全部匹配行"，不是当前页；这也正是导出必须做在服务端的原因（前端只有一页）。
+ *
+ * 与 `buildAuditQuery` 共用同一份 `toQueryString` 与同一个 `filters` 对象，
+ * 所以"导出"与"列表"筛出来的必然是同一批 —— 各拼一份的症状是两者不一致，
+ * 而两边都不报错（导出给合规看的正是这个集合）。
+ */
+export function buildAuditExportUrl(filters: AuditFilters): string {
+  const q = toQueryString({ ...filters });
+  return `/api/v1/audit-logs/export${q ? `?${q}` : ""}`;
+}
+
+/**
  * 审计列表（分页 + 过滤）。
  *
  * 返回 `PageEnvelope`，调用方自己取 `data.items`：摊平会丢掉 `total` / `pages`，
