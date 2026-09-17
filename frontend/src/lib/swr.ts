@@ -122,9 +122,22 @@ export async function pagedFetcher<T>(url: string): Promise<PageEnvelope<T>> {
  * - **转义交给 `URLSearchParams`**：路径里的 `/`、`&`、中文（如 `path=/api/v1/用户`）
  *   手拼必错，且错法是"请求发出去了、后端收到别的值"。
  */
-export function toQueryString(
-  params: Record<string, string | number | undefined | null>
-): string {
+/**
+ * 查询串能接受的值类型 —— **唯一一份**。
+ *
+ * `toQueryString` 与 `usePagedApi` 的 `extraQuery` 都用它。分成两份的话，
+ * 同一个值会出现"这个入口收、那个入口不收"（§1.12f 加 `gaps: boolean` 时就撞上了：
+ * 报错位置还指向调用方，看不出是类型声明分了两处）。
+ *
+ * `boolean` 是合法的查询值：后端 `Query(None)` 的 `bool` 认 `"true"`/`"false"`，
+ * 而 `String(true)` 正好给出这两个词。**刻意不收**：让调用方自己转字符串的话，
+ * 迟早出现 `"True"` / `"1"` 这种同义不同形的写法，而后端对认不出的值只会静默忽略。
+ * 注意 `false` **会被发出去**（`String(false)` = `"false"` 非空）——
+ * 这正是"只看无缺口"这类三态筛选需要的：`false` 与"不传"是两件事。
+ */
+export type QueryValue = string | number | boolean | undefined | null;
+
+export function toQueryString(params: Record<string, QueryValue>): string {
   const sp = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (value === undefined || value === null) continue;
@@ -152,7 +165,7 @@ export function usePagedApi<T = unknown>(
   path: string | null,
   page: number,
   pageSize: number,
-  extraQuery?: Record<string, string | number | undefined | null>,
+  extraQuery?: Record<string, QueryValue>,
   config?: SWRConfiguration
 ) {
   const key = path

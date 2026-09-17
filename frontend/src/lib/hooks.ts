@@ -17,4 +17,5 @@ export * from "./hooks/knowledge";
 export * from "./hooks/skills";
 export * from "./hooks/notifications";
 export * from "./hooks/audit";
+export * from "./hooks/aiUsage";
 export * from "./hooks/_shared";

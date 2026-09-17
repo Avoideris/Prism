@@ -31,6 +31,7 @@ export const PAGE_REGISTRY: PageRegistryEntry[] = [
   { key: "ai.knowledge", label: "知识库管理", load: () => import("@/app/(main)/ai/knowledge/page") },
   { key: "ai.skills-market", label: "Skills 市场", load: () => import("@/app/(main)/ai/skills-market/page") },
   { key: "ai.skills-artifacts", label: "Skills 产物库", load: () => import("@/app/(main)/ai/skills-artifacts/page") },
+  { key: "ai.usage", label: "用量计量", load: () => import("@/app/(main)/ai/usage/page") },
   { key: "execution.records", label: "执行记录", load: () => import("@/app/(main)/execution/records/page") },
   { key: "execution.performance", label: "性能测试", load: () => import("@/app/(main)/execution/performance/page") },
   { key: "execution.reports", label: "报告管理", load: () => import("@/app/(main)/execution/reports/page") },

@@ -1,0 +1,426 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { Search, RotateCcw, ShieldAlert, CircleAlert } from "lucide-react";
+import {
+  PageHeader,
+  Button,
+  Card,
+  Input,
+  Select,
+  Table,
+  Pagination,
+  EmptyState,
+  ErrorBanner,
+  type Column,
+} from "@/components/ui";
+import { DEFAULT_PAGE_SIZE } from "@/lib/swr";
+import { apiErrorMessage } from "@/lib/api";
+import { cn, formatDateTime } from "@/lib/utils";
+import {
+  useAiUsage,
+  useAiUsageSummary,
+  activeUsageFilterCount,
+  formatTokens,
+  isGap,
+  modelLabel,
+  toIsoFromLocalInput,
+  type ChatUsageItem,
+  type UsageFilters,
+} from "@/lib/hooks";
+
+/**
+ * AI 调用用量计量（§1.12c 的读侧 · §1.12f · PRD `AI-05`）。
+ *
+ * ## 这个页面为什么必须存在
+ *
+ * §1.12c 把 `prompt_tokens` / `completion_tokens` / `total_tokens` / `usage_note`
+ * 四列落进了 `chat_messages`，但**没有任何查询入口** —— 想知道"这个月用了多少 token、
+ * 哪家在漏计量"，只能自己连库敲 SQL。数据在、没有入口，等于这个能力不存在
+ * （与审计页 §1.12e 是同一处境）。
+ *
+ * ## 四个刻意的界面决定
+ *
+ * **① token 为 NULL 显示「—」，绝不显示 0。**
+ * 这是本页最要紧的一条。`total_tokens` 为 NULL 有两种完全不同的成因：
+ * 「这轮压根没连上模型」（正常）与「连上了、但上游没回 usage」（**计量有洞**）。
+ * 渲染成 0 会让两者与"真的用了 0 个"变成同一个数 —— 而这一列唯一的用途就是对账。
+ * 收口在 `formatTokens`。
+ *
+ * **② 合计是对整个结果集的，不是本页的。**
+ * 所以它走单独的 `/usage/summary` 而不是把 `items` 加起来：对账时"本页 20 条
+ * 加起来多少"翻一页就变，没有意义。汇总里 `gap_rows` 也只数 `usage_note` 非空的行 ——
+ * **"没连上模型"不算洞**（那是正常），把它算进去会让这个数虚高、失去排查价值。
+ *
+ * **③ 无权限不是"空列表"。** 这个页面对无权者是"菜单里不出现"，但直连 URL 仍会进来 ——
+ * 那时接口回 403。若按"没数据"渲染，用户看到的是"一次调用都没有"，
+ * 与"你没有权限看"是完全不同的两件事。
+ *
+ * **④ 空结果要区分"库里没有"与"筛选没匹配"。** 筛选条件用「查询」按钮提交
+ * （不是即时生效）：文本筛选项即时生效会在打字过程中连发请求；提交时**必须回第 1 页** ——
+ * 换了条件还停在第 5 页，用户会看到一片空白并以为"没有记录"。
+ */
+export default function AiUsagePage() {
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
+
+  // 草稿（表单里的值）与已生效的筛选条件分开：见上面第 ④ 条。
+  const [draft, setDraft] = useState({
+    provider: "",
+    model: "",
+    gaps: "",
+    startLocal: "",
+    endLocal: "",
+  });
+  const [filters, setFilters] = useState<UsageFilters>({});
+
+  const { data: pageData, error, isLoading } = useAiUsage(filters, page, pageSize);
+  const { data: summary } = useAiUsageSummary(filters);
+
+  // 越界自动回退：在末页改窄筛选条件后 `page` 会指向空页。
+  // 后端**刻意**不报 404（读接口宽容），所以按它给的 `pages` 把页码拉回来。
+  useEffect(() => {
+    if (!pageData) return;
+    if (pageData.pages > 0 && page > pageData.pages) setPage(pageData.pages);
+  }, [pageData, page]);
+
+  function apply() {
+    setFilters({
+      provider: draft.provider,
+      model: draft.model,
+      gaps: draft.gaps === "" ? undefined : draft.gaps === "true",
+      // 空输入框 → undefined（整个条件不出现），不是空串。
+      // `datetime-local` 给的是不带偏移量的本地串，后端按 UTC 解释 —— 不转换就是 8 小时时差。
+      start: toIsoFromLocalInput(draft.startLocal),
+      end: toIsoFromLocalInput(draft.endLocal),
+    });
+    setPage(1);
+  }
+
+  function reset() {
+    setDraft({ provider: "", model: "", gaps: "", startLocal: "", endLocal: "" });
+    setFilters({});
+    setPage(1);
+  }
+
+  const appliedCount = activeUsageFilterCount(filters);
+
+  const columns: Column<ChatUsageItem>[] = [
+    {
+      key: "created_at",
+      title: "时间",
+      width: "160px",
+      render: (r) => (
+        <span className="tnum text-caption text-muted-foreground">
+          {formatDateTime(r.created_at)}
+        </span>
+      ),
+    },
+    {
+      key: "model",
+      title: "模型",
+      width: "200px",
+      render: (r) => (
+        <span
+          className={cn(
+            "text-caption",
+            r.model ? "text-foreground" : "text-faint-foreground"
+          )}
+        >
+          {modelLabel(r)}
+        </span>
+      ),
+    },
+    {
+      key: "prompt_tokens",
+      title: "输入",
+      width: "90px",
+      render: (r) => <TokenCell value={r.prompt_tokens} />,
+    },
+    {
+      key: "completion_tokens",
+      title: "输出",
+      width: "90px",
+      render: (r) => <TokenCell value={r.completion_tokens} />,
+    },
+    {
+      key: "total_tokens",
+      title: "合计",
+      width: "100px",
+      render: (r) => <TokenCell value={r.total_tokens} strong />,
+    },
+    {
+      key: "usage_note",
+      title: "缺口",
+      render: (r) =>
+        isGap(r) ? (
+          // 「计量有洞」必须显眼：它是这一页唯一需要人去动手的信号。
+          <span
+            className="inline-flex items-center gap-1 text-caption text-warning"
+            title={r.usage_note ?? ""}
+          >
+            <CircleAlert className="h-3.5 w-3.5" />
+            {r.usage_note}
+          </span>
+        ) : (
+          <span className="text-caption text-faint-foreground">—</span>
+        ),
+    },
+    {
+      key: "duration_ms",
+      title: "耗时",
+      width: "90px",
+      render: (r) => (
+        <span className="tnum text-caption text-muted-foreground">
+          {r.duration_ms === null ? "—" : `${r.duration_ms} ms`}
+        </span>
+      ),
+    },
+  ];
+
+  return (
+    <div className="space-y-10 lg:space-y-14">
+      <PageHeader
+        eyebrow="05 / AI"
+        title="用量计量"
+        description="每轮对话上游报的 token 用量与缺口。只统计真连上模型的轮次——没连上的不算洞"
+      />
+
+      {/* 合计条。**不是本页合计**：走 `/usage/summary` 对整个结果集求和。
+          token 一律经 `formatTokens`（NULL → 「—」），见组件 docstring 第 ① 条。 */}
+      {summary && (
+        <Card className="space-y-3 p-4">
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+            <Stat label="轮次" value={summary.rows.toLocaleString("zh-CN")} />
+            <Stat label="输入 token" value={formatTokens(summary.prompt_tokens)} />
+            <Stat label="输出 token" value={formatTokens(summary.completion_tokens)} />
+            <Stat
+              label="计量缺口"
+              value={summary.gap_rows.toLocaleString("zh-CN")}
+              tone={summary.gap_rows > 0 ? "warn" : undefined}
+              hint="连上了但上游没回 usage 的轮次"
+            />
+          </div>
+          {summary.by_provider.length > 0 && (
+            <div className="flex flex-wrap gap-x-6 gap-y-1 border-t border-border pt-3">
+              {summary.by_provider.map((g) => (
+                <span key={g.provider ?? "__none__"} className="text-caption text-muted-foreground">
+                  <span className="text-foreground">{g.provider ?? "未连模型"}</span>
+                  {" · "}
+                  {g.rows.toLocaleString("zh-CN")} 轮
+                  {" · "}
+                  {formatTokens(g.total_tokens)} token
+                  {g.gap_rows > 0 && (
+                    <span className="text-warning">（{g.gap_rows} 轮有缺口）</span>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
+
+      <Card className="space-y-4 p-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {/* provider / model 用自由输入而不是下拉：取值不是封闭集合
+              （取决于用户配了哪家、网关报什么名字）。写死清单就是第二份"供应商表"，
+              后端多一家时前端筛不到。拼错的风险由"已应用筛选条件"兜住。 */}
+          <LabeledInput
+            label="供应商（精确）"
+            placeholder="如 openai，留空不限"
+            value={draft.provider}
+            onChange={(v) => setDraft((d) => ({ ...d, provider: v }))}
+          />
+          <LabeledInput
+            label="模型（精确）"
+            placeholder="如 deepseek-chat"
+            value={draft.model}
+            onChange={(v) => setDraft((d) => ({ ...d, model: v }))}
+          />
+          <LabeledSelect
+            label="计量缺口"
+            value={draft.gaps}
+            onChange={(v) => setDraft((d) => ({ ...d, gaps: v }))}
+            options={[
+              { value: "true", label: "只看有缺口" },
+              { value: "false", label: "只看无缺口" },
+            ]}
+          />
+          <LabeledInput
+            label="起始时间"
+            type="datetime-local"
+            value={draft.startLocal}
+            onChange={(v) => setDraft((d) => ({ ...d, startLocal: v }))}
+          />
+          <LabeledInput
+            label="结束时间"
+            type="datetime-local"
+            value={draft.endLocal}
+            onChange={(v) => setDraft((d) => ({ ...d, endLocal: v }))}
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button onClick={apply}>
+            <Search className="h-4 w-4" /> 查询
+          </Button>
+          <Button
+            variant="default"
+            onClick={reset}
+            disabled={appliedCount === 0 && !Object.values(draft).some(Boolean)}
+          >
+            <RotateCcw className="h-4 w-4" /> 重置
+          </Button>
+          {appliedCount > 0 && (
+            <span className="text-caption text-muted-foreground">
+              已应用 {appliedCount} 个筛选条件
+            </span>
+          )}
+        </div>
+      </Card>
+
+      {error ? (
+        // 403（无 ai:manage）走这里。**不能**渲染成空列表：那看起来就是
+        // "一次调用都没有"，与"你没有权限看"是两件完全不同的事。
+        <ErrorBanner>
+          <span className="inline-flex items-center gap-1.5">
+            <ShieldAlert className="h-3.5 w-3.5" />
+            {apiErrorMessage(error, "读取用量失败")}
+          </span>
+        </ErrorBanner>
+      ) : isLoading ? (
+        <Card className="p-10 text-center text-small text-muted-foreground">加载中…</Card>
+      ) : (pageData?.total ?? 0) === 0 ? (
+        // 判据是**全量**条数而不是本页条数（分页之后"本页为空"与"库里没有"是两件事）。
+        <EmptyState
+          title={
+            appliedCount > 0
+              ? `没有匹配的调用记录（已应用 ${appliedCount} 个筛选条件）`
+              : "还没有带用量记录的调用"
+          }
+          action={
+            appliedCount > 0 ? (
+              <Button variant="default" onClick={reset}>
+                <RotateCcw className="h-4 w-4" /> 清空筛选条件
+              </Button>
+            ) : undefined
+          }
+        />
+      ) : (
+        <>
+          <Table columns={columns} data={pageData?.items ?? []} />
+          <Pagination
+            page={pageData?.page ?? page}
+            pageSize={pageData?.page_size ?? pageSize}
+            total={pageData?.total ?? 0}
+            pages={pageData?.pages ?? 0}
+            onPageChange={setPage}
+            onPageSizeChange={(n) => {
+              // 改每页条数必须回第 1 页，理由同筛选条件。
+              setPageSize(n);
+              setPage(1);
+            }}
+          />
+        </>
+      )}
+    </div>
+  );
+}
+
+/** token 单元格：`null` → 「—」。**别在这里写 `?? 0`**（见组件 docstring 第 ① 条）。 */
+function TokenCell({ value, strong }: { value: number | null; strong?: boolean }) {
+  return (
+    <span
+      className={cn(
+        "tnum",
+        value === null
+          ? "text-faint-foreground"
+          : strong
+            ? "text-foreground"
+            : "text-muted-foreground"
+      )}
+    >
+      {formatTokens(value)}
+    </span>
+  );
+}
+
+function Stat({
+  label,
+  value,
+  tone,
+  hint,
+}: {
+  label: string;
+  value: string;
+  tone?: "warn";
+  hint?: string;
+}) {
+  return (
+    <div>
+      <div className="text-caption text-muted-foreground" title={hint}>
+        {label}
+      </div>
+      <div
+        className={cn(
+          "tnum mt-1 text-h3",
+          tone === "warn" ? "text-warning" : "text-foreground"
+        )}
+      >
+        {value}
+      </div>
+    </div>
+  );
+}
+
+function LabeledInput({
+  label,
+  value,
+  onChange,
+  placeholder,
+  type = "text",
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  type?: string;
+}) {
+  return (
+    <label className="block">
+      <span className="mb-1.5 block text-caption text-muted-foreground">{label}</span>
+      <Input
+        className="w-full"
+        type={type}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    </label>
+  );
+}
+
+function LabeledSelect({
+  label,
+  value,
+  onChange,
+  options,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: { value: string; label: string }[];
+}) {
+  return (
+    <label className="block">
+      <span className="mb-1.5 block text-caption text-muted-foreground">{label}</span>
+      <Select className="w-full" value={value} onChange={(e) => onChange(e.target.value)}>
+        <option value="">全部</option>
+        {options.map((o) => (
+          <option key={o.value} value={o.value}>
+            {o.label}
+          </option>
+        ))}
+      </Select>
+    </label>
+  );
+}

@@ -57,6 +57,10 @@ export const navigation: NavFallbackItem[] = [
       { title: "Skills 市场", path: "/ai/skills-market", page_key: "ai.skills-market", required_permission: "skill:manage", sort_order: 10 },
       { title: "Skills 产物库", path: "/ai/skills-artifacts", page_key: "ai.skills-artifacts", required_permission: "skill:manage", sort_order: 20 },
       { title: "知识库管理", path: "/ai/knowledge", page_key: "ai.knowledge", required_permission: "kb:manage", sort_order: 30 },
+      // §1.12f：用量计量的入口。权限点用现成的 `ai:manage` ——
+      // §1.1b 立的规矩是**权限点按「端点域」切、不按页面切**，而 `/api/v1/ai`
+      // 整个前缀已经受它管（后端两条 `/ai/usage*` 路由也是这么挂的）。
+      { title: "用量计量", path: "/ai/usage", page_key: "ai.usage", required_permission: "ai:manage", sort_order: 40 },
     ],
   },
   {
