@@ -22,13 +22,12 @@
 3. **stop 只 terminate python 壳会留下孤儿浏览器**。`python -m playwright codegen` 只是外壳，
    真正开浏览器的是它的子进程（driver node）与孙进程 chrome；只杀外壳，Chromium 会一直挂着。
    现在按进程树杀，两个平台各用一套：Windows 走 `taskkill /T`（顺父子关系），
-   POSIX 走 `start_new_session` + `os.killpg`（整个进程组）。见 `_kill_tree`。
+   POSIX 走 `start_new_session` + `os.killpg`（整个进程组）。见 `app.core.process_tree`。
 """
 from __future__ import annotations
 
 import io
 import os
-import signal
 import subprocess
 import sys
 import tempfile
@@ -39,6 +38,7 @@ from pathlib import Path
 from threading import Lock
 from typing import IO
 
+from app.core import process_tree
 from app.core.child_env import build_child_env
 
 # 起进程后探活多久才认为「真的开起来了」。启动失败（缺浏览器/参数不支持）通常 1 秒内就退，
@@ -174,7 +174,6 @@ def start_recording(
             stdin=subprocess.DEVNULL,
             stdout=log_handle,
             stderr=subprocess.STDOUT,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             # env 走 build_child_env(inherit_system=True)：这里必须是完整环境，
             # 只传少量变量会把 PATH / SystemRoot 一并抹掉，Windows 上直接起不来。
             env=child_env,
@@ -183,7 +182,9 @@ def start_recording(
             # 不这么做的话它和后端 uvicorn 同组，既没法整组杀、误杀风险也高。
             # Windows 上这里恒为 False（等于不传），进程树交给 taskkill /T 处理 ——
             # 两边不能混用：taskkill 靠父子关系找树，不看进程组。
-            start_new_session=(sys.platform != "win32"),
+            **process_tree.spawn_kwargs(
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            ),
         )
     except OSError:
         log_handle.close()
@@ -235,77 +236,16 @@ def recording_info(recording: Recording) -> dict:
     return info
 
 
-def _process_group(process: subprocess.Popen) -> int | None:
-    """取子进程自己的进程组 id；拿不到、或者跟后端自己同组就返回 None。
-
-    同组必须返回 None：那说明 start_new_session 没生效（比如有人把它删了），
-    这时候 killpg 会把 uvicorn 自己一起杀掉。
-    """
-    try:
-        pgid = os.getpgid(process.pid)
-    except (ProcessLookupError, PermissionError):
-        return None
-    if pgid == os.getpgid(0):
-        return None
-    return pgid
-
-
-def _signal_group(pgid: int, sig: int) -> None:
-    try:
-        os.killpg(pgid, sig)
-    except (ProcessLookupError, PermissionError):
-        # 整组已经退干净了，或者容器里没权限。两种情况都没有补救动作可做。
-        pass
-
-
-def _kill_tree(process: subprocess.Popen) -> None:
-    """杀整棵进程树：codegen 外壳 → driver node → chrome。
-
-    只 terminate 外壳的话，Chromium 会变孤儿一直挂着（Windows 上用户点了「停止录制」
-    还得手动关窗；Linux 容器里更糟，看不见的 chrome 会一直占着内存直到重启容器，
-    compose 的 init: true 只回收已经死掉的僵尸，不会去杀活着的孤儿）。
-
-    两个平台用两套机制，不能混：
-      - Windows：taskkill /T 顺着父子关系找整棵树；
-      - POSIX：靠 start_new_session 给的独立进程组，os.killpg 一次全发到。
-    """
-    if process.poll() is not None:
-        return
-    pgid: int | None = None
-    if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            check=False,
-        )
-    else:
-        pgid = _process_group(process)
-        if pgid is None:
-            # 退化路径：至少把外壳收掉，孤儿浏览器只能靠容器重启清。
-            process.terminate()
-        else:
-            _signal_group(pgid, signal.SIGTERM)
-    try:
-        process.wait(timeout=8)
-    except subprocess.TimeoutExpired:
-        # SIGTERM 之后 chrome 偶尔会赖着（比如卡在页面的 beforeunload 上），补一刀 KILL。
-        if pgid is None:
-            process.kill()
-        else:
-            _signal_group(pgid, signal.SIGKILL)
-        try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            pass
+# 进程树收尾统一走 app.core.process_tree.kill_tree（录制与技能执行同一套机制，
+# 避免两处各写一份、机制漂移后漏杀孤儿）。原先这里的 _process_group /
+# _signal_group / _kill_tree 三个函数已提取到该模块。
 
 
 def stop_recording(recording_id: str) -> tuple[Recording, str]:
     recording = get_recording(recording_id)
     if not recording:
         raise KeyError(recording_id)
-    _kill_tree(recording.process)
+    process_tree.kill_tree(recording.process)
     _close_log(recording)
     script = ""
     if recording.output_path.is_file():

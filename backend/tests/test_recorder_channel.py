@@ -19,7 +19,10 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.real_machine
+
 from app.api.v1.testdesign import RECORD_CHANNELS, RecordingStartIn
+from app.core import process_tree
 from app.services import browser_recorder
 
 
@@ -117,7 +120,7 @@ def test_codegen_really_accepts_channel_chrome(tmp_path):
         except subprocess.TimeoutExpired:
             pass  # 还活着 = Chrome 起来了，这才是期望结果
     finally:
-        browser_recorder._kill_tree(process)
+        process_tree.kill_tree(process)
 
 
 # ── 录制器面板（Inspector）：那个 about:blank 页签 ──
