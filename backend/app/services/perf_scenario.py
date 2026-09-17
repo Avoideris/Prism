@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 from app.runner.api_runner import ApiCaseRunner
@@ -95,15 +96,24 @@ class UserContext:
         script = (t.get("pre_script") or "").strip()
         if not script:
             return None
-        from app.runner.precondition import run_pre_js, run_pre_python_pooled
+        from app.runner.precondition import (
+            is_js,
+            run_pre_js,
+            run_pre_python_pooled,
+            unknown_language_note,
+        )
 
         lang = (t.get("pre_language") or "python").lower()
         if lang == "python":
             res = run_pre_python_pooled(script, self.variables, pool)
-        elif lang in ("js", "javascript"):
+        elif is_js(lang):
             res = run_pre_js(script, self.variables)
         else:
-            return None  # 未知语言，跳过
+            # 修真（§1.5）：原来这里是 ``return None  # 未知语言，跳过``——**静默删**。
+            # 压测现场最难查的就是"脚本没跑"，因为压测只看吞吐与错误率，一个没生效的
+            # 前置脚本不会让任何指标变红。与用例级/接口级共用同一份话术留痕。
+            self.variables["_pre_skipped"] = unknown_language_note(lang)
+            return None
         if res.get("skipped"):
             self.variables["_pre_skipped"] = res.get("error", "前置脚本被跳过")
             return None
@@ -208,6 +218,72 @@ def truncate_text(v: Any, limit: int) -> str:
     if len(text) > limit:
         text = text[:limit] + f"…（截断，原文 {len(text)} 字符）"
     return text
+
+
+def build_sample(
+    *,
+    rt: int,
+    ok: bool,
+    name: str,
+    err: str | None = None,
+    status_code: int | None = None,
+    body: Any = "",
+    ts: float | None = None,
+) -> dict:
+    """构造一条**指标样本**（summarize/timeline 的输入行）。两条引擎共用。
+
+    失败样本附带 err_detail（状态码 + 响应体片段，截到 20k）供错误钻取；
+    成功样本不带——报文细节是失败专属，样本池有总量意识。
+    """
+    return {
+        "rt": rt,
+        "ok": ok,
+        "ts": ts if ts is not None else time.time(),
+        "name": name,
+        **({"err": err} if err else {}),
+        **({
+            "err_detail": {
+                "status_code": status_code,
+                "body": (body if isinstance(body, str)
+                         else json.dumps(body, ensure_ascii=False))[:20000],
+            }
+        } if not ok and err else {}),
+    }
+
+
+def build_request_sample(
+    *,
+    name: str,
+    t: dict,
+    rt_ms: int,
+    ok: bool,
+    err: str | None = None,
+    status_code: int | None = None,
+    body: Any = "",
+    assertion_rows: list[dict] | None = None,
+    ts: float | None = None,
+) -> dict:
+    """构造一条**请求历史样本**（View Results Tree 对标，进 requests 池）。
+
+    与 build_sample 的分工：这条带请求侧报文（headers/params/body 4k 截断）与
+    响应体（16k 截断），是"人在报告里逐条回看"的数据。两条引擎 + locust 的
+    前置失败分支共用此构造，键集与截断口径只维护这一份。
+    """
+    return {
+        "ts": ts if ts is not None else time.time(),
+        "name": name,
+        "method": t.get("method", ""),
+        "url": t.get("url", ""),
+        "req_headers": t.get("headers") or {},
+        "req_params": t.get("params") or {},
+        "req_body": truncate_text(t.get("body"), 4000),
+        "status_code": status_code,
+        "resp_body": truncate_text(body, 16000),
+        "rt_ms": rt_ms,
+        "ok": ok,
+        **({"err": err} if err else {}),
+        **({"assertions": assertion_rows} if assertion_rows else {}),
+    }
 
 
 def summarize_top_errors(samples: list[dict], *, limit: int = 5) -> list[dict[str, Any]]:
@@ -344,3 +420,43 @@ def users_at(segs: list[tuple[float, float, int, int]], t: float) -> int:
             progress = (t - t0) / span
             return int(round(from_users + (users - from_users) * progress))
     return seen
+
+
+def build_steps(segs: list[tuple[float, float, int, int]]) -> list[tuple[float, int, int]]:
+    """段表 → (切换时刻, 目标并发, 爬坡率) 调度点列表。
+
+    ramp 段产一个点（到达时刻 + 目标 + 平滑爬坡率），hold 段不产点（并发不变
+    无需调度）。**本地引擎与分布式 master 共用**——此前两处各写一份，连注释里
+    记的缺陷都是同一个，改一处漏一处只是时间问题。
+    """
+    steps: list[tuple[float, int, int]] = []
+    for t0, t1, seg_users, seg_from in segs:
+        if seg_users != seg_from:
+            steps.append((t0, seg_users, max(1, int(round(abs(seg_users - seg_from) / max(t1 - t0, 0.001))))))
+    return steps
+
+
+def initial_start(
+    segs: list[tuple[float, float, int, int]],
+    stepping: bool,
+    users: int,
+    spawn_rate: int,
+) -> tuple[int, int]:
+    """压测起步的 (并发, 加压速率)。
+
+    起点：恒并发阶梯（无 ramp 段 → steps 为空）用首段目标；有 step 且首段
+    ramp=0（立即到达）时其 hold 段首就是第一个 step 的目标。**速率同样取自段表**
+    （首段 ramp 段的爬坡率），沿用线程组级 spawn_rate 会把"立即到达"降级成
+    1 用户/秒——2026-09-10 真机取证过的缺陷，两条引擎曾各修各的。
+    并发兜底 max(1, ...)：None/0 都不许传给 locust。
+    """
+    steps = build_steps(segs)
+    first_step = steps[0] if stepping and steps and steps[0][0] == 0.0 else None
+    initial = (
+        first_step[1]
+        if first_step
+        else (users_at(segs, 0.0) if stepping else users) or users
+    )
+    initial = max(1, int(initial or users))
+    initial_rate = first_step[2] if first_step else spawn_rate
+    return initial, initial_rate

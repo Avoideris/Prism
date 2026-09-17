@@ -153,7 +153,7 @@ def test_case_level_unknown_language_is_visible_not_silent():
         "name": "case with unknown lang",
         "case_type": "api",
         "pre_script": "console.log('this never runs')",
-        "pre_language": "typescript",  # 不在 _CASE_PRE_LANGS 里
+        "pre_language": "typescript",  # 不在 precondition.PRE_LANGS 里
         "method": "GET",
         "url": "/x",
     }

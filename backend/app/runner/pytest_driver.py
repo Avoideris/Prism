@@ -19,7 +19,6 @@ pytest 不可用时（极端环境）自动降级为直接调用 runner，结果
 """
 from __future__ import annotations
 
-import json
 import os
 import threading
 import time
@@ -38,10 +37,10 @@ _CURRENT: "ExecSession | None" = None
 _PYTEST_LOCK = threading.Lock()
 
 
-# 用例级前置脚本的执行体白名单（修真 2026-08-26）。前后置共用，因为前端只暴露
-# python/javascript 两个下拉，所以落到执行端的实际语言值就是这两族；js/javascript
-# 在执行端合并走 quickjs 上下文。
-_CASE_PRE_LANGS = ("python", "js", "javascript")
+# 用例级脚本的执行体白名单**不在这里定义**了：唯一权威来源是
+# `app.runner.precondition.PRE_LANGS`（§1.5）。当年这里有一份 `_CASE_PRE_LANGS`
+# 副本，接口级与压测两条路各有一份隐含口径，结果 2026-08-26 只修了用例级这条——
+# 「未知语言必须留痕」的毛病在三个调用点里只治好了一个。别再往这里加第二份语言表。
 
 
 def _run_case_precondition(session: "ExecSession", case_dict: dict) -> None:
@@ -64,24 +63,22 @@ def _run_case_precondition(session: "ExecSession", case_dict: dict) -> None:
     pre = (case_dict.get("pre_script") or "").strip()
     if not pre:
         return
-    from app.runner.precondition import run_pre_js, run_pre_python
+    from app.runner.precondition import is_js, run_pre_js, run_pre_python, unknown_language_note
 
     lang = (case_dict.get("pre_language") or "python").lower()
     target = session.runner.variables if session.runner else session.variables
 
     if lang == "python":
         res = run_pre_python(pre, dict(target))
-    elif lang in ("js", "javascript"):
+    elif is_js(lang):
         res = run_pre_js(pre, dict(target))
     else:
         # 修真前是 ``return  # 未知语言，跳过``。静默删的话就是"脚本写在那里、用例
         # 通过了、脚本没生效"，本轮修真必须以 skipped 形态说出来让前端能渲染。
         # 前端下拉只暴露 python/javascript，所以这条主要命中"从脚本库粘内容时
-        # 把 ts/node 一并粘过来"这个口子。
-        case_dict["_pre_skipped"] = (
-            f"未知前置语言「{lang}」：执行引擎仅识别 "
-            f"{' / '.join(_CASE_PRE_LANGS)}，已跳过此脚本"
-        )
+        # 把 ts/node 一并粘过来"这个口子。话术来自 precondition.unknown_language_note
+        # ——接口级与压测两条路共用同一份，别再在本地拼字符串。
+        case_dict["_pre_skipped"] = unknown_language_note(lang)
         return
 
     if res.get("skipped"):
@@ -385,6 +382,9 @@ def run_postcondition(session: ExecSession, case_dict: dict, res: dict) -> None:
     if not script:
         res["teardown"] = td
         return
+    # 语言表与话术的唯一来源（见 precondition.PRE_LANGS）。放在这里而不是分支内：
+    # 未知语言那条分支也要用，而它进不到下面的 python/js 分支里。
+    from app.runner.precondition import is_known_lang, unknown_language_note
 
     start = time.time()
     try:
@@ -457,7 +457,7 @@ def run_postcondition(session: ExecSession, case_dict: dict, res: dict) -> None:
                             "duration_ms": elapsed_ms(start),
                             "message": f"已执行 {executed} 条清理 SQL",
                         }
-        elif lang in ("python", "js", "javascript"):
+        elif is_known_lang(lang):
             from app.runner.precondition import run_pre_js, run_pre_python
 
             variables = session.runner.variables if session.runner else {}
@@ -472,7 +472,15 @@ def run_postcondition(session: ExecSession, case_dict: dict, res: dict) -> None:
             else:
                 td = {"status": "error", "duration_ms": elapsed_ms(start), "message": f"后置脚本执行失败: {r.get('error')}"}
         else:
-            td = {"status": "skipped", "duration_ms": 0, "message": f"未知后置语言: {lang}"}
+            # 与前置同口径（`unknown_language_note`）：未知语言是「跳过」而不是
+            # 「成功」也不是「失败」，但必须带话术说出来，否则清理没跑这件事
+            # 在报告里一片空白。原来这里只写 `未知后置语言: {lang}`，措辞与前置
+            # 不一致、也没列支持的语言，改脚本的人拿不到可操作信息。
+            td = {
+                "status": "skipped",
+                "duration_ms": 0,
+                "message": unknown_language_note(lang, "后置"),
+            }
     except Exception as exc:  # noqa: BLE001  后置任何异常都不应改判用例主状态
         td = {"status": "error", "duration_ms": elapsed_ms(start), "message": f"后置处理异常: {exc}"}
     res["teardown"] = td

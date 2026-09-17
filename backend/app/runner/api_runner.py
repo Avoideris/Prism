@@ -273,15 +273,21 @@ class ApiCaseRunner:
         sink 承接 skipped 标记（键 ``_pre_skipped``）；执行失败抛 RuntimeError,
         由调用方决定是整例 error 还是仅该步 error。
         """
-        from app.runner.precondition import run_pre_js, run_pre_python
+        from app.runner.precondition import is_js, run_pre_js, run_pre_python, unknown_language_note
 
         lang = (language or "python").lower()
         if lang == "python":
             res = run_pre_python(pre, self.variables)
-        elif lang in ("js", "javascript"):
+        elif is_js(lang):
             res = run_pre_js(pre, self.variables)
         else:
-            return  # 未知语言，跳过
+            # 修真（§1.5）：原来这里是 ``return  # 未知语言，跳过``——**静默删**。
+            # 用例级那条路 2026-08-26 已改成显式留痕，接口级这条当时漏了：脚本写在
+            # 那里、该步照样 passed、脚本没生效，而现场没有任何一条报文提到它。
+            # 前端下拉只暴露 python/javascript，所以这条主要命中"从脚本库粘内容时
+            # 把 ts/node 一并粘过来"这个口子。话术与用例级/压测共用同一份。
+            sink["_pre_skipped"] = unknown_language_note(lang)
+            return
 
         # skipped（如 JS 未装 quickjs）：不阻断用例，仅记录警示
         if res.get("skipped"):
