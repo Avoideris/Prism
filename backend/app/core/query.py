@@ -30,7 +30,7 @@ AI 计量查询（§1.12f）都要做这件事，各自抄一份的话，"什么
 """
 from __future__ import annotations
 
-__all__ = ["blank_to_none"]
+__all__ = ["blank_to_none", "check_vocabulary"]
 
 
 def blank_to_none(value: str | None) -> str | None:
@@ -40,3 +40,22 @@ def blank_to_none(value: str | None) -> str | None:
     校验拒掉（400），永远走不到归一这一步。
     """
     return value or None
+
+
+def check_vocabulary(field: str, value: str | None, allowed: frozenset[str]) -> None:
+    """过滤值必须落在取值域内，否则 400 并**列出合法值**。
+
+    为什么不能静默放过：域外的值拼出的 SQL 是 `WHERE outcome = 'denyed'`，
+    **静默返回空列表** —— 用户会以为"这段时间没人越权"，而真相是"你把值拼错了"。
+    本仓最忌讳这种静默，所以宁可 400 并把合法值摆在报文里（用户一眼能看出是拼错）。
+
+    `value is None` 时直接返回：那是"没传"，由 `blank_to_none` 归一过了。
+    四个消费方（审计 / 执行记录 / 报告 / 各自新增的过滤维度）共用这一份 ——
+    各写一遍的症状是"有的字段拼错报 400、有的静默返回空"，而后者最难查。
+    """
+    if value is not None and value not in allowed:
+        from app.core.exceptions import BadRequestError
+
+        raise BadRequestError(
+            f"{field} 只接受 {sorted(allowed)} 之一，收到 {value!r}"
+        )

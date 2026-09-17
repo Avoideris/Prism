@@ -212,7 +212,10 @@ async def test_report_list_flags_orphans(db):
 
     # 直接调端点函数（不经 FastAPI）：§1.12d 起签名是 (params, _, db)，
     # 分页参数要显式给一个 `PageParams`。响应也从 `{code,data}` 换成了分页信封。
-    body = await list_reports(PageParams(page=1, page_size=50), None, db)
+    # `db` 用**关键字**传：这个端点在 §1.12g 加了过滤参数（`report_type` / `record_id` /
+    # `start` / `end`），按位置传会让 `db` 错位到别的形参上 —— 报错是
+    # `AttributeError: 'Depends' object has no attribute 'scalar'`，看不出是参数顺序问题。
+    body = await list_reports(PageParams(page=1, page_size=50), None, db=db)
     # 直接调时 `items` 里是 `ReportOut` **对象**（经 FastAPI 的 `response_model`
     # 才会序列化成 dict），所以这里用属性访问而不是下标。
     flags = {r.record_id: r.record_exists for r in body["items"]}

@@ -85,7 +85,11 @@ class TestReport(IDMixin, TimestampMixin, Base):
     __tablename__ = "test_reports"
 
     record_id: Mapped[int] = mapped_column(ForeignKey("execution_records.id", ondelete="CASCADE"), index=True)
-    # json / allure / xhtml（pytest-xhtml 产物）/ builtin（平台自绘兜底页）
+    # **落库**的取值（5 个）：json / allure / xhtml / builtin / native_html。
+    #   注意与请求参数那一套**不同**：`POST /reports/generate` 可以传 `html`
+    #   （"收编执行期已产出的 HTML"），但落库前会被翻译成 `report_html_kind or "builtin"`，
+    #   所以库里出现的是 xhtml / builtin，**永远不会有 html**。
+    #   取值域的唯一来源是 `core/exec_vocab.py::REPORT_TYPES`（读侧校验用）。
     report_type: Mapped[str] = mapped_column(String(16), default="allure")
     report_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON

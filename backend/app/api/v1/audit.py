@@ -30,27 +30,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import require_permission
 from app.core.audit import ACTOR_TYPES, OUTCOMES
-from app.core.exceptions import BadRequestError
 from app.core.pagination import PageParams, page_params, page_payload, paginate
-# 空串归一的**唯一实现**在 `app.core.query`（§1.12f 铺开时收口）：AI 计量查询
-# 也要做同一件判断，两份实现会让"什么算没传"出现两套口径 —— 症状是同一个筛选框
-# 在两个页面上行为不同，而且都不会报错。这里保留 `_blank_to_none` 这个名字，
-# 因为 `tests/test_audit_api.py` 直接调它。
-from app.core.query import blank_to_none as _blank_to_none
+# 空串归一与取值域校验的**唯一实现**都在 `app.core.query`（§1.12f/§1.12g 收口）：
+# 计量、执行记录、报告三处读侧也要做同一件判断，两份实现会让"什么算没传"
+# 与"拼错的值怎么办"出现两套口径 —— 症状是同一个筛选框在不同页面上行为不同，
+# 而且都不会报错。`_blank_to_none` 这个名字保留：`tests/test_audit_api.py` 直接调它。
+from app.core.query import blank_to_none as _blank_to_none, check_vocabulary
 from app.database import get_db
 from app.models.audit import AuditLog
 from app.schemas.audit import AuditLogOut
 from app.schemas.common import PageOut
 
 router = APIRouter(prefix="/audit-logs", tags=["操作审计"])
-
-
-def _check_vocabulary(field: str, value: str | None, allowed: frozenset[str]) -> None:
-    """过滤值必须落在取值域内（见模块 docstring 最后一段）。"""
-    if value is not None and value not in allowed:
-        raise BadRequestError(
-            f"{field} 只接受 {sorted(allowed)} 之一，收到 {value!r}"
-        )
 
 
 @router.get(
@@ -91,8 +82,8 @@ async def list_audit_logs(
     path = _blank_to_none(path)
     request_id = _blank_to_none(request_id)
 
-    _check_vocabulary("outcome", outcome, OUTCOMES)
-    _check_vocabulary("actor_type", actor_type, ACTOR_TYPES)
+    check_vocabulary("outcome", outcome, OUTCOMES)
+    check_vocabulary("actor_type", actor_type, ACTOR_TYPES)
 
     stmt = select(AuditLog)
     if actor_type is not None:

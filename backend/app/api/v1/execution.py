@@ -7,15 +7,18 @@
 import asyncio
 import json
 import time
+from datetime import datetime
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import require_permission
 from app.core.exceptions import NotFoundError
+from app.core.exec_vocab import EXEC_STATUSES, EXEC_TARGET_TYPES, EXEC_TRIGGERED_BY
 from app.core.pagination import PageParams, page_params, page_payload, paginate
+from app.core.query import blank_to_none, check_vocabulary
 from app.core.sse import SSE_HEADERS
 from app.database import get_db
 from app.models.execution import ExecutionRecord
@@ -45,10 +48,18 @@ class RunRequest(BaseModel):
 @router.get("/records", response_model=PageOut[ExecRecordOut])
 async def list_records(
     params: PageParams = Depends(page_params),
+    status: str | None = Query(
+        None, description="pending / queued / running / passed / failed / error"
+    ),
+    target_type: str | None = Query(None, description="case / suite"),
+    triggered_by: str | None = Query(None, description="manual / ci / schedule"),
+    name: str | None = Query(None, description="记录名子串匹配（转义 LIKE 通配符）"),
+    start: datetime | None = Query(None, description="起始时间（含）。不带时区偏移时按 UTC 解释"),
+    end: datetime | None = Query(None, description="结束时间（含）。同上"),
     _: User = Depends(require_permission("exec:view")),
     db: AsyncSession = Depends(get_db),
 ):
-    """执行记录列表（分页，§1.12d）。
+    """执行记录列表（分页 + 过滤，§1.12d / §1.12g）。
 
     ## 为什么必须分页
 
@@ -61,12 +72,49 @@ async def list_records(
     现在统一到 `core/pagination`：请求 `page` / `page_size`，响应带 `total` / `pages`，
     "是不是还有下一页"由后端算好的 `pages` 说了算。
 
+    ## 为什么过滤要带取值域校验（§1.12g）
+
+    分页解决了"看不到全部"，但"找某条特定记录"仍要靠翻页（§24.5 记的缺口）。
+    补过滤时**不能**只加参数不校验：`?status=don` 会拼出 `WHERE status = 'don'`
+    **静默返回空列表**，用户以为"这段时间没跑过"。所以 `status` / `target_type` /
+    `triggered_by` 三个**封闭集合**一律走 `check_vocabulary`（域外 400 并列出合法值），
+    取值域唯一来源是 `core/exec_vocab.py`。
+    `name` 是开放集合（子串匹配），不校验 —— 拼错只会查不到，且用户可以自己看出来。
+
+    过滤值里的空串一律按"没传"处理，**归一排在取值域校验之前**
+    （否则 `?status=` 会被当成非法值拒掉）。
+
     ## 排序与 tiebreaker
 
     `id DESC`。这张表**不需要** `created_at` 那个 tiebreaker：主键单调递增，
     本身就是全序（与审计表不同 —— 那边同一秒多行，不补 `id` 会翻页重复/漏行）。
     """
-    stmt = select(ExecutionRecord).order_by(ExecutionRecord.id.desc())
+    status = blank_to_none(status)
+    target_type = blank_to_none(target_type)
+    triggered_by = blank_to_none(triggered_by)
+    name = blank_to_none(name)
+
+    check_vocabulary("status", status, EXEC_STATUSES)
+    check_vocabulary("target_type", target_type, EXEC_TARGET_TYPES)
+    check_vocabulary("triggered_by", triggered_by, EXEC_TRIGGERED_BY)
+
+    stmt = select(ExecutionRecord)
+    if status is not None:
+        stmt = stmt.where(ExecutionRecord.status == status)
+    if target_type is not None:
+        stmt = stmt.where(ExecutionRecord.target_type == target_type)
+    if triggered_by is not None:
+        stmt = stmt.where(ExecutionRecord.triggered_by == triggered_by)
+    if name is not None:
+        # autoescape：记录名里的 `_` 在 LIKE 里是通配符，不转义的话
+        # `登录_用例` 会把 `登录X用例` 一起捞出来。
+        stmt = stmt.where(ExecutionRecord.name.contains(name, autoescape=True))
+    if start is not None:
+        stmt = stmt.where(ExecutionRecord.created_at >= start)
+    if end is not None:
+        stmt = stmt.where(ExecutionRecord.created_at <= end)
+
+    stmt = stmt.order_by(ExecutionRecord.id.desc())
     rows, total = await paginate(db, stmt, params)
     return page_payload(
         [

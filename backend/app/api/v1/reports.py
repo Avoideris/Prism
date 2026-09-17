@@ -11,8 +11,10 @@
 """
 import json
 import os
+from datetime import datetime
+from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -20,7 +22,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import require_permission
 from app.core.exceptions import BadRequestError, NotFoundError
+from app.core.exec_vocab import REPORT_TYPES
 from app.core.pagination import PageParams, page_params, page_payload, paginate
+from app.core.query import blank_to_none, check_vocabulary
 from app.database import get_db
 from app.models.execution import ExecutionRecord, TestReport
 from app.models.system import User
@@ -98,16 +102,46 @@ def _build_summary(record: ExecutionRecord) -> dict:
 @router.get("", response_model=PageOut[ReportOut])
 async def list_reports(
     params: PageParams = Depends(page_params),
+    # 同 `execution.py`：**必须 `Annotated`** —— `= Query(...)` 的默认值是 `Query` 对象，
+    # 直接调端点函数时会在运行时炸（`test_record_purge.py` 就是直接调的）。
+    report_type: Annotated[str | None, Query(
+        description="json / allure / xhtml / builtin / native_html（落库的那一套）"
+    )] = None,
+    record_id: Annotated[int | None, Query(description="只看某条执行记录的报告")] = None,
+    start: Annotated[datetime | None, Query(
+        description="起始时间（含）。不带时区偏移时按 UTC 解释"
+    )] = None,
+    end: Annotated[datetime | None, Query(description="结束时间（含）。同上")] = None,
     _: User = Depends(require_permission("exec:view")),
     db: AsyncSession = Depends(get_db),
 ):
-    """报告列表（分页，§1.12d）。
+    """报告列表（分页 + 过滤，§1.12d / §1.12g）。
 
     `test_reports` 只增不减（每跑一次执行就可能多一条），原先这里是
     ``limit: int = 50`` —— 无上限、无 `total`，前端拿 50 条就以为全部，
     第 51 条之后的报告**在界面上永远不存在**。现在统一到 `core/pagination`。
+
+    过滤的取值域走 `check_vocabulary`（域外 400 并列出合法值）：`?report_type=allur`
+    拼错会拼出 `WHERE report_type = 'allur'` **静默返回空列表**，用户以为"没生成过"。
+    **注意这里校验的是"落库的那一套"（5 个）而不是请求参数那一套（4 个）** ——
+    请求可以传 `html`，但它落库前会被翻译成 `xhtml` / `builtin`，
+    所以库里永远没有 `html`（详见 `core/exec_vocab.py::REPORT_TYPES` 的注释）。
     """
-    stmt = select(TestReport).order_by(TestReport.id.desc())
+    report_type = blank_to_none(report_type)
+    # 空串归一必须排在取值域校验**之前**：否则 `?report_type=` 会被当成非法值拒掉。
+    check_vocabulary("report_type", report_type, REPORT_TYPES)
+
+    stmt = select(TestReport)
+    if report_type is not None:
+        stmt = stmt.where(TestReport.report_type == report_type)
+    if record_id is not None:
+        stmt = stmt.where(TestReport.record_id == record_id)
+    if start is not None:
+        stmt = stmt.where(TestReport.created_at >= start)
+    if end is not None:
+        stmt = stmt.where(TestReport.created_at <= end)
+
+    stmt = stmt.order_by(TestReport.id.desc())
     reports, total = await paginate(db, stmt, params)
 
     # 记录还在不在，要如实告诉前端。删记录时会把它的报告行与磁盘产物一起清掉
