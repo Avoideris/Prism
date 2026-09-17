@@ -6,6 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import get_current_user_dep
+from app.core.pagination import RecentLimit, recent_limit
 from app.database import get_db
 from app.models.execution import ExecutionRecord, PerfResult
 from app.models.project import Project
@@ -42,11 +43,16 @@ async def get_stats(
 
 @router.get("/recent-executions")
 async def recent_executions(
-    limit: int = 8,
+    limit: RecentLimit = 8,
     _: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
 ):
-    """最近执行记录。"""
+    """最近执行记录。
+
+    `limit` 走上限收口（`core/pagination.RecentLimit`）：这里**只做卡片展示**，
+    没有"翻到第 2 页"的语义，所以不套 `PageOut`；但也不能像原先那样无上限 ——
+    `?limit=999999999` 会把整张执行表读进内存再序列化。
+    """
     result = await db.execute(
         select(ExecutionRecord).order_by(ExecutionRecord.id.desc()).limit(limit)
     )
@@ -127,7 +133,7 @@ async def exec_trend(
 
 @router.get("/perf-summary")
 async def perf_summary(
-    limit: int = 5,
+    limit: recent_limit(20) = 5,
     _: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
 ):
@@ -135,8 +141,12 @@ async def perf_summary(
 
     只取终态行（done/failed/stopped）：running 的行 metrics 还是空的，放进来只会
     显示一排 0。展示口径以 metrics JSON 为准（反规范化的整数列会被截断，§3.15）。
+
+    `limit` 走上限收口。**`recent_limit(20)` 是显式保留的原有口径**：原先这里手写
+    ``limit = max(1, min(limit, 20))``，是"上限"这件事在本仓的**第三份实现**
+    （另两份是 `PageParams.__post_init__` 的夹取与 `notifications` 的 `Query(le=100)`）。
+    收口后行为逐字不变（默认 5、上限 20），只是这一处不再自己夹。
     """
-    limit = max(1, min(limit, 20))
     rows = await db.execute(
         select(PerfResult)
         .where(PerfResult.status != "running")

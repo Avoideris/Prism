@@ -38,19 +38,49 @@ def call(method: str, path: str, body=None, tok: str | None = None):
         return exc.code, (exc.read() or b"").decode("utf-8", "replace")
 
 
-def unwrap(body):
-    """`/execution/records` 回裸数组，别的端点套 {code,message,data}；两种都兜。"""
-    if isinstance(body, list):
-        return body
-    if isinstance(body, dict):
-        data = body.get("data")
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict) and isinstance(data.get("items"), list):
-            return data["items"]
-        if isinstance(body.get("items"), list):
-            return body["items"]
-    return []
+#: 每页条数。**注意它不等于"全量"**：这里只决定一次请求拉多少，
+#: 翻完所有页才是全量（见 `fetch_all_records`）。
+PAGE_SIZE = 200
+
+
+def fetch_all_records(tok: str) -> list[dict]:
+    """分页拉全量执行记录。
+
+    ## 这里原先错在哪（2026-09-15 修，§1.12d）
+
+    原先是一句 ``call("GET", "/execution/records?page_size=200")``，配一个"形状兜底"
+    的 `unwrap`。两处叠加成一个**静默成功**：
+
+    1. 那时的端点签名是 ``limit: int = 50``，**只认 `limit`**。`page_size` 是未知查询
+       参数，FastAPI **不报错、直接忽略** —— 请求 200 条，实拿 50 条。
+    2. `unwrap` 遇到不认识的形状 `return []`。形状万一变了，这里不是报错，
+       而是"执行记录共 0 条" → "待删 0 条" → "复查：还剩 0 条" → **退出码 0**。
+
+    于是脚本每次都报成功，而第 51 条之后的门禁造数**一条都没删**。
+
+    现在的规矩：**形状不对就抛，页数不齐就不算拉完**。宁可脚本红着退，
+    也不要它绿着说"清干净了"。
+    """
+    items: list[dict] = []
+    page = 1
+    while True:
+        status, body = call(
+            "GET", f"/execution/records?page={page}&page_size={PAGE_SIZE}", tok=tok
+        )
+        if status != 200:
+            raise SystemExit(f"拉记录失败 {status}: {body}")
+        if not isinstance(body, dict) or not isinstance(body.get("items"), list):
+            raise SystemExit(
+                f"/execution/records 的响应不再是分页信封，脚本判据已失效，拒绝按空结果继续："
+                f"{str(body)[:300]}"
+            )
+        items.extend(body["items"])
+        pages = body.get("pages")
+        if not isinstance(pages, int):
+            raise SystemExit(f"分页信封缺 pages，无法确认是否拉完：{str(body)[:300]}")
+        if page >= pages:
+            return items
+        page += 1
 
 
 def main() -> int:
@@ -61,11 +91,7 @@ def main() -> int:
         return 1
     tok = body["access_token"]
 
-    status, body = call("GET", "/execution/records?page_size=200", tok=tok)
-    if status != 200:
-        print(f"拉记录失败 {status}: {body}")
-        return 1
-    items = unwrap(body)
+    items = fetch_all_records(tok)
     print(f"执行记录共 {len(items)} 条")
 
     def is_gate(name: str) -> bool:
@@ -91,8 +117,7 @@ def main() -> int:
         print(f"  删 #{rid} {name} -> HTTP {status}")
     print(f"\n已删 {gone}/{len(drop)} 条")
 
-    status, body = call("GET", "/execution/records?page_size=200", tok=tok)
-    left = [i for i in unwrap(body) if is_gate(i.get("name") or "")]
+    left = [i for i in fetch_all_records(tok) if is_gate(i.get("name") or "")]
     print(f"复查：库里还剩 {len(left)} 条门禁造数" + ("" if not left else f"  {[i['id'] for i in left]}"))
     return 0 if not left else 1
 
