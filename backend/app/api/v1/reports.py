@@ -17,11 +17,12 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import require_permission
 from app.core.exceptions import BadRequestError, NotFoundError
+from app.core.csv_export import csv_response, ensure_exportable, stamped_filename
 from app.core.exec_vocab import REPORT_TYPES
 from app.core.pagination import PageParams, page_params, page_payload, paginate
 from app.core.query import blank_to_none, check_vocabulary
@@ -99,11 +100,7 @@ def _build_summary(record: ExecutionRecord) -> dict:
     }
 
 
-@router.get("", response_model=PageOut[ReportOut])
-async def list_reports(
-    params: PageParams = Depends(page_params),
-    # 同 `execution.py`：**必须 `Annotated`** —— `= Query(...)` 的默认值是 `Query` 对象，
-    # 直接调端点函数时会在运行时炸（`test_record_purge.py` 就是直接调的）。
+def report_filters(
     report_type: Annotated[str | None, Query(
         description="json / allure / xhtml / builtin / native_html（落库的那一套）"
     )] = None,
@@ -112,6 +109,58 @@ async def list_reports(
         description="起始时间（含）。不带时区偏移时按 UTC 解释"
     )] = None,
     end: Annotated[datetime | None, Query(description="结束时间（含）。同上")] = None,
+) -> dict:
+    """报告的过滤参数 —— **列表与导出共用这一份**（§1.12h）。
+
+    各写一遍的症状：**导出出来的行与列表筛出来的行不一致，而两边都不报错**。
+
+    空串归一排在取值域校验**之前**：否则 `?report_type=` 会被当成非法值拒掉。
+    """
+    report_type = blank_to_none(report_type)
+    check_vocabulary("report_type", report_type, REPORT_TYPES)
+    return {
+        "report_type": report_type,
+        "record_id": record_id,
+        "start": start,
+        "end": end,
+    }
+
+
+def _build_reports_stmt(f: dict):
+    """把过滤条件翻成 `select(TestReport)` 语句（**不含**排序与分页）。"""
+    stmt = select(TestReport)
+    if f["report_type"] is not None:
+        stmt = stmt.where(TestReport.report_type == f["report_type"])
+    if f["record_id"] is not None:
+        stmt = stmt.where(TestReport.record_id == f["record_id"])
+    if f["start"] is not None:
+        stmt = stmt.where(TestReport.created_at >= f["start"])
+    if f["end"] is not None:
+        stmt = stmt.where(TestReport.created_at <= f["end"])
+    return stmt
+
+
+#: CSV 表头（§1.12h）。**与 `ReportOut` 的字段一一对应**，顺序也照它。
+REPORTS_CSV_HEADER = [
+    "id", "执行记录id", "记录还在", "报告类型", "名称", "状态",
+    "总数", "通过", "失败", "通过率", "耗时ms", "磁盘产物", "创建时间",
+]
+
+
+def _report_csv_row(r: TestReport, summary: dict, alive: bool) -> list:
+    """一行报告。`summary` 是快照 JSON（可能缺键 → 空单元格）。"""
+    return [
+        r.id, r.record_id, alive, r.report_type, summary.get("name"),
+        summary.get("status"), summary.get("total"), summary.get("passed"),
+        summary.get("failed"), summary.get("pass_rate"), summary.get("duration_ms"),
+        r.report_path, r.created_at,
+    ]
+
+
+@router.get("", response_model=PageOut[ReportOut])
+async def list_reports(
+    params: PageParams = Depends(page_params),
+    f: dict = Depends(report_filters),
     _: User = Depends(require_permission("exec:view")),
     db: AsyncSession = Depends(get_db),
 ):
@@ -127,21 +176,7 @@ async def list_reports(
     请求可以传 `html`，但它落库前会被翻译成 `xhtml` / `builtin`，
     所以库里永远没有 `html`（详见 `core/exec_vocab.py::REPORT_TYPES` 的注释）。
     """
-    report_type = blank_to_none(report_type)
-    # 空串归一必须排在取值域校验**之前**：否则 `?report_type=` 会被当成非法值拒掉。
-    check_vocabulary("report_type", report_type, REPORT_TYPES)
-
-    stmt = select(TestReport)
-    if report_type is not None:
-        stmt = stmt.where(TestReport.report_type == report_type)
-    if record_id is not None:
-        stmt = stmt.where(TestReport.record_id == record_id)
-    if start is not None:
-        stmt = stmt.where(TestReport.created_at >= start)
-    if end is not None:
-        stmt = stmt.where(TestReport.created_at <= end)
-
-    stmt = stmt.order_by(TestReport.id.desc())
+    stmt = _build_reports_stmt(f).order_by(TestReport.id.desc())
     reports, total = await paginate(db, stmt, params)
 
     # 记录还在不在，要如实告诉前端。删记录时会把它的报告行与磁盘产物一起清掉
@@ -250,6 +285,49 @@ async def generate_report(
         "message": "报告已生成",
         "data": {"id": report.id, "summary": summary},
     }
+
+
+@router.get("/export")
+async def export_reports(
+    f: dict = Depends(report_filters),
+    _: User = Depends(require_permission("exec:view")),
+    db: AsyncSession = Depends(get_db),
+):
+    """把**当前筛选下的全部**报告导出成 CSV（§1.12h）。
+
+    > **必须声明在 `/{report_id}` 之前**：FastAPI 按声明顺序匹配，反过来的话
+    > `/reports/export` 会被动态段吃掉（`export` 转不成 int → 422），
+    > 而报错是"参数不合法"，看不出是**顺序**问题。
+
+    与列表端点同构：**不分页**、**有上限且超限响亮报错**（绝不静默截断）、
+    **权限点与列表相同**（`exec:view`）。
+
+    名称/状态/通过率等来自 `summary` 这个 JSON 列（**是快照，可能缺键**）——
+    缺键的列在 CSV 里是**空单元格**，不是 `0`：与 §1.12f 同一条纪律。
+    """
+    stmt = _build_reports_stmt(f)
+    total = await db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    ensure_exportable(total, what="报告")
+
+    rows = (
+        await db.execute(stmt.order_by(TestReport.id.desc()))
+    ).scalars().all()
+    # 记录还在不在：与列表端点同一判据（只查本次出现的 record_id）
+    record_ids = {r.record_id for r in rows}
+    alive: set[int] = set()
+    if record_ids:
+        alive = set(
+            (await db.execute(
+                select(ExecutionRecord.id).where(ExecutionRecord.id.in_(record_ids))
+            )).scalars().all()
+        )
+    return csv_response(
+        stamped_filename("reports"), REPORTS_CSV_HEADER,
+        (
+            _report_csv_row(r, _parse_summary(r.summary), r.record_id in alive)
+            for r in rows
+        ),
+    )
 
 
 @router.get("/{report_id}")

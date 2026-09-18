@@ -196,7 +196,7 @@ async def test_report_list_flags_orphans(db):
     /execution/records 比对 —— 两张表的分页边界不同（报告可能多于记录、
     也可能少），拿一页去比另一页必然把"老但仍在"的记录判成已删。
     """
-    from app.api.v1.reports import list_reports
+    from app.api.v1.reports import list_reports, report_filters
 
     alive = ExecutionRecord(project_id=1, target_id=1, name="alive", status="passed", logs="[]")
     db.add(alive)
@@ -210,12 +210,17 @@ async def test_report_list_flags_orphans(db):
     )
     await db.commit()
 
-    # 直接调端点函数（不经 FastAPI）：§1.12d 起签名是 (params, _, db)，
-    # 分页参数要显式给一个 `PageParams`。响应也从 `{code,data}` 换成了分页信封。
-    # `db` 用**关键字**传：这个端点在 §1.12g 加了过滤参数（`report_type` / `record_id` /
-    # `start` / `end`），按位置传会让 `db` 错位到别的形参上 —— 报错是
-    # `AttributeError: 'Depends' object has no attribute 'scalar'`，看不出是参数顺序问题。
-    body = await list_reports(PageParams(page=1, page_size=50), None, db=db)
+    # 直接调端点函数（不经 FastAPI）：分页参数要显式给一个 `PageParams`。
+    #
+    # **除 `params` 外一律关键字传**：这个端点的过滤参数在 §1.12g 是内联的、
+    # §1.12h 抽成了 `Depends(report_filters)` 依赖 —— 按位置传会让实参错位到别的形参上
+    # （先是 `db` 落到 `Depends` 上 → `'Depends' object has no attribute 'scalar'`；
+    # 抽成依赖后又变成 `f=None` → `'NoneType' object is not subscriptable`）。
+    # 两种报错**都看不出是参数顺序问题**。
+    # 过滤条件是 `Depends(report_filters)`：**直接调端点函数时它不会被注入**
+    # （默认值就是那个 `Depends` 对象 → `'Depends' object is not subscriptable`），
+    # 所以要自己构造一个。
+    body = await list_reports(PageParams(page=1, page_size=50), f=report_filters(), db=db)
     # 直接调时 `items` 里是 `ReportOut` **对象**（经 FastAPI 的 `response_model`
     # 才会序列化成 dict），所以这里用属性访问而不是下标。
     flags = {r.record_id: r.record_exists for r in body["items"]}

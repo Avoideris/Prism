@@ -46,7 +46,7 @@ from app.schemas.common import PageOut
 router = APIRouter(prefix="/audit-logs", tags=["操作审计"])
 
 
-async def audit_filters(
+def audit_filters(
     # **必须 `Annotated` 而不是 `= Query(...)`**（§1.12d 立的规矩，§1.12g 真踩到）：
     # 后者让**默认值本身**变成 `Query` 对象 —— 经 FastAPI 注入没问题，但**直接调端点函数**
     # （本仓测试常这么干）时拿到 `Query` 实例，要到运行时才炸，报错还看不出根因。

@@ -31,6 +31,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models  # noqa: F401
 from app.api.v1 import audit as audit_api
+from app.api.v1 import execution as execution_api
+from app.api.v1 import reports as reports_api
 from app.api.v1.ai import usage as usage_api
 from app.api.v1.auth import get_current_user_dep
 from app.core import csv_export
@@ -39,6 +41,8 @@ from app.core.exceptions import register_exception_handlers
 from app.database import Base, get_db
 from app.models.ai import ChatMessage, ChatSession
 from app.models.audit import AuditLog
+# 这个名字以 Test 开头，pytest 会想把它当测试类收集 —— 在导入处改名。
+from app.models.execution import ExecutionRecord, TestReport as ReportRow
 from app.models.mixins import utcnow
 from app.models.system import User
 
@@ -46,6 +50,10 @@ AUDIT_CSV = "/api/v1/audit-logs/export"
 AUDIT_LIST = "/api/v1/audit-logs"
 USAGE_CSV = "/api/v1/ai/usage/export"
 USAGE_LIST = "/api/v1/ai/usage"
+RECORDS_CSV = "/api/v1/execution/records/export"
+RECORDS_LIST = "/api/v1/execution/records"
+REPORTS_CSV = "/api/v1/reports/export"
+REPORTS_LIST = "/api/v1/reports"
 
 
 # ==================== 夹具 ====================
@@ -83,6 +91,8 @@ def _app(db, perms: str | None) -> FastAPI:
     register_exception_handlers(app)
     app.include_router(audit_api.router, prefix="/api/v1")
     app.include_router(usage_api.router, prefix="/api/v1/ai")
+    app.include_router(execution_api.router, prefix="/api/v1")
+    app.include_router(reports_api.router, prefix="/api/v1")
 
     async def _override_db():
         yield db
@@ -99,6 +109,23 @@ async def _get(app: FastAPI, url: str, **params):
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         return await client.get(url, params=params)
+
+
+async def _seed_records(db, rows: list[dict]) -> None:
+    for i, r in enumerate(rows):
+        fields = {"project_id": 1, "name": f"记录{i}", "target_type": "case",
+                  "target_id": 1, "status": "passed", "triggered_by": "manual"}
+        fields.update(r)
+        db.add(ExecutionRecord(**fields))
+    await db.commit()
+
+
+async def _seed_reports(db, rows: list[dict]) -> None:
+    for r in rows:
+        fields = {"record_id": 1, "report_type": "allure"}
+        fields.update(r)
+        db.add(ReportRow(**fields))
+    await db.commit()
 
 
 def _rows(res) -> list[list[str]]:
@@ -286,3 +313,89 @@ async def test_export_route_is_registered_with_the_permission(db):
     assert set(found) == {AUDIT_CSV, USAGE_CSV}, f"导出路由没注册上：{sorted(found)}"
     assert found[AUDIT_CSV] == ["audit:view"]
     assert found[USAGE_CSV] == ["ai:manage"]
+
+
+# ==================== 9. 执行记录 / 报告的导出（§1.12h 收尾）====================
+async def test_records_export_shape_and_same_source(db):
+    """与列表同源、不分页 —— 与审计 / 用量同构。"""
+    await _seed_records(db, [{"status": "failed"} for _ in range(25)])
+    await _seed_records(db, [{"status": "passed"}])
+    app = _app(db, "exec:view")
+
+    listed = (await _get(app, RECORDS_LIST, status="failed", page=1, page_size=20)).json()
+    exported = _rows(await _get(app, RECORDS_CSV, status="failed"))
+
+    assert listed["total"] == 25 and len(listed["items"]) == 20, "列表应当分页"
+    assert len(exported) - 1 == 25, "导出必须拿到全部匹配行"
+    assert len(exported) - 1 == listed["total"], "导出与列表必须同源"
+    assert exported[0] == execution_api.RECORDS_CSV_HEADER
+
+
+async def test_reports_export_shape_and_same_source(db):
+    await _seed_reports(db, [{"report_type": "allure"} for _ in range(3)])
+    await _seed_reports(db, [{"report_type": "json"}])
+    app = _app(db, "exec:view")
+
+    listed = (await _get(app, REPORTS_LIST, report_type="allure")).json()
+    exported = _rows(await _get(app, REPORTS_CSV, report_type="allure"))
+    assert listed["total"] == 3 and len(exported) - 1 == 3
+    assert exported[0] == reports_api.REPORTS_CSV_HEADER
+    # `summary` 缺键 → 空单元格（不是 0）：与 §1.12f 同一条纪律
+    idx_rate = exported[0].index("通过率")
+    assert exported[1][idx_rate] == ""
+
+
+@pytest.mark.parametrize("url", [RECORDS_CSV, REPORTS_CSV])
+async def test_new_exports_need_the_same_permission_as_the_list(db, url):
+    await _seed_records(db, [{}])
+    await _seed_reports(db, [{}])
+    assert (await _get(_app(db, "exec:view"), url)).status_code == 200
+    assert (await _get(_app(db, "some:other"), url)).status_code == 403
+
+
+# ==================== 10. 路由顺序守卫（本轮踩到的那类坑）====================
+def test_static_routes_are_declared_before_the_dynamic_ones_that_would_eat_them():
+    """**静态路径必须排在会吃掉它的动态路径之前。**
+
+    FastAPI 按声明顺序匹配：`/records/{record_id}` 一旦排在 `/records/export` 前面，
+    后者就被动态段吃掉（`export` 转不成 int → 422），而报错是"参数不合法"，
+    **看不出是顺序问题**。这条守卫把整类坑钉死，而不是只钉 `/export` 一个。
+
+    判据（**必须带方法维度**）：对每条动态路由，若存在一条静态路由与它"逐段等长、
+    只有动态段位置不同"，**且两者方法有交集**，那么静态那条的下标必须更小。
+
+    > **为什么必须看方法**：Starlette 对"路径匹配但方法不符"只记一个部分匹配、
+    > **继续往下找**，所以一条 GET-only 的动态段**不会**吃掉后面的 POST-only 静态段。
+    > 第一版守卫漏了这个判据，于是把 7 处"方法互斥"的正常路由误报成遮挡
+    > （`/design/apis/{api_id}` 是 PUT/DELETE、`/design/apis/debug` 是 POST）。
+    """
+    import app.main as main_module
+    from fastapi.routing import APIRoute
+
+    routes = [r for r in main_module.app.routes if isinstance(r, APIRoute)]
+
+    def segs(p: str) -> list[str]:
+        return [x for x in p.split("/") if x]
+
+    offenders: list[str] = []
+    for i, dyn in enumerate(routes):
+        d = segs(dyn.path)
+        if not any(x.startswith("{") for x in d):
+            continue
+        for j, static in enumerate(routes):
+            st = segs(static.path)
+            if j <= i or len(st) != len(d):
+                continue
+            if any(x.startswith("{") for x in st):
+                continue
+            # 逐段比对：动态段可匹配任意字面段，其余必须字面相同
+            if not all(ds.startswith("{") or ds == ss for ds, ss in zip(d, st)):
+                continue
+            # **方法必须有交集**：无交集时 Starlette 会继续往后找，不构成遮挡
+            if set(dyn.methods or ()) & set(static.methods or ()):
+                offenders.append(
+                    f"{static.path} {sorted(static.methods)}（静态）"
+                    f"排在 {dyn.path} {sorted(dyn.methods)}（动态）之后"
+                )
+
+    assert not offenders, "静态路由被动态路由吃掉：\n" + "\n".join(offenders)

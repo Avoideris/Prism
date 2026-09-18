@@ -8,14 +8,16 @@ import asyncio
 import json
 import time
 from datetime import datetime
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import require_permission
 from app.core.exceptions import NotFoundError
+from app.core.csv_export import csv_response, ensure_exportable, stamped_filename
 from app.core.exec_vocab import EXEC_STATUSES, EXEC_TARGET_TYPES, EXEC_TRIGGERED_BY
 from app.core.pagination import PageParams, page_params, page_payload, paginate
 from app.core.query import blank_to_none, check_vocabulary
@@ -45,17 +47,86 @@ class RunRequest(BaseModel):
     workers: int = Field(default=1, ge=1, le=16)
 
 
+def record_filters(
+    # **必须 `Annotated`**（§1.12d 立的规矩，§1.12g 真踩到）：`= Query(...)` 的默认值是
+    # `Query` 对象，直接调端点函数时到运行时才炸、报错看不出根因。
+    status: Annotated[str | None, Query(
+        description="pending / queued / running / passed / failed / error"
+    )] = None,
+    target_type: Annotated[str | None, Query(description="case / suite")] = None,
+    triggered_by: Annotated[str | None, Query(description="manual / ci / schedule")] = None,
+    name: Annotated[str | None, Query(
+        description="记录名子串匹配（转义 LIKE 通配符）"
+    )] = None,
+    start: Annotated[datetime | None, Query(
+        description="起始时间（含）。不带时区偏移时按 UTC 解释"
+    )] = None,
+    end: Annotated[datetime | None, Query(description="结束时间（含）。同上")] = None,
+) -> dict:
+    """执行记录的过滤参数 —— **列表与导出共用这一份**（§1.12h）。
+
+    各写一遍的症状：**导出出来的行与列表筛出来的行不一致，而两边都不报错**。
+
+    空串归一排在取值域校验**之前**：否则 `?status=` 会被当成非法值拒掉。
+    """
+    status = blank_to_none(status)
+    target_type = blank_to_none(target_type)
+    triggered_by = blank_to_none(triggered_by)
+    name = blank_to_none(name)
+
+    check_vocabulary("status", status, EXEC_STATUSES)
+    check_vocabulary("target_type", target_type, EXEC_TARGET_TYPES)
+    check_vocabulary("triggered_by", triggered_by, EXEC_TRIGGERED_BY)
+
+    return {
+        "status": status,
+        "target_type": target_type,
+        "triggered_by": triggered_by,
+        "name": name,
+        "start": start,
+        "end": end,
+    }
+
+
+def _build_records_stmt(f: dict):
+    """把过滤条件翻成 `select(ExecutionRecord)` 语句（**不含**排序与分页）。"""
+    stmt = select(ExecutionRecord)
+    if f["status"] is not None:
+        stmt = stmt.where(ExecutionRecord.status == f["status"])
+    if f["target_type"] is not None:
+        stmt = stmt.where(ExecutionRecord.target_type == f["target_type"])
+    if f["triggered_by"] is not None:
+        stmt = stmt.where(ExecutionRecord.triggered_by == f["triggered_by"])
+    if f["name"] is not None:
+        # autoescape：记录名里的 `_` 在 LIKE 里是通配符，不转义的话
+        # `登录_用例` 会把 `登录X用例` 一起捞出来。
+        stmt = stmt.where(ExecutionRecord.name.contains(f["name"], autoescape=True))
+    if f["start"] is not None:
+        stmt = stmt.where(ExecutionRecord.created_at >= f["start"])
+    if f["end"] is not None:
+        stmt = stmt.where(ExecutionRecord.created_at <= f["end"])
+    return stmt
+
+
+#: CSV 表头（§1.12h）。**与 `ExecRecordOut` 的字段一一对应**，顺序也照它。
+RECORDS_CSV_HEADER = [
+    "id", "名称", "目标类型", "状态", "总数", "通过", "失败", "跳过",
+    "耗时ms", "触发方式", "重试次数", "报告HTML", "报告形态", "创建时间",
+]
+
+
+def _record_csv_row(r: ExecutionRecord) -> list:
+    return [
+        r.id, r.name, r.target_type, r.status, r.total, r.passed, r.failed, r.skipped,
+        r.duration_ms, r.triggered_by, r.attempts or 0, r.report_html,
+        r.report_html_kind, r.created_at,
+    ]
+
+
 @router.get("/records", response_model=PageOut[ExecRecordOut])
 async def list_records(
     params: PageParams = Depends(page_params),
-    status: str | None = Query(
-        None, description="pending / queued / running / passed / failed / error"
-    ),
-    target_type: str | None = Query(None, description="case / suite"),
-    triggered_by: str | None = Query(None, description="manual / ci / schedule"),
-    name: str | None = Query(None, description="记录名子串匹配（转义 LIKE 通配符）"),
-    start: datetime | None = Query(None, description="起始时间（含）。不带时区偏移时按 UTC 解释"),
-    end: datetime | None = Query(None, description="结束时间（含）。同上"),
+    f: dict = Depends(record_filters),
     _: User = Depends(require_permission("exec:view")),
     db: AsyncSession = Depends(get_db),
 ):
@@ -89,32 +160,7 @@ async def list_records(
     `id DESC`。这张表**不需要** `created_at` 那个 tiebreaker：主键单调递增，
     本身就是全序（与审计表不同 —— 那边同一秒多行，不补 `id` 会翻页重复/漏行）。
     """
-    status = blank_to_none(status)
-    target_type = blank_to_none(target_type)
-    triggered_by = blank_to_none(triggered_by)
-    name = blank_to_none(name)
-
-    check_vocabulary("status", status, EXEC_STATUSES)
-    check_vocabulary("target_type", target_type, EXEC_TARGET_TYPES)
-    check_vocabulary("triggered_by", triggered_by, EXEC_TRIGGERED_BY)
-
-    stmt = select(ExecutionRecord)
-    if status is not None:
-        stmt = stmt.where(ExecutionRecord.status == status)
-    if target_type is not None:
-        stmt = stmt.where(ExecutionRecord.target_type == target_type)
-    if triggered_by is not None:
-        stmt = stmt.where(ExecutionRecord.triggered_by == triggered_by)
-    if name is not None:
-        # autoescape：记录名里的 `_` 在 LIKE 里是通配符，不转义的话
-        # `登录_用例` 会把 `登录X用例` 一起捞出来。
-        stmt = stmt.where(ExecutionRecord.name.contains(name, autoescape=True))
-    if start is not None:
-        stmt = stmt.where(ExecutionRecord.created_at >= start)
-    if end is not None:
-        stmt = stmt.where(ExecutionRecord.created_at <= end)
-
-    stmt = stmt.order_by(ExecutionRecord.id.desc())
+    stmt = _build_records_stmt(f).order_by(ExecutionRecord.id.desc())
     rows, total = await paginate(db, stmt, params)
     return page_payload(
         [
@@ -138,6 +184,36 @@ async def list_records(
         ],
         total,
         params,
+    )
+
+
+@router.get("/records/export")
+async def export_records(
+    f: dict = Depends(record_filters),
+    _: User = Depends(require_permission("exec:view")),
+    db: AsyncSession = Depends(get_db),
+):
+    """把**当前筛选下的全部**执行记录导出成 CSV（§1.12h）。
+
+    > **这条路由必须声明在 `/records/{record_id}` 之前**：FastAPI 按声明顺序匹配，
+    > 反过来的话 `/records/export` 会被动态段吃掉（`export` 转不成 int → 422），
+    > 而报错是"参数不合法"，看不出是**顺序**问题。`tests/test_export_csv.py`
+    > 有一条守卫钉这个顺序。
+
+    与列表端点的差别只有三点（与审计 / 用量的导出端点完全同构）：
+    **不分页**（要全部匹配行）、**有上限且超限响亮报错**（绝不静默截断）、
+    **权限点与列表相同**（`exec:view`）。
+    """
+    stmt = _build_records_stmt(f)
+    total = await db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    ensure_exportable(total, what="执行记录")
+
+    rows = (
+        await db.execute(stmt.order_by(ExecutionRecord.id.desc()))
+    ).scalars().all()
+    return csv_response(
+        stamped_filename("exec-records"), RECORDS_CSV_HEADER,
+        (_record_csv_row(r) for r in rows),
     )
 
 
