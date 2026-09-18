@@ -37,6 +37,8 @@ import {
   useExecRecords,
   useReports,
   activeReportFilterCount,
+  buildReportsExportUrl,
+  downloadCsv,
   REPORT_TYPE_OPTIONS,
   type ReportFilters,
   // 本地时间 → 带时区 ISO：复用 `hooks/audit.ts` 那份，别再写第二份。
@@ -89,6 +91,22 @@ export default function ReportsPage() {
   }
 
   const appliedCount = activeReportFilterCount(filters);
+
+  // 导出（§1.12h）。与列表**共用同一个 `filters`** —— 导出的就是"当前筛选"。
+  const [exporting, setExporting] = useState(false);
+  const [exportErr, setExportErr] = useState("");
+
+  async function exportCsv() {
+    setExportErr("");
+    setExporting(true);
+    try {
+      await downloadCsv(buildReportsExportUrl(filters), "reports.csv");
+    } catch (e) {
+      setExportErr(e instanceof Error ? e.message : "导出失败");
+    } finally {
+      setExporting(false);
+    }
+  }
   // 在末页删掉最后几条后 `page` 会指向空页；后端刻意不报 404，这里按 `pages` 拉回来。
   useEffect(() => {
     if (!pageData) return;
@@ -496,6 +514,9 @@ export default function ReportsPage() {
           >
             重置
           </Button>
+          <Button variant="default" onClick={exportCsv} disabled={exporting}>
+            <Download className="h-4 w-4" /> {exporting ? "导出中…" : "导出 CSV"}
+          </Button>
           {appliedCount > 0 && (
             <span className="text-caption text-muted-foreground">
               已应用 {appliedCount} 个筛选条件
@@ -503,6 +524,13 @@ export default function ReportsPage() {
           )}
         </div>
       </Card>
+
+      {exportErr && (
+        // 导出失败**单独一条**：它多半是"匹配太多、请缩小范围"，与"列表加载失败"是两件事。
+        <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-small text-destructive">
+          {exportErr}
+        </div>
+      )}
 
       {err && (
         <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-small text-destructive">

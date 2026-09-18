@@ -1,7 +1,7 @@
 // 从 lib/hooks.ts 拆分（2026-09-06）：报告 / 通知配置 / 性能测试。
 import { mutate } from "swr";
 import api from "../api";
-import { DEFAULT_PAGE_SIZE, invalidatePaged, useApi, usePagedApi } from "../swr";
+import { DEFAULT_PAGE_SIZE, invalidatePaged, toQueryString, useApi, usePagedApi } from "../swr";
 import { saveBlob } from "./_shared";
 
 // ==================== 报告管理 ====================
@@ -86,6 +86,16 @@ export function activeReportFilterCount(filters: ReportFilters): number {
     if (typeof v === "string") return v.trim() !== "";
     return true;
   }).length;
+}
+
+/**
+ * 导出的 URL（§1.12h）。**不带 `page` / `page_size`** —— 导出的是"当前筛选下的全部匹配行"。
+ *
+ * 与 `useReports` 共用同一个 `filters` 对象，所以导出与列表必然同源。
+ */
+export function buildReportsExportUrl(filters: ReportFilters): string {
+  const q = toQueryString({ ...filters });
+  return `/api/v1/reports/export${q ? `?${q}` : ""}`;
 }
 
 /** 报告列表改过数据后调用：让**所有页**的缓存失效。 */

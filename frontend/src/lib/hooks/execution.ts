@@ -1,7 +1,7 @@
 // 从 lib/hooks.ts 拆分（2026-09-06）：测试执行：执行记录 / CI 触发 / 定时任务。
 import { mutate } from "swr";
 import api from "../api";
-import { DEFAULT_PAGE_SIZE, invalidatePaged, useApi, usePagedApi } from "../swr";
+import { DEFAULT_PAGE_SIZE, invalidatePaged, toQueryString, useApi, usePagedApi } from "../swr";
 
 // ==================== 执行 ====================
 export interface ExecRecord {
@@ -40,6 +40,17 @@ export function useExecRecords(
   pageSize = DEFAULT_PAGE_SIZE
 ) {
   return usePagedApi<ExecRecord>("/execution/records", page, pageSize, { ...filters });
+}
+
+/**
+ * 导出的 URL（§1.12h）。**不带 `page` / `page_size`** —— 导出的是"当前筛选下的全部匹配行"。
+ *
+ * 与 `useExecRecords` 共用同一个 `filters` 对象，所以"导出与列表筛出来的不是同一批"
+ * 这类不一致不可能发生。
+ */
+export function buildRecordsExportUrl(filters: ExecRecordFilters): string {
+  const q = toQueryString({ ...filters });
+  return `/api/v1/execution/records/export${q ? `?${q}` : ""}`;
 }
 
 /** 执行记录列表改过数据后调用：让**所有页**的缓存失效（见 `swr.invalidatePaged`）。 */

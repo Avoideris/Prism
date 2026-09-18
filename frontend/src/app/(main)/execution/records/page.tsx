@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Play, Trash2, Loader2, CheckCircle2, XCircle, MinusCircle, Eye, ZoomIn, FileText, FileWarning } from "lucide-react";
+import { Play, Trash2, Loader2, CheckCircle2, XCircle, MinusCircle, Eye, ZoomIn, FileText, FileWarning, Download } from "lucide-react";
 import {
   PageHeader,
   Button,
@@ -24,6 +24,8 @@ import { DEFAULT_PAGE_SIZE } from "@/lib/swr";
 import {
   useExecRecords,
   activeExecFilterCount,
+  buildRecordsExportUrl,
+  downloadCsv,
   EXEC_STATUS_OPTIONS,
   EXEC_TARGET_TYPE_OPTIONS,
   EXEC_TRIGGERED_BY_OPTIONS,
@@ -135,6 +137,22 @@ export default function ExecutionRecordsPage() {
   }
 
   const appliedCount = activeExecFilterCount(filters);
+
+  // 导出（§1.12h）。与列表**共用同一个 `filters`** —— 导出的就是"当前筛选"。
+  const [exporting, setExporting] = useState(false);
+  const [exportErr, setExportErr] = useState("");
+
+  async function exportCsv() {
+    setExportErr("");
+    setExporting(true);
+    try {
+      await downloadCsv(buildRecordsExportUrl(filters), "exec-records.csv");
+    } catch (e) {
+      setExportErr(e instanceof Error ? e.message : "导出失败");
+    } finally {
+      setExporting(false);
+    }
+  }
   // 越界自动回退：在末页删掉最后几条后，`page` 会指向一个空页。
   // 后端**刻意**不报 404（翻到最后一页后又删了几条，报错比空列表更让人困惑），
   // 所以这里按它给的 `pages` 把页码拉回来，而不是把空页当成"没有数据"。
@@ -491,6 +509,9 @@ export default function ExecutionRecordsPage() {
           >
             重置
           </Button>
+          <Button variant="default" onClick={exportCsv} disabled={exporting}>
+            <Download className="h-4 w-4" /> {exporting ? "导出中…" : "导出 CSV"}
+          </Button>
           {appliedCount > 0 && (
             <span className="text-caption text-muted-foreground">
               已应用 {appliedCount} 个筛选条件
@@ -498,6 +519,13 @@ export default function ExecutionRecordsPage() {
           )}
         </div>
       </Card>
+
+      {exportErr && (
+        // 导出失败**单独一条**：它多半是"匹配太多、请缩小范围"，与"列表加载失败"是两件事。
+        <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-small text-destructive">
+          {exportErr}
+        </div>
+      )}
 
       {isLoading ? (
         <Card className="p-10 text-center text-small text-muted-foreground">加载中…</Card>
