@@ -1076,3 +1076,42 @@ NULL 不留空 / 去 BOM / 去上限 / 去公式防护 / 导出与列表不同�
 
 处置：`shutil.rmtree` + **核实 `Path.exists()` 为 False**（实测删除前 `True`、删除后 `False`），
 之后一次就过 → 反证了 §26.13.5 那条"红的位置会变 = 环境"的具体成因就是**旧产物**。
+
+---
+
+## §1.12h 收尾：执行/报告导出 + 路由顺序守卫（2026-09-18）
+
+**提交**：`02af756`（后端）、`d92e7cb`（前端）。
+
+### 路由顺序守卫（新）
+
+`/records/export` 排在 `/records/{record_id}` 之后会被动态段吃掉（422，报错看不出是顺序）。
+守卫：静态路径必须排在"会吃掉它"的动态路径之前，**判据必须带方法维度**
+（第一版漏了 → 把 7 处方法互斥的正常路由误报成遮挡：
+`/design/apis/{api_id}` PUT/DELETE vs `/design/apis/debug` POST）。
+
+### 三处修正
+
+1. **§1.12g 的"参数收口到 `Annotated`"没落进代码**（提交 `1dc7794` 里 `Annotated` 出现 0 次）：
+   插 `from typing import Annotated` 的那一句用 `
+` 锚点、文件是 CRLF → `count=0`，
+   而**我没给它加断言** → 静默失败。旧写法经 FastAPI 注入照常工作，所以两轮都没暴露。
+   → **不 assert 的替换 = 静默失败。**
+2. **装饰器错位**：把 `report_filters()` 插到装饰器与 `list_reports` 之间 →
+   `@router.get` 挂到了 `report_filters` 上 → `GET /reports` 返回过滤 dict、
+   被 `PageOut` 拒（5 个 `Field required`）。**测试当场抓住**。
+3. **`Depends(...)` 默认值不能直接调**（与 `= Query(...)` 同源）：直接调时 `f` 就是那个
+   `Depends` 对象 → `'Depends' object is not subscriptable`。
+   → 依赖写**同步 `def`**，测试显式构造 `f=report_filters()`。
+
+### 行尾启发式的坑
+
+`records/page.tsx` 里**恰好 1 个 CRLF**（其余 LF）→ `"\r\n" in src` 判成 CRLF →
+**所有多行锚点失配、单行锚点照样命中**。→ 按"多数"判或用 `\r?\n`；
+也可先统一成 LF（用 `git diff --numstat` 复核不是整份重写）。
+
+### 全量验收（补做）
+
+三轮只验子集，"最终树跑全量 = 验收"自第 7 格后没再执行。本轮在
+**HEAD 干净树 + CI 遮蔽口径**补上：**105 文件 / 6 批 → 1653 用例 / 0 失败 / 18 跳过**。
+1653 − 1602 = +51 = §1.12f(16) + §1.12g(20) + §1.12h(15) ✓ 三轮累计验证通过。
