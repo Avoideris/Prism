@@ -100,16 +100,28 @@ dist/
 # Docker 镜像标签由构建脚本写在这里，随本机与当次构建而变
 .image-tag
 
-# ==== 本机 AI / CLI 工具状态 ====
-# 注意：.claude/ 与 .superpowers/ 是有意入库的共享配置，不在此列。
-# 下面这些是纯本机会话态与缓存（.workflow/ 是 maestro 的索引与搜索缓存）。
+# ==== 点文件 / 点目录默认不入库（2026-09-21 用户硬规则）====
+# 默认所有 .xxxx 都不进 GitHub；下面白名单是仓库运转必需。
+# 白名单：.gitignore / .github/ / 各层 .env.example / .env.docker.example
+#         / .dockerignore / .eslintrc.json / alembic .keep
+.*
+!.gitignore
+!.github/
+!.github/**
+!.env.docker.example
+!**/.env.example
+!**/.dockerignore
+!**/.eslintrc.json
+!backend/alembic/versions/.keep
+# 下面这些是纯本机会话态与缓存（写明以免误加）。
+.claude/
+.superpowers/
+.workbuddy-ai/
 .pi/
 .reasonix/
 .cli-manager/
 .workflow/
-# .zcode/ 与上面同类：另一个 CLI 的会话态（config.json + 按 session id 命名的 plans/）
 .zcode/
-
 # ==== 与本项目无关的本机文件（如需共享请删掉对应行）====
 update-claude.bat
 新建文本文档*.js

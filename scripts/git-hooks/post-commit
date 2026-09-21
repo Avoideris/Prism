@@ -1,0 +1,25 @@
+#!/bin/sh
+# Auto-push master to origin after every local commit.
+# core.hooksPath = scripts/git-hooks  (set in this clone)
+set -u
+
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || exit 0
+if [ "$branch" != "master" ]; then
+  echo "[Prism] skip auto-push (branch is $branch, not master)"
+  exit 0
+fi
+
+remote=$(git config --get remote.origin.url 2>/dev/null || true)
+if [ -z "$remote" ]; then
+  echo "[Prism] skip auto-push (no origin remote)"
+  exit 0
+fi
+
+echo "[Prism] pushing $branch to origin ..."
+if git push origin "$branch"; then
+  echo "[Prism] pushed to $remote"
+  exit 0
+fi
+
+echo "[Prism] auto-push failed; commit is local. Run: git push origin $branch" >&2
+exit 0

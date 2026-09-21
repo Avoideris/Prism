@@ -5,6 +5,7 @@
 
 ## 环境
 - 后端**必须**用仓内 venv `F:\Prism\venv\Scripts\python.exe`。**前端三口径**：`tsc --noEmit` / `vitest run`（**带 junitxml**）/ `next build`（**必须** `CODEBUDDY_SAFE_DELETE_BULK_THRESHOLD=100000`）；**`tsc` 与 `build` 不可并行**（TS6053）。候选树先 `rm -rf .next-prod`（旧产物 → 假红）。
+- **Git 远程唯一权威 `https://github.com/Avoideris/Prism.git`（`origin`）**。代码改完必须 `git commit -- <paths>` 再 `git push origin master`（`.git/hooks/post-commit` 自动推；失败要当面报）。**点目录不入库**：`.claude/` `.superpowers/` `.workbuddy-ai/` 及本机工具态（见 `.gitignore`）；白名单仅 `.gitignore` / `.github/` / `*.env.example` / `.env.docker.example` / `.dockerignore` / `.eslintrc.json` / alembic `.keep`。
 - **迁移文件必须进 git**（`test_migration_chain.py` **只查磁盘** → 本地全绿 ≠ HEAD 可部署）。判可部署性见 DETAIL。
 
 ## 测试与回归
@@ -64,7 +65,7 @@
 - **测试适配判据：改动是否被同批代码要求**（否则该测试必红）。切分顺序与 `monkeypatch` 坑（打在包上**静默失效**）见 DETAIL §1.11。
 - **切批按「测试覆盖的调用点集合」成组，不按「模块」成组**：跨批的文件**只能整份带走 + 提交信息里列夹带**；判据是「**缺了它，哪条测试会红**」。
 - **批次是「加法」时分级验证**（不必逐批全量）：① `import app.main` + `--collect-only` ② 本批测试 ③ **直接 import 闭包邻居** ④ **最终树跑一次全量 = 验收**。收集数递增当覆盖度读数；**下降先问口径是否变了**（`real_machine` 标注会把条数移进 deselected）。
-- **仓库产物类在制品先看 `.gitignore` 自己的分节**（它区分「有意入库的共享配置」与「本机会话态」）；**「要不要入库」的决策问用户**，别推断（**没有规则 ≠ 该入库**）。
+- **点目录不入库**（用户已拍板）：`.claude/` `.superpowers/` `.workbuddy-ai/` 及本机工具态一律 gitignore；白名单见「环境」。**提交必须 `git commit -- <paths>` 聚焦**，绝不 `git add -A`。
 
 ## 可观测性（§1.12a/b/c）
 - 唯一权威：日志 `core/logging.py::log_event`、审计 `core/audit.py`、计量 `ai/_shared.py::_reply_stats`。**审计中间件必须排在 `RequestContextMiddleware` 之前**（反了 actor 全 anonymous）。见 DETAIL。
