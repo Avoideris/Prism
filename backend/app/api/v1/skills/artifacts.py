@@ -1,6 +1,7 @@
 """Skills 产物库：列表、详情、上传、下载、删除。"""
 import os
 import secrets
+from typing import Annotated
 from fastapi import APIRouter, Depends, File, Query, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy import select
@@ -147,8 +148,16 @@ def _docx_to_html(path: str) -> str:
 
     python-docx 未安装或文档损坏时退到 zip+regex 抽裸文本——预览的承诺
     不依赖可选依赖，宁可粗糙也不能点开就报错。
+
+    单元格/段落里的真实换行（docx 的 `<w:br/>`，python-docx 读成 `\\n`）
+    必须变成 `<br/>`：HTML 会把裸换行压成空格，步骤就会连成
+    「1. … 2. 查询」一行。
     """
     from html import escape
+
+    def _html_nl(s: str) -> str:
+        t = escape(s).replace("\n", "<br/>")
+        return t or "&nbsp;"
 
     def _fallback_text() -> str:
         import re as _re
@@ -158,10 +167,18 @@ def _docx_to_html(path: str) -> str:
             with _zf.ZipFile(path) as zf:
                 xml = zf.read("word/document.xml").decode("utf-8", errors="replace")
             paras = _re.findall(r"<w:p[ >].*?</w:p>", xml, _re.S)
-            lines = [
-                "".join(_re.findall(r"<w:t[^>]*>([^<]*)</w:t>", p)) for p in paras
-            ]
-            return "".join(f"<p>{escape(t) or '&nbsp;'}</p>" for t in lines if t is not None)
+
+            def _para_plain(p: str) -> str:
+                parts: list[str] = []
+                for m in _re.finditer(
+                    r"<w:br\b[^>]*/?>|<w:cr\b[^>]*/?>|<w:t[^>]*>([^<]*)</w:t>",
+                    p,
+                ):
+                    parts.append("\n" if m.group(1) is None else m.group(1))
+                return "".join(parts)
+
+            lines = [_para_plain(p) for p in paras]
+            return "".join(f"<p>{_html_nl(t)}</p>" for t in lines if t is not None)
         except Exception:  # noqa: BLE001
             return "<p>文档解析失败，请下载查看。</p>"
 
@@ -183,15 +200,15 @@ def _docx_to_html(path: str) -> str:
                         level = min(max(int(style.rsplit(" ", 1)[-1]), 1), 6)
                     except ValueError:
                         level = 2
-                    parts.append(f"<h{level}>{escape(block.text)}</h{level}>")
+                    parts.append(f"<h{level}>{_html_nl(block.text)}</h{level}>")
                 else:
-                    parts.append(f"<p>{escape(block.text)}</p>")
+                    parts.append(f"<p>{_html_nl(block.text)}</p>")
             elif isinstance(block, _Table):
                 rows_html = []
                 for r, row in enumerate(block.rows):
                     tag = "th" if r == 0 else "td"
                     cells = "".join(
-                        f"<{tag}>{escape(c.text.strip()) or '&nbsp;'}</{tag}>"
+                        f"<{tag}>{_html_nl(c.text.strip())}</{tag}>"
                         for c in row.cells
                     )
                     rows_html.append(f"<tr>{cells}</tr>")
@@ -261,9 +278,9 @@ async def download_artifact(
 @router.delete("/artifacts/{artifact_id}")
 async def delete_artifact(
     artifact_id: int,
-    delete_file: bool = Query(
-        True, description="是否连磁盘上的源文件一起删除；False 只删库里的记录"
-    ),
+    delete_file: Annotated[
+        bool, Query(description="是否连磁盘上的源文件一起删除；False 只删库里的记录")
+    ] = True,
     _: User = Depends(require_permission("skill:manage")),
     db: AsyncSession = Depends(get_db),
 ):

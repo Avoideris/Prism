@@ -36,11 +36,14 @@ from app.api.v1 import ai
 from app.api.v1.ai._shared import (
     USAGE_NOTE_SILENT,
     USAGE_NOTE_STREAM_UNSUPPORTED,
+    _ANTHROPIC_DEFAULT_MAX_TOKENS,
+    _CONTINUE_PROMPT,
     _as_token,
     _call_llm,
     _call_llm_failover,
     _call_llm_stream,
     _call_llm_stream_failover,
+    _resolve_max_tokens,
     _normalize_usage,
     _rejects_stream_options,
     _reply_stats,
@@ -55,12 +58,18 @@ from app.services import chat_runs
 class _Cfg:
     """`_call_llm` / `_call_llm_stream` 只碰这几个字段，不必起真 ORM 对象。"""
 
-    def __init__(self, provider: str = "custom", base_url: str = "https://gw.example.com/v1"):
+    def __init__(
+        self,
+        provider: str = "custom",
+        base_url: str = "https://gw.example.com/v1",
+        max_tokens: int | None = None,
+    ):
         self.provider = provider
         self.base_url = base_url
         self.api_key = "sk-test"
         self.model = "z-ai/glm-5.2"
         self.user_agent = None
+        self.max_tokens = max_tokens
 
 
 def _mock_async_client(monkeypatch, handler):
@@ -895,3 +904,336 @@ def test_chat_does_not_recompute_the_stats_itself():
     )
     assert not re.search(r"provider\s*=\s*used_cfg\.", source)
     assert "**_reply_stats(" in source
+
+
+# ==================== 组 5：max_tokens 调用体 ====================
+
+
+def test_resolve_max_tokens_treats_garbage_as_unset():
+    """非法值当未配置：bool 是 int 子类，必须挡掉，否则 True 会变成 1。"""
+    assert _resolve_max_tokens(_Cfg()) is None
+    assert _resolve_max_tokens(_Cfg(max_tokens=0)) is None
+    assert _resolve_max_tokens(_Cfg(max_tokens=-1)) is None
+    assert _resolve_max_tokens(_Cfg(max_tokens=True)) is None  # type: ignore[arg-type]
+    assert _resolve_max_tokens(_Cfg(max_tokens=8192)) == 8192
+
+
+@pytest.mark.asyncio
+async def test_anthropic_unset_max_tokens_falls_back_to_2048(monkeypatch):
+    """Anthropic 协议必填 max_tokens；未配置时保持历史默认 2048，不抬高。"""
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"content": [{"type": "text", "text": "答案。"}]},
+        )
+
+    _mock_async_client(monkeypatch, handler)
+    await _call_llm(_Cfg(provider="claude"), [{"role": "user", "content": "问"}])
+
+    assert seen[0]["max_tokens"] == _ANTHROPIC_DEFAULT_MAX_TOKENS
+
+
+@pytest.mark.asyncio
+async def test_anthropic_uses_configured_max_tokens(monkeypatch):
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"content": [{"type": "text", "text": "答案。"}]},
+        )
+
+    _mock_async_client(monkeypatch, handler)
+    await _call_llm(
+        _Cfg(provider="claude", max_tokens=8192),
+        [{"role": "user", "content": "问"}],
+    )
+
+    assert seen[0]["max_tokens"] == 8192
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_uses_configured_or_2048(monkeypatch):
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            content=_sse(
+                {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "答"}},
+            ),
+        )
+
+    _mock_async_client(monkeypatch, handler)
+    await _collect(_call_llm_stream(_Cfg(provider="claude"), [{"role": "user", "content": "问"}], {}))
+    await _collect(
+        _call_llm_stream(
+            _Cfg(provider="claude", max_tokens=16384),
+            [{"role": "user", "content": "问"}],
+            {},
+        )
+    )
+
+    assert seen[0]["max_tokens"] == _ANTHROPIC_DEFAULT_MAX_TOKENS
+    assert seen[1]["max_tokens"] == 16384
+
+
+@pytest.mark.asyncio
+async def test_openai_omits_max_tokens_when_unset(monkeypatch):
+    """OpenAI 兼容路径未配置时不传该字段，沿用网关默认。"""
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "答案。"}}]})
+
+    _mock_async_client(monkeypatch, handler)
+    await _call_llm(_Cfg(), [{"role": "user", "content": "问"}])
+
+    assert "max_tokens" not in seen[0]
+
+
+@pytest.mark.asyncio
+async def test_openai_includes_max_tokens_when_set(monkeypatch):
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "答案。"}}]})
+
+    _mock_async_client(monkeypatch, handler)
+    await _call_llm(_Cfg(max_tokens=8192), [{"role": "user", "content": "问"}])
+
+    assert seen[0]["max_tokens"] == 8192
+
+
+@pytest.mark.asyncio
+async def test_openai_stream_includes_max_tokens_only_when_set(monkeypatch):
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, content=_sse({"choices": [{"delta": {"content": "答"}}]}))
+
+    _mock_async_client(monkeypatch, handler)
+    await _collect(_call_llm_stream(_Cfg(), [{"role": "user", "content": "问"}], {}))
+    await _collect(_call_llm_stream(_Cfg(max_tokens=16384), [{"role": "user", "content": "问"}], {}))
+
+    assert "max_tokens" not in seen[0]
+    assert seen[1]["max_tokens"] == 16384
+
+
+# ==================== 组 6：触顶续写 ====================
+
+
+@pytest.mark.asyncio
+async def test_nonstream_openai_continues_on_length_and_sums_usage(monkeypatch):
+    """OpenAI `finish_reason=length` 后续写一轮，正文拼接、completion_tokens 相加。"""
+    seen: list[dict] = []
+    n = {"i": 0}
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        n["i"] += 1
+        if n["i"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "用例1\\n用例2"}, "finish_reason": "length"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "\\n用例3"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 5, "total_tokens": 45},
+            },
+        )
+
+    _mock_async_client(monkeypatch, handler)
+    diag: dict = {}
+    reply = await _call_llm(_Cfg(), [{"role": "user", "content": "输出100条"}], diag)
+
+    assert reply == "用例1\\n用例2\\n用例3"
+    assert len(seen) == 2
+    assert seen[1]["messages"][-1]["content"] == _CONTINUE_PROMPT
+    assert seen[1]["messages"][-2]["content"] == "用例1\\n用例2"
+    dumped = json.dumps(seen, ensure_ascii=False)
+    assert "sk-test" not in dumped
+    assert diag["usage"] == {
+        "prompt_tokens": 50,
+        "completion_tokens": 25,
+        "total_tokens": 75,
+    }
+
+
+
+@pytest.mark.asyncio
+async def test_nonstream_anthropic_continues_on_max_tokens(monkeypatch):
+    seen: list[dict] = []
+    n = {"i": 0}
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        n["i"] += 1
+        if n["i"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "content": [{"type": "text", "text": "前半"}],
+                    "stop_reason": "max_tokens",
+                    "usage": {"input_tokens": 8, "output_tokens": 12},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "content": [{"type": "text", "text": "后半"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 20, "output_tokens": 4},
+            },
+        )
+
+    _mock_async_client(monkeypatch, handler)
+    diag: dict = {}
+    reply = await _call_llm(
+        _Cfg(provider="claude"), [{"role": "user", "content": "问"}], diag
+    )
+
+    assert reply == "前半后半"
+    assert len(seen) == 2
+    assert seen[0]["max_tokens"] == _ANTHROPIC_DEFAULT_MAX_TOKENS
+    assert seen[1]["messages"][-1]["content"] == _CONTINUE_PROMPT
+    assert diag["usage"]["completion_tokens"] == 16
+    assert diag["usage"]["prompt_tokens"] == 28
+
+
+
+@pytest.mark.asyncio
+async def test_stream_openai_continues_on_length_and_sums_usage(monkeypatch):
+    seen: list[dict] = []
+    n = {"i": 0}
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        n["i"] += 1
+        if n["i"] == 1:
+            return httpx.Response(
+                200,
+                content=_sse(
+                    {"choices": [{"delta": {"content": "用例1"}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "length"}]},
+                    {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}},
+                ),
+            )
+        return httpx.Response(
+            200,
+            content=_sse(
+                {"choices": [{"delta": {"content": "用例2"}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                {"choices": [], "usage": {"prompt_tokens": 40, "completion_tokens": 5, "total_tokens": 45}},
+            ),
+        )
+
+    _mock_async_client(monkeypatch, handler)
+    diag: dict = {}
+    pieces = await _collect(_call_llm_stream(_Cfg(), [{"role": "user", "content": "问"}], diag))
+
+    assert "".join(pieces) == "用例1用例2"
+    assert len(seen) == 2
+    assert seen[1]["messages"][-1]["content"] == _CONTINUE_PROMPT
+    dumped = json.dumps(seen, ensure_ascii=False)
+    assert "sk-test" not in dumped
+    assert "Authorization" not in dumped
+    assert diag["usage"] == {
+        "prompt_tokens": 50,
+        "completion_tokens": 25,
+        "total_tokens": 75,
+    }
+
+
+
+@pytest.mark.asyncio
+async def test_stream_anthropic_continues_on_max_tokens(monkeypatch):
+    n = {"i": 0}
+
+    def handler(_request):
+        n["i"] += 1
+        if n["i"] == 1:
+            return httpx.Response(
+                200,
+                content=_sse(
+                    {
+                        "type": "message_start",
+                        "message": {"usage": {"input_tokens": 8}},
+                    },
+                    {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "前半"}},
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "max_tokens"},
+                        "usage": {"output_tokens": 12},
+                    },
+                ),
+            )
+        return httpx.Response(
+            200,
+            content=_sse(
+                {
+                    "type": "message_start",
+                    "message": {"usage": {"input_tokens": 20}},
+                },
+                {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "后半"}},
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 4},
+                },
+            ),
+        )
+
+    _mock_async_client(monkeypatch, handler)
+    diag: dict = {}
+    pieces = await _collect(
+        _call_llm_stream(_Cfg(provider="claude"), [{"role": "user", "content": "问"}], diag)
+    )
+
+    assert "".join(pieces) == "前半后半"
+    assert n["i"] == 2
+    assert diag["usage"]["completion_tokens"] == 16
+    assert diag["usage"]["prompt_tokens"] == 28
+
+
+
+@pytest.mark.asyncio
+async def test_nonstream_empty_truncated_round_does_not_continue(monkeypatch):
+    n = {"i": 0}
+
+    def handler(_request):
+        n["i"] += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3},
+            },
+        )
+
+    _mock_async_client(monkeypatch, handler)
+    reply = await _call_llm(_Cfg(), [{"role": "user", "content": "问"}])
+
+    assert reply == ""
+    assert n["i"] == 1
+
+
+
+def test_large_list_instruction_kicks_in_at_forty():
+    assert ai_chat_mod._large_list_instruction("输出20条用例") == ""
+    assert ai_chat_mod._large_list_instruction("输出39条") == ""
+    assert ai_chat_mod._large_list_instruction("请输出40条测试用例") == ai_chat_mod._BATCH_HINT
+    assert ai_chat_mod._large_list_instruction("帮我生成1000条") == ai_chat_mod._BATCH_HINT

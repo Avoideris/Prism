@@ -25,10 +25,9 @@ const BULLET = /^\s*[-*+]\s+(.+)$/;
 const ORDERED = /^\s*\d+[.、)]\s+(.+)$/;
 /** 表内与正文共用的清理：去行内代码/加粗/斜体。 */
 const INLINE = /`([^`]*)`|\*\*([^*]+)\*\*|\*([^*]+)\*/g;
-/** 表格单元格内换行只能写 <br>，语法上放不进真实换行。 */
-const BR = /<\s*br\s*\/?\s*>/gi;
+
 /** <br> 的全部写法变体：</br>（模型把 br 当闭合标签）、带属性 <br class="x">、
- *  以及转义形 &lt;br&gt;（转义由 parseInline 的 unescape 步骤先行还原）。
+ *  以及转义形 &lt;br&gt;（cleanInline / parseInline 都先 unescape 再匹配）。
  *  与后端 skill_export._BR_ALL 同口径，改动必须两边同步。 */
 const BR_VARIANTS = /<\s*(?:br|\/br)\b[^<>]*\/?\s*>?|<\/\s*br\s*>/gi;
 /** 常见 HTML 实体（模型偶尔输出转义后的文本）。 */
@@ -76,7 +75,9 @@ export type Block = TextBlock | TableBlock;
  */
 export function cleanInline(text: string): string {
   return text
-    .replace(BR, "\n")
+    .replace(ENTITY, (_m, name: string) => ENTITY_MAP[name.toLowerCase()] ?? _m)
+    .replace(BR_VARIANTS, "\n")
+    .replace(/\n{3,}/g, "\n\n")
     .replace(INLINE, (_m, code, bold, italic) => code || bold || italic || "")
     .trim();
 }

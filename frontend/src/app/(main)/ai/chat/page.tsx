@@ -1,12 +1,14 @@
 "use client";
 
-import { useState, useEffect, useRef, memo } from "react";
+import { useState, useEffect, useRef } from "react";
+import { useRouter } from "next/navigation";
 import useSWR, { mutate as mutateCache } from "swr";
-import { AlertTriangle, CheckCircle2, Plus, Trash2, MessageSquare, Bot, User, Loader2, Sparkles, X, BookOpen, FileText, RefreshCw, XCircle, ChevronDown, ChevronRight, Eye } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Loader2, Sparkles, XCircle } from "lucide-react";
 import { fetcher } from "@/lib/swr";
-import { readParam, useDeepLinkParam } from "@/lib/deepLink";
+import { readParam, useDeepLinkParam, pushDeepLink } from "@/lib/deepLink";
+import { normalizeUiContextMode } from "@/lib/chatTurnMeta";
 import { cn, parseServerTime } from "@/lib/utils";
-import { Button, Select } from "@/components/ui";
+import { Button, Modal, Select } from "@/components/ui";
 import {
   useChatSessions,
   sendChatStream,
@@ -16,8 +18,6 @@ import {
   resetChatGeneration,
   useLLMConfigs,
   useSkills,
-  useExportDefaultFormats,
-  exportSkillReply,
   useKnowledgeBases,
   uploadChatFile,
   useUploadLimits,
@@ -48,14 +48,11 @@ import {
   streamingSessionIds,
   type RunMap,
 } from "@/components/ai-chat/runs";
-import { PreviewModal, humanSize } from "@/components/artifacts/PreviewModal";
-import { ExportPreviewDialog } from "@/components/chat/ExportPreviewDialog";
-import { AssistantContent, artifactIcon } from "@/components/chat/MessageContent";
+import { PreviewModal } from "@/components/artifacts/PreviewModal";
 import { Composer } from "@/components/chat/Composer";
 import { SessionSidebar, processingSecondsOf } from "@/components/chat/SessionSidebar";
 import { PickHistoryDialog } from "@/components/chat/PickHistoryDialog";
 import { MessageList } from "@/components/chat/MessageList";
-import { parseBlocks, parseInline } from "@/lib/markdownBlocks";
 
 type PendingChatMessage = {
   sessionId: number | null;
@@ -65,6 +62,7 @@ type PendingChatMessage = {
 
 /** AI 对话 —— 编辑式墨色:无渐变;user 气泡墨、assistant 气泡 muted;会话列表横向 chip(<lg)/侧栏(lg+)。 */
 export default function AIChatPage() {
+  const router = useRouter();
   const { data: sessions, mutate: mutateSessions } = useChatSessions();
   const { data: llmConfigs } = useLLMConfigs();
   const { data: uploadLimits } = useUploadLimits();
@@ -131,28 +129,26 @@ export default function AIChatPage() {
 
 
   /**
-   * 上下文结合方式三档。后端 auto 只取最近 20 条（≈10 轮），
-   * 所以标签里不写「全部」——那在超长会话里是句假话。
+   * 上下文结合方式：仅本次 / 自选。历史「自动结合」已下线，读到 auto 一律当 none。
    * 按会话存 localStorage：切回会话仍是上次的选择，删会话清键。
    */
-  const [contextMode, setContextMode] = useState<"auto" | "none" | "pick">("auto");
+  const [contextMode, setContextMode] = useState<"none" | "pick">("none");
   const [pickedIds, setPickedIds] = useState<number[]>([]);
-  const [contextPickerOpen, setContextPickerOpen] = useState(false);
   useEffect(() => {
-    if (activeSession === null) { setContextMode("auto"); setPickedIds([]); return; }
+    if (activeSession === null) { setContextMode("none"); setPickedIds([]); return; }
     const key = `prism:chat:ctx:${activeSession}`;
     try {
       const raw = typeof window !== "undefined" ? window.localStorage.getItem(key) : null;
       if (raw) {
-        const parsed = JSON.parse(raw) as { mode: "auto" | "none" | "pick"; ids?: number[] };
-        setContextMode(parsed.mode);
+        const parsed = JSON.parse(raw) as { mode?: string; ids?: number[] };
+        setContextMode(normalizeUiContextMode(parsed.mode));
         setPickedIds(parsed.ids ?? []);
         return;
       }
     } catch {
-      // 坏数据不阻断使用，回退默认 auto。
+      // 坏数据不阻断使用，回退默认 none。
     }
-    setContextMode("auto");
+    setContextMode("none");
     setPickedIds([]);
   }, [activeSession]);
   useEffect(() => {
@@ -178,8 +174,6 @@ export default function AIChatPage() {
 
   // 引用 skills / 知识库 数据（可多选挂到下一次发送）
   const { data: skills } = useSkills();
-  // 全局默认导出格式（在技能市场页配置）：完成后的导出弹框用它预勾选。
-  const { data: exportDefault } = useExportDefaultFormats();
   const { data: kbs } = useKnowledgeBases();
   const [refSkills, setRefSkills] = useState<string[]>([]);
   // 技能勾选按会话持久化：老会话回到页面仍保持勾选（可取消）；新会话默认全不勾。
@@ -215,20 +209,18 @@ export default function AIChatPage() {
   // 已上传待发附件
   const [files, setFiles] = useState<ChatFileRef[]>([]);
   const [uploading, setUploading] = useState(false);
-  // 回复生成完成后的"导出产物"弹框：记录本轮命中的导出技能 id 与会话，
-  // 勾选格式确认后调 /skills/{id}/export-reply。null = 关闭。
-  const [exportDialog, setExportDialog] = useState<{
-    skillId: number;
+  // 本轮技能命中后询问是否导出；确认则跳转格式页。null = 不显示条带。
+  const [exportPrompt, setExportPrompt] = useState<{
     sessionId: number;
-    skillName: string;
+    skillId: number;
+    messageId: number;
   } | null>(null);
-  const [exportDialogFormats, setExportDialogFormats] = useState<string[]>([]);
-  const [exporting, setExporting] = useState(false);
   /** 导出部分失败的后端原句，按 session 持有；切回会话仍显示，切会话不串台。 */
   const [artifactErrors, setArtifactErrors] = useState<Record<number, string[]>>({});
   const activeArtifactErrors = activeSession ? artifactErrors[activeSession] ?? [] : [];
   const [previewingArtifact, setPreviewingArtifact] = useState<SkillArtifactDetail | null>(null);
   const [previewLoadingId, setPreviewLoadingId] = useState<number | null>(null);
+  const [kbPreview, setKbPreview] = useState<{ id: number; name: string; description: string | null; doc_count: number | null } | null>(null);
   const [optimisticMessages, setOptimisticMessages] = useState<PendingChatMessage[]>([]);
 
   async function handleAddFile(file: File) {
@@ -328,7 +320,7 @@ export default function AIChatPage() {
    * 一条流收尾后的统一善后：拉一次会话列表 + 把这个会话的消息重新取回来，
    * 再清掉本地流式文字（数据库那条消息接手显示，模型/耗时也在它身上）。
    */
-  async function settleAfterStream(sessionId: number | null, key: string, optimisticId?: number) {
+  async function settleAfterStream(sessionId: number | null, key: string, optimisticId?: number): Promise<ChatMsg[] | null> {
     setRuns((prev) => finishRun(prev, key));
     try {
       await mutateSessions();
@@ -356,11 +348,13 @@ export default function AIChatPage() {
             )
           );
         }
-      } else {
-        await mutateMessages();
+        return refreshed;
       }
+      await mutateMessages();
+      return null;
     } catch {
       // 拉取失败时保留本地文字与乐观用户消息，别让已经看到的内容从界面上消失
+      return null;
     }
   }
 
@@ -402,22 +396,23 @@ export default function AIChatPage() {
     void doSend();
   }
 
-  /** 真正发送。产物导出在回复完成后弹框勾选，发送阶段不再前置询问。 */
+  /** 真正发送。产物导出在回复完成后询问，发送阶段不再前置。 */
   async function doSend() {
     const content = input.trim();
     if (!content && files.length === 0) return;
     if (sending) return;
+    setExportPrompt(null);
     const messageContent = content || "(见附件)";
     const pendingFiles = files;
     const pendingSkills = refSkills;
     const pendingKbs = refKbs;
-    // 结合历史快照：auto 省略字段（后端默认）；none/pick 显式上行
+    // 结合历史快照：none/pick 显式上行（UI 不再发 auto）
     const pendingContextMode = contextMode;
     const pendingPickedIds = pickedIds;
-    // 发送即消费掉一次性的自选结合（chips 也随之消失），auto/none 是常驻态不用清
+    // 发送即消费掉一次性的自选结合（chips 也随之消失），none 是常驻态不用清
     if (contextMode === "pick") {
       setPickedIds([]);
-      setContextMode("auto");
+      setContextMode("none");
     }
     // 清空输入与附件要跟着发送走：确认弹框取消时输入必须原样保留。
     setInput("");
@@ -475,25 +470,23 @@ export default function AIChatPage() {
 
     // 本轮命中的导出技能 id（onDiag 的 diag.export_skill_id 带出）。
     let diagExportSkillId: number | null = null;
-    let diagExportSkillName: string | null = null;
 
     const finish = async (sid = responseSessionId) => {
       if (finished) return;
       finished = true;
       controllersRef.current.delete(runKey);
-      await settleAfterStream(sid, runKey, optimisticId);
-      // 生成完成、回复已落库：引用的是导出型技能时弹"导出产物"框，让用户
-      // 勾选格式并预览后确认。预勾选 = 全局默认 ∩ 该技能支持（后端会再校验）。
+      const refreshed = await settleAfterStream(sid, runKey, optimisticId);
+      // 生成完成、回复已落库：引用的是导出型技能时询问是否导出，不自动弹框。
       if (sid !== null && diagExportSkillId !== null) {
-        setExportDialog({
-          skillId: diagExportSkillId,
-          sessionId: sid,
-          skillName: diagExportSkillName ?? "",
-        });
-        const supported = (skills ?? []).find((s) => s.id === diagExportSkillId)?.export_formats ?? [];
-        const defaults = exportDefault?.formats ?? [];
-        const pre = defaults.filter((f) => supported.includes(f));
-        setExportDialogFormats(pre.length ? pre : supported);
+        const msgs = refreshed ?? [];
+        const lastUserId = [...msgs].reverse().find((m) => m.role === "user" && m.id > 0)?.id;
+        const assistantId =
+          lastUserId != null
+            ? [...msgs].reverse().find((m) => m.role === "assistant" && m.id > lastUserId)?.id
+            : undefined;
+        if (assistantId != null) {
+          setExportPrompt({ sessionId: sid, skillId: diagExportSkillId, messageId: assistantId });
+        }
       }
     };
 
@@ -543,10 +536,9 @@ export default function AIChatPage() {
           onStopped: (reason) => setRuns((prev) => setRunError(prev, runKey, reason)),
           onDiag: (d) => {
             setRuns((prev) => setDiag(prev, runKey, d));
-            // diag 帧带出本轮命中的导出技能：完成后 finish() 据此弹导出框
+            // diag 帧带出本轮命中的导出技能：完成后 finish() 据此询问是否导出
             if (d && typeof d.export_skill_id === "number") {
               diagExportSkillId = d.export_skill_id;
-              diagExportSkillName = d.skill ?? null;
             }
           },
           onDone: () => finish(),
@@ -652,6 +644,34 @@ export default function AIChatPage() {
       .map((pending) => pending.message)
   );
 
+  const exportSkillIdByMessageId: Record<number, number> = {};
+  if (skills) {
+    const byName = new Map(
+      skills
+        .filter((s) => (s.export_formats?.length ?? 0) > 0)
+        .map((s) => [s.name, s.id]),
+    );
+    for (let i = 0; i < visibleMessages.length; i++) {
+      const m = visibleMessages[i];
+      if (m.role !== "assistant" || m.id <= 0) continue;
+      const prev = i > 0 ? visibleMessages[i - 1] : undefined;
+      if (!prev || prev.role !== "user") continue;
+      const names = prev.meta?.skills ?? [];
+      for (const name of names) {
+        const skillId = byName.get(name);
+        if (skillId != null) {
+          exportSkillIdByMessageId[m.id] = skillId;
+          break;
+        }
+      }
+    }
+  }
+
+  function openExportPage(sessionId: number, skillId: number, messageId: number) {
+    router.push(`/ai/export?session=${sessionId}&skill=${skillId}&message=${messageId}`);
+    setExportPrompt(null);
+  }
+
   async function handleArtifactPreview(artifact: SkillArtifactItem) {
     setPreviewLoadingId(artifact.id);
     try {
@@ -755,7 +775,33 @@ export default function AIChatPage() {
           activeDiag={activeDiag}
           openCitationId={openCitationId}
           setOpenCitationId={setOpenCitationId}
+          exportSkillIdByMessageId={exportSkillIdByMessageId}
+          onExportReply={(messageId, skillId) => {
+            if (activeSession) openExportPage(activeSession, skillId, messageId);
+          }}
+          skills={skills}
+          kbs={kbs}
+          onKbChipClick={(kb) => setKbPreview(kb)}
         />
+
+        {exportPrompt && exportPrompt.sessionId === activeSession ? (
+          <div className="mx-5 mb-2 flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/40 px-4 py-2.5">
+            <p className="text-small text-foreground">是否导出这份回复？</p>
+            <div className="flex items-center gap-2">
+              <Button size="sm" variant="ghost" onClick={() => setExportPrompt(null)}>
+                不用
+              </Button>
+              <Button
+                size="sm"
+                onClick={() =>
+                  openExportPage(exportPrompt.sessionId, exportPrompt.skillId, exportPrompt.messageId)
+                }
+              >
+                导出
+              </Button>
+            </div>
+          </div>
+        ) : null}
 
         <Composer
           input={input}
@@ -783,34 +829,6 @@ export default function AIChatPage() {
         />
       </div>
 
-      {/* 回复生成完成后的导出弹框：双栏富预览（复用产物库渲染器），确认后落产物库 */}
-      {exportDialog && (
-        <ExportPreviewDialog
-          dialog={exportDialog}
-          formats={exportDialogFormats}
-          onFormatsChange={setExportDialogFormats}
-          exporting={exporting}
-          onClose={() => setExportDialog(null)}
-          onConfirm={async (fmts) => {
-            setExporting(true);
-            try {
-              const res = await exportSkillReply(exportDialog.skillId, exportDialog.sessionId, fmts);
-              setExportDialog(null);
-              // errors 是「部分格式失败」的业务结果（HTTP 仍为 200），不能丢在 alert 里。
-              // 保留后端原句，固定显示在对应会话的产物卡片区。
-              setArtifactErrors((previous) => ({
-                ...previous,
-                [exportDialog.sessionId]: res.data.errors,
-              }));
-            } catch (e) {
-              alert("导出失败：" + (e instanceof Error ? e.message : "未知错误"));
-            } finally {
-              setExporting(false);
-            }
-          }}
-        />
-      )}
-
       {pickModalOpen && (
         <PickHistoryDialog
           messages={messages}
@@ -830,6 +848,36 @@ export default function AIChatPage() {
           onClose={() => setPreviewingArtifact(null)}
         />
       )}
+      <Modal
+        open={kbPreview != null}
+        onClose={() => setKbPreview(null)}
+        title={kbPreview?.name ?? "知识库"}
+        footer={
+          <>
+            <Button variant="default" onClick={() => setKbPreview(null)}>
+              关闭
+            </Button>
+            {kbPreview ? (
+              <Button
+                onClick={() => {
+                  const id = kbPreview.id;
+                  setKbPreview(null);
+                  pushDeepLink(router.push, "/ai/knowledge", "kb", id);
+                }}
+              >
+                打开知识库
+              </Button>
+            ) : null}
+          </>
+        }
+      >
+        <p className="whitespace-pre-wrap text-body text-foreground">
+          {kbPreview?.description?.trim() || "暂无描述"}
+        </p>
+        <p className="mt-2 text-caption text-muted-foreground">
+          文档 {kbPreview?.doc_count ?? "—"} 篇
+        </p>
+      </Modal>
     </div>
   );
 }

@@ -42,6 +42,7 @@ from typing import Any, Iterable, Sequence
 
 from fastapi import Response
 
+from app.config import settings
 from app.core.exceptions import BadRequestError
 
 __all__ = [
@@ -53,7 +54,9 @@ __all__ = [
 ]
 
 #: 单次导出的行数上限。超过就 400 让用户缩小范围（见模块 docstring ②）。
-EXPORT_MAX_ROWS = 20_000
+#: 值来自 Settings（env `EXPORT_MAX_ROWS` 可调）；保留模块级名字是为了既有引用
+#: 与测试 monkeypatch 兼容 —— `ensure_exportable` 读的是模块全局，不是 settings。
+EXPORT_MAX_ROWS = settings.EXPORT_MAX_ROWS
 
 #: Excel 会把以这些字符开头的单元格当公式（见模块 docstring ③）。
 _FORMULA_PREFIXES = ("=", "+", "-", "@")

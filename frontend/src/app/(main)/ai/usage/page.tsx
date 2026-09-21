@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Search, RotateCcw, ShieldAlert, CircleAlert, Download } from "lucide-react";
 import {
   PageHeader,
@@ -20,6 +20,7 @@ import { cn, formatDateTime } from "@/lib/utils";
 import {
   useAiUsage,
   useAiUsageSummary,
+  useAiUsageDaily,
   activeUsageFilterCount,
   buildUsageExportUrl,
   downloadCsv,
@@ -28,6 +29,8 @@ import {
   modelLabel,
   toIsoFromLocalInput,
   type ChatUsageItem,
+  type ChatUsageByModel,
+  type DailyUsage,
   type UsageFilters,
 } from "@/lib/hooks";
 
@@ -61,6 +64,11 @@ import {
  * **④ 空结果要区分"库里没有"与"筛选没匹配"。** 筛选条件用「查询」按钮提交
  * （不是即时生效）：文本筛选项即时生效会在打字过程中连发请求；提交时**必须回第 1 页** ——
  * 换了条件还停在第 5 页，用户会看到一片空白并以为"没有记录"。
+ *
+ * **⑤ 按模型 / 按天是同一筛选口径的两个切面。** 数据分别来自 `/usage/summary` 的
+ * `by_model` 与 `/usage/daily`，与列表共用同一个 `filters` —— 改筛选三个视图一起收窄。
+ * 注意 `day` 是 **UTC 日历日**（后端模块 docstring ⑨），与列表时间的本地时区显示
+ * 不是同一口径，所以小节标题里写明，避免"9 月 2 日那行怎么算到 1 号去了"的错觉。
  */
 export default function AiUsagePage() {
   const [page, setPage] = useState(1);
@@ -78,6 +86,22 @@ export default function AiUsagePage() {
 
   const { data: pageData, error, isLoading } = useAiUsage(filters, page, pageSize);
   const { data: summary } = useAiUsageSummary(filters);
+  const { data: daily } = useAiUsageDaily(filters);
+
+  // Table 的行必须有 `id`（用它做 React key）。分组/按天行本身没有 id，
+  // 用各自的天然唯一键补一个：(provider, model) 组合 / UTC 日期串。
+  const modelRows = useMemo(
+    () =>
+      (summary?.by_model ?? []).map((g) => ({
+        ...g,
+        id: `${g.provider ?? "__none__"}/${g.model ?? "__none__"}`,
+      })),
+    [summary]
+  );
+  const dailyRows = useMemo(
+    () => (daily ?? []).map((d) => ({ ...d, id: d.day })),
+    [daily]
+  );
 
   // 越界自动回退：在末页改窄筛选条件后 `page` 会指向空页。
   // 后端**刻意**不报 404（读接口宽容），所以按它给的 `pages` 把页码拉回来。
@@ -197,6 +221,105 @@ export default function AiUsagePage() {
     },
   ];
 
+  // 「按模型」分组的列。token 列是 SUM 合计（不可能为 NULL），但仍走 formatTokens 收口。
+  const modelColumns: Column<(ChatUsageByModel & { id: string })>[] = [
+    {
+      key: "model",
+      title: "模型",
+      render: (g) => (
+        <span
+          className={cn(
+            "text-caption",
+            g.model ? "text-foreground" : "text-faint-foreground"
+          )}
+        >
+          {modelLabel(g)}
+        </span>
+      ),
+    },
+    {
+      key: "rows",
+      title: "轮次",
+      width: "80px",
+      render: (g) => (
+        <span className="tnum text-caption text-muted-foreground">
+          {g.rows.toLocaleString("zh-CN")}
+        </span>
+      ),
+    },
+    {
+      key: "prompt_tokens",
+      title: "输入",
+      width: "100px",
+      render: (g) => <TokenCell value={g.prompt_tokens} />,
+    },
+    {
+      key: "completion_tokens",
+      title: "输出",
+      width: "100px",
+      render: (g) => <TokenCell value={g.completion_tokens} />,
+    },
+    {
+      key: "total_tokens",
+      title: "合计",
+      width: "110px",
+      render: (g) => <TokenCell value={g.total_tokens} strong />,
+    },
+    {
+      key: "gap_rows",
+      title: "缺口",
+      width: "80px",
+      render: (g) => <GapCountCell value={g.gap_rows} />,
+    },
+  ];
+
+  // 「按天」的列。`day` 原样显示（YYYY-MM-DD），不做本地时区换算 —— 它是 UTC 日历日，
+  // 换算成"本地日期"反而与后端的聚合口径错位（见组件 docstring 第 ⑤ 条）。
+  const dailyColumns: Column<(DailyUsage & { id: string })>[] = [
+    {
+      key: "day",
+      title: "日期（UTC）",
+      width: "130px",
+      render: (d) => (
+        <span className="tnum text-caption text-foreground">{d.day}</span>
+      ),
+    },
+    {
+      key: "rows",
+      title: "轮次",
+      width: "80px",
+      render: (d) => (
+        <span className="tnum text-caption text-muted-foreground">
+          {d.rows.toLocaleString("zh-CN")}
+        </span>
+      ),
+    },
+    {
+      key: "prompt_tokens",
+      title: "输入",
+      width: "100px",
+      render: (d) => <TokenCell value={d.prompt_tokens} />,
+    },
+    {
+      key: "completion_tokens",
+      title: "输出",
+      width: "100px",
+      render: (d) => <TokenCell value={d.completion_tokens} />,
+    },
+    {
+      key: "total_tokens",
+      title: "合计",
+      width: "110px",
+      render: (d) => <TokenCell value={d.total_tokens} strong />,
+    },
+    {
+      key: "gap_rows",
+      title: "缺口",
+      width: "80px",
+      render: (d) => <GapCountCell value={d.gap_rows} />,
+    },
+  ];
+
   return (
     <div className="space-y-10 lg:space-y-14">
       <PageHeader
@@ -236,6 +359,28 @@ export default function AiUsagePage() {
               ))}
             </div>
           )}
+          {summary.by_model.length > 0 && (
+            // 「哪个模型吃掉最多 token」。model=null 单列一组如实展示（未连模型），
+            // 不并入任何已名模型 —— 并入会让"对不上的量"消失在某个模型的数字里。
+            <div className="border-t border-border pt-3">
+              <div className="mb-2 text-caption text-muted-foreground">按模型</div>
+              <Table columns={modelColumns} data={modelRows} />
+            </div>
+          )}
+        </Card>
+      )}
+
+      {/* 按天（ccusage 的 daily 视图）。与列表共用同一个 `filters`；空结果集时
+          不渲染这张卡 —— "没有记录"的文案由下面的列表空态统一负责（第 ④ 条）。 */}
+      {daily && daily.length > 0 && (
+        <Card className="space-y-3 p-4">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div className="text-caption text-muted-foreground">按天</div>
+            <div className="text-caption text-faint-foreground">
+              按 UTC 日历日聚合，与列表的本地时间显示相差最多一天
+            </div>
+          </div>
+          <Table columns={dailyColumns} data={dailyRows} />
         </Card>
       )}
 
@@ -372,6 +517,19 @@ function TokenCell({ value, strong }: { value: number | null; strong?: boolean }
       )}
     >
       {formatTokens(value)}
+    </span>
+  );
+}
+
+/** 分组/按天行里的缺口计数：>0 必须显眼（它是唯一需要人去动手的信号）。 */
+function GapCountCell({ value }: { value: number }) {
+  if (value === 0) {
+    return <span className="text-caption text-faint-foreground">—</span>;
+  }
+  return (
+    <span className="inline-flex items-center gap-1 text-caption text-warning">
+      <CircleAlert className="h-3.5 w-3.5" />
+      {value.toLocaleString("zh-CN")}
     </span>
   );
 }

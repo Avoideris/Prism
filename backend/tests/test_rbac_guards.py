@@ -294,6 +294,8 @@ def test_prefix_matching_is_segment_aware():
         ("GET", "/api/v1/skills/artifacts/{artifact_id}", "skill:manage"),
         # §1.1b：知识库
         ("POST", "/api/v1/knowledge/bases", "kb:manage"),
+        ("GET", "/api/v1/knowledge/bases/{kb_id}/documents/{doc_id}", "kb:manage"),
+        ("PATCH", "/api/v1/knowledge/bases/{kb_id}/documents/{doc_id}", "kb:manage"),
         ("POST", "/api/v1/knowledge/bases/{kb_id}/search", "kb:manage"),
         # §1.1b：通知配置（含 webhook 密钥）
         ("GET", "/api/v1/notify", "notify:manage"),

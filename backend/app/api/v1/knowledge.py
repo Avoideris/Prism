@@ -25,11 +25,13 @@ from app.models.system import User
 from app.services.embedding import EmbeddingError, chunk_text, embed_batch
 from app.services.rerank import resolve_rerank_provider
 from app.services.knowledge import (
+    get_document_content,
     index_groups,
     kb_index_health,
     resolve_kb_provider,
     revectorize_kb,
     search_kb,
+    update_document_content,
 )
 
 router = APIRouter(prefix="/knowledge", tags=["知识库"])
@@ -52,6 +54,10 @@ class KBUpdate(BaseModel):
     embedding_model: str | None = None
     embedding_llm_config_id: int | None = None
 
+
+class DocumentContentUpdate(BaseModel):
+    content: str
+    filename: str | None = None
 
 async def _validate_provider(db: AsyncSession, kb: KnowledgeBase) -> str:
     """校验这个知识库的向量化通道能不能用，返回来源标签。
@@ -320,6 +326,41 @@ async def upload_document(
             "index": health,
         },
     }
+
+@router.get("/bases/{kb_id}/documents/{doc_id}")
+async def get_document(
+    kb_id: int,
+    doc_id: int,
+    _: User = Depends(require_permission("kb:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """查看文档正文：优先磁盘原文，没有文件再按切片 seq 拼接。"""
+    doc = await db.get(KBDocument, doc_id)
+    if not doc or doc.kb_id != kb_id:
+        raise NotFoundError("文档不存在")
+    data = await get_document_content(db, doc_id)
+    return {"code": 200, "message": "success", "data": data}
+
+
+@router.patch("/bases/{kb_id}/documents/{doc_id}")
+async def patch_document(
+    kb_id: int,
+    doc_id: int,
+    payload: DocumentContentUpdate,
+    _: User = Depends(require_permission("kb:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """用新正文重切并重向量化。PDF/DOCX 不覆盖原二进制。"""
+    doc = await db.get(KBDocument, doc_id)
+    if not doc or doc.kb_id != kb_id:
+        raise NotFoundError("文档不存在")
+    name = (payload.filename or "").strip()
+    if name:
+        doc.filename = safe_filename(name, fallback=doc.filename)
+    data = await update_document_content(db, doc_id, payload.content)
+    kb = await db.get(KnowledgeBase, kb_id)
+    data["index"] = await kb_index_health(db, kb) if kb else None
+    return {"code": 200, "message": "已保存并重新向量化", "data": data}
 
 
 @router.delete("/documents/{doc_id}")

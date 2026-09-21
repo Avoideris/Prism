@@ -34,6 +34,10 @@
 #   在根目录 .env 里写一行 IMAGE_PREFIX= （留空）即可改回官方源，
 #   或者在 Docker Desktop 的 registry-mirrors 里配镜像站、这里同样留空。
 #
+#
+# 自己构建的 backend / frontend 要推 GitHub Container Registry 时，
+# 用 .env 的 BACKEND_IMAGE / FRONTEND_IMAGE（见部署指南第 11 节），
+# 不要改 IMAGE_PREFIX。
 # ----------------------------------------------------------------------------
 # 要 Redis 背板（只有多实例或想让 SSE 跨进程时才需要）：
 #   docker compose --profile redis up -d
@@ -88,6 +92,11 @@ services:
       start_period: 60s
 
   backend:
+    # 显式镜像名：本地默认 prism-backend:latest；推 GitHub Container Registry 时
+    # 在根目录 .env 写 BACKEND_IMAGE=ghcr.io/avoideris/prism-backend:latest
+    # （见 docs/Docker云服务器部署指南.md「用 GitHub 镜像库」）。
+    # IMAGE_PREFIX 只给 mysql/python/node 基础镜像用，别改成 ghcr.io。
+    image: ${BACKEND_IMAGE:-prism-backend:latest}
     build:
       context: ./backend
       args:
@@ -226,6 +235,7 @@ services:
       # - "${BIND_HOST:-127.0.0.1}:${RECORDER_VNC_HOST_PORT:-6080}:${RECORDER_VNC_PORT:-6080}"
 
   frontend:
+    image: ${FRONTEND_IMAGE:-prism-frontend:latest}
     build:
       context: ./frontend
       args:
@@ -259,6 +269,7 @@ services:
   # worker 连 master 走 compose 网络服务名（backend:5557），端口不映射到宿主机。
   # PERF_ENGINE=local（默认）时这个服务起了也闲置——不收配置就不施压。
   perf-worker:
+    image: ${BACKEND_IMAGE:-prism-backend:latest}
     build:
       context: ./backend
       args:

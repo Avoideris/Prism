@@ -259,7 +259,7 @@ def test_list_endpoint_default_limit_equals_retention():
     from app.api.v1.notifications import list_notifications
 
     default = inspect.signature(list_notifications).parameters["limit"].default
-    assert default.default == inbox.RETENTION_PER_USER
+    assert default == inbox.RETENTION_PER_USER
 
 
 async def test_enforce_retention_trims_legacy_backlog(maker, users, monkeypatch):

@@ -114,9 +114,29 @@ def test_own_key_can_probe_anywhere():
 
 
 def test_no_key_anywhere_still_reports_missing_key():
+    """requires_key=True 的供应商（及未登记名，默认 True）空 Key 仍拒。"""
     with pytest.raises(BadRequestError):
-        _probe(LLMRemoteProbeIn(base_url="https://api.x.com/v1"))
+        _probe(LLMRemoteProbeIn(base_url="https://api.x.com/v1", provider="openai"))
 
+
+def test_unknown_provider_defaults_to_requiring_key():
+    with pytest.raises(BadRequestError):
+        _probe(LLMRemoteProbeIn(base_url="https://api.x.com/v1", provider="not-a-preset"))
+
+
+@pytest.mark.parametrize("provider", ["ollama", "custom", "ccswitch_proxy"])
+def test_requires_key_false_allows_empty_probe_key(provider: str):
+    base_url, api_key, got, _ = _probe(
+        LLMRemoteProbeIn(base_url="http://127.0.0.1:11434/v1", provider=provider)
+    )
+    assert api_key == ""
+    assert got == provider
+
+
+def test_empty_key_omits_auth_headers():
+    headers = _remote_probe_headers("ollama", "", "Prism/1.0")
+    assert "Authorization" not in headers
+    assert "x-api-key" not in headers
 
 # ==================== 跳转不跨源 ====================
 def _run_probe_with_redirect(location: str, key_header: str = "x-api-key"):
@@ -229,3 +249,79 @@ def test_public_endpoint_still_honors_env_proxy(monkeypatch):
     """公网供应商仍要走用户配置的代理——国内环境很多人靠它才连得上。"""
     captured = _capture_client_kwargs("https://api.openai.com/v1/models", monkeypatch)
     assert captured["trust_env"] is True
+
+
+def _html_then_json_client(monkeypatch):
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.path == "/models":
+            return httpx.Response(
+                200,
+                text="<!DOCTYPE html><html><body>home</body></html>",
+                headers={"content-type": "text/html"},
+            )
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "glm-5"}]})
+        return httpx.Response(404)
+
+    real = httpx.AsyncClient
+
+    class Spy(real):
+        def __init__(self, *args, **kwargs):
+            super().__init__(
+                *args,
+                **{**kwargs, "transport": httpx.MockTransport(handler)},
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", Spy)
+    return seen
+
+
+def test_html_homepage_continues_to_v1_models(monkeypatch):
+    """网关 /models 回 HTML 首页时不能打断，继续试 /v1/models。"""
+    seen = _html_then_json_client(monkeypatch)
+    url, payload = asyncio.run(
+        _get_first_remote_json(
+            ["https://gw.example.com/models", "https://gw.example.com/v1/models"],
+            {},
+        )
+    )
+    assert seen == [
+        "https://gw.example.com/models",
+        "https://gw.example.com/v1/models",
+    ]
+    assert url == "https://gw.example.com/v1/models"
+    assert payload == {"data": [{"id": "glm-5"}]}
+
+
+def test_all_html_endpoints_report_non_json(monkeypatch):
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>no json</html>")
+
+    real = httpx.AsyncClient
+
+    class Spy(real):
+        def __init__(self, *args, **kwargs):
+            super().__init__(
+                *args,
+                **{**kwargs, "transport": httpx.MockTransport(handler)},
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", Spy)
+    with pytest.raises(BadRequestError) as exc:
+        asyncio.run(_get_first_remote_json(["https://gw.example.com/models"], {}))
+    assert "未返回 JSON" in str(exc.value)
+
+
+def test_create_schema_allows_empty_api_key():
+    from app.api.v1.ai.llm_configs import LLMConfigCreateIn
+
+    data = LLMConfigCreateIn(
+        name="local",
+        provider="ollama",
+        model="qwen2.5:7b",
+        base_url="http://localhost:11434/v1",
+    )
+    assert data.api_key == ""

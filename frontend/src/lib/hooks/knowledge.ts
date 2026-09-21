@@ -42,6 +42,16 @@ export interface KBDocumentItem {
   created_at: string | null;
 }
 
+export interface KBDocumentContent {
+  id: number;
+  kb_id: number;
+  filename: string;
+  status: string;
+  chunk_count: number;
+  content: string;
+  source: "file" | "chunks" | "empty";
+}
+
 export interface KBSearchHit {
   chunk_id: number;
   doc_id: number;
@@ -160,6 +170,39 @@ export async function deleteKBDocument(kbId: number, docId: number) {
   await api.delete(`/knowledge/documents/${docId}`);
   await mutate(`/knowledge/bases/${kbId}/documents`);
   await mutate("/knowledge/bases");
+}
+
+
+export async function getKBDocument(kbId: number, docId: number) {
+  const res = (await api.get(`/knowledge/bases/${kbId}/documents/${docId}`)) as {
+    code: number;
+    data: KBDocumentContent;
+  };
+  return res.data;
+}
+
+
+export async function updateKBDocument(
+  kbId: number,
+  docId: number,
+  data: { content: string; filename?: string }
+) {
+  const res = (await api.patch(`/knowledge/bases/${kbId}/documents/${docId}`, data)) as {
+    code: number;
+    data: {
+      id: number;
+      kb_id: number;
+      filename: string;
+      status: string;
+      chunk_count: number;
+      provider?: string;
+      dim?: number | null;
+      index?: KBIndexHealth | null;
+    };
+  };
+  await mutate(`/knowledge/bases/${kbId}/documents`);
+  await mutate("/knowledge/bases");
+  return res.data;
 }
 
 export type KBSearchMode = "hybrid" | "semantic" | "fulltext";

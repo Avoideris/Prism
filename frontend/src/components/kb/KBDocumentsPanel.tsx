@@ -1,15 +1,21 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { Upload, Trash2, Loader2, FileText } from "lucide-react";
-import { Button, Card, EmptyState } from "@/components/ui";
+import { Eye, Pencil, Upload, Trash2, Loader2, FileText } from "lucide-react";
+import { Button, Card, EmptyState, Modal, Textarea } from "@/components/ui";
 import { apiErrorMessage } from "@/lib/api";
-import { useKBDocuments, uploadKBDocument, deleteKBDocument } from "@/lib/hooks";
+import {
+  useKBDocuments,
+  uploadKBDocument,
+  deleteKBDocument,
+  getKBDocument,
+  updateKBDocument,
+} from "@/lib/hooks";
 
-/** 知识库文档管理面板：上传 / 列出 / 删除 文档。
-
- * 选中某知识库后渲染。后端 knowledge.py 上传→向量化链路与本面板的三个 hook 已就绪，
- * 此前无前端入口，导致知识库无内容可检索——本组件闭合该环。
+/** 知识库文档管理面板：上传 / 列出 / 查看 / 编辑 / 删除。
+ *
+ * 选中某知识库后渲染。查看走 GET 文档正文（磁盘原文优先，否则按切片拼接），
+ * 编辑走 PATCH 重切并重向量化。PDF/DOCX 不会被纯文本覆盖。
  *
  * 上传返回里的 `notes` 必须显示（`[data-kb-parse-note]`）：那是后端唯一一次说
  * "这份 PDF/DOCX 没有解析库、按 UTF-8 直读了（可能乱码）"的机会。丢掉它，文档行
@@ -19,9 +25,15 @@ export function KBDocumentsPanel({ kbId }: { kbId: number }) {
   const { data: docs, isLoading } = useKBDocuments(kbId);
   const fileRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
-  // 上一次上传的解析降级提示（后端 `notes`）。常驻一条而不是弹 alert：
-  // alert 关掉就没了下文，而"这份文档是降级提取的"恰恰是之后检索结果不对时要回看的那句话。
   const [parseNote, setParseNote] = useState<string | null>(null);
+  const [open, setOpen] = useState(false);
+  const [mode, setMode] = useState<"view" | "edit">("view");
+  const [docId, setDocId] = useState<number | null>(null);
+  const [filename, setFilename] = useState("");
+  const [content, setContent] = useState("");
+  const [source, setSource] = useState<string>("");
+  const [loadingDoc, setLoadingDoc] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   async function handleUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -30,10 +42,8 @@ export function KBDocumentsPanel({ kbId }: { kbId: number }) {
     setParseNote(null);
     try {
       const res = await uploadKBDocument(kbId, file);
-      // notes 只在降级时有值（PDF/DOCX 没装解析库 → UTF-8 直读）。正常解析时为空，不显示任何东西。
       if (res.notes) setParseNote(`${file.name}：${res.notes}`);
     } catch (err) {
-      // 向量化失败时后端会带上真实原因（配置停用 / 远端 500 / 缺 key），必须原样弹出来
       alert("上传失败：" + apiErrorMessage(err, "未知错误"));
     } finally {
       setUploading(false);
@@ -41,13 +51,52 @@ export function KBDocumentsPanel({ kbId }: { kbId: number }) {
     }
   }
 
-  async function handleDelete(docId: number, name: string) {
+  async function handleDelete(id: number, name: string) {
     if (!confirm(`删除文档「${name}」及其切片？`)) return;
     try {
-      await deleteKBDocument(kbId, docId);
+      await deleteKBDocument(kbId, id);
       setParseNote(null);
     } catch {
       alert("删除失败");
+    }
+  }
+
+  async function openDoc(id: number, nextMode: "view" | "edit") {
+    setDocId(id);
+    setMode(nextMode);
+    setOpen(true);
+    setLoadingDoc(true);
+    setContent("");
+    setFilename("");
+    setSource("");
+    try {
+      const data = await getKBDocument(kbId, id);
+      setFilename(data.filename);
+      setContent(data.content ?? "");
+      setSource(data.source);
+    } catch (err) {
+      setOpen(false);
+      alert("打开文档失败：" + apiErrorMessage(err, "未知错误"));
+    } finally {
+      setLoadingDoc(false);
+    }
+  }
+
+  async function handleSave() {
+    if (docId == null) return;
+    const text = content.trim();
+    if (!text) {
+      alert("文档内容不能为空");
+      return;
+    }
+    setSaving(true);
+    try {
+      await updateKBDocument(kbId, docId, { content: text });
+      setOpen(false);
+    } catch (err) {
+      alert("保存失败：" + apiErrorMessage(err, "未知错误"));
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -107,17 +156,92 @@ export function KBDocumentsPanel({ kbId }: { kbId: number }) {
                   {d.status === "done" ? "已向量化" : d.status === "failed" ? "失败" : d.status === "pending" ? "处理中" : d.status}
                 </span>
               </div>
-              <button
-                onClick={() => handleDelete(d.id, d.filename)}
-                className="shrink-0 text-faint-foreground transition-colors hover:text-destructive"
-                aria-label="删除"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openDoc(d.id, "view")}
+                  className="text-faint-foreground transition-colors hover:text-foreground"
+                  aria-label="查看"
+                  title="查看"
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openDoc(d.id, "edit")}
+                  className="text-faint-foreground transition-colors hover:text-foreground"
+                  aria-label="编辑"
+                  title="编辑"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDelete(d.id, d.filename)}
+                  className="text-faint-foreground transition-colors hover:text-destructive"
+                  aria-label="删除"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
           ))}
         </div>
       )}
+
+      <Modal
+        open={open}
+        onClose={() => !saving && setOpen(false)}
+        title={mode === "edit" ? `编辑文档：${filename || "…"}` : `查看文档：${filename || "…"}`}
+        width="max-w-2xl"
+        footer={
+          <>
+            {mode === "view" ? (
+              <>
+                <Button variant="default" onClick={() => setOpen(false)}>
+                  关闭
+                </Button>
+                <Button onClick={() => setMode("edit")} disabled={loadingDoc}>
+                  编辑
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button variant="default" onClick={() => setOpen(false)} disabled={saving}>
+                  取消
+                </Button>
+                <Button onClick={handleSave} disabled={saving || loadingDoc || !content.trim()}>
+                  {saving ? "保存中…" : "保存"}
+                </Button>
+              </>
+            )}
+          </>
+        }
+      >
+        {loadingDoc ? (
+          <div className="py-8 text-center text-small text-muted-foreground">
+            <Loader2 className="mr-2 inline h-4 w-4 animate-spin" /> 加载正文…
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {source === "chunks" ? (
+              <p className="text-caption text-faint-foreground">
+                磁盘原文不可用，已按切片顺序拼接（相邻切片可能有重叠）。
+              </p>
+            ) : source === "empty" ? (
+              <p className="text-caption text-warning">没有可显示的正文。</p>
+            ) : null}
+            <Textarea
+              className="min-h-[280px] w-full font-mono text-small"
+              rows={14}
+              value={content}
+              readOnly={mode === "view"}
+              onChange={(e) => setContent(e.target.value)}
+              placeholder="文档正文"
+            />
+          </div>
+        )}
+      </Modal>
     </Card>
   );
 }

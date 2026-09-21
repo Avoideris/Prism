@@ -509,24 +509,76 @@ def _raise_for_upstream(
     )
 
 
-async def _call_llm(
-    cfg: LLMConfig, messages: list[dict], diag: dict | None = None
-) -> str:
-    """调用 LLM（非流式）。按预设的 protocol 分流：
+_ANTHROPIC_DEFAULT_MAX_TOKENS = 2048
 
-    - protocol=openai：走 `/chat/completions`（OpenAI / DeepSeek / 通义 / Kimi / GLM /
-      豆包 / 硅基流动 / OpenRouter / Ollama / 任意兼容网关，均共用这一分支）。
-    - protocol=anthropic：走 Anthropic Messages API `/v1/messages`
-      （system 单独传，max_tokens 必填）。
 
-    需要 key 的供应商未配置 api_key 时返回本地降级回复，保证功能可用不报错。
+def _resolve_max_tokens(cfg: LLMConfig) -> int | None:
+    """配置上的单轮生成上限。
 
-    调用真的成功时把上游 `usage` 记进 `diag`（§1.12c）；上游没给就只记
-    `usage_note`，**不按字数估算**（见 `_normalize_usage`）。
+    None = 未配置。Anthropic 必填，调用方用 `_ANTHROPIC_DEFAULT_MAX_TOKENS`；
+    OpenAI 兼容路径不传该字段，沿用网关默认。非法值当未配置，避免把脏数据发给上游。
     """
-    if not cfg or (_requires_key(cfg) and not has_api_key(cfg.api_key)):
-        return _fallback_text(messages)
+    raw = getattr(cfg, "max_tokens", None)
+    if not isinstance(raw, int) or isinstance(raw, bool) or raw < 1:
+        return None
+    return raw
 
+_CONTINUE_MAX_ROUNDS = 16
+_CONTINUE_PROMPT = "请从断点处原样续写，不要重复已输出内容，不要加前言。"
+
+
+def _hit_output_limit(reason: object) -> bool:
+    """这一轮是不是因为输出上限被截断（还可以续写）。"""
+    if not isinstance(reason, str):
+        return False
+    return reason.lower() in {"length", "max_tokens"}
+
+
+def _add_token_counts(a: int | None, b: int | None) -> int | None:
+    if a is None and b is None:
+        return None
+    return (a or 0) + (b or 0)
+
+
+def _snapshot_usage(diag: dict | None) -> dict | None:
+    raw = diag.get("usage") if diag else None
+    return dict(raw) if isinstance(raw, dict) else None
+
+
+def _merge_round_usage(diag: dict | None, previous: dict | None) -> None:
+    """把本轮 usage 叠到此前各轮上。单轮 previous 为空时保持本轮原样。"""
+    if diag is None or not previous:
+        return
+    current = diag.get("usage") if isinstance(diag.get("usage"), dict) else None
+    if not current:
+        diag["usage"] = previous
+        diag.pop("usage_note", None)
+        return
+    diag["usage"] = {
+        "prompt_tokens": _add_token_counts(
+            previous.get("prompt_tokens"), current.get("prompt_tokens")
+        ),
+        "completion_tokens": _add_token_counts(
+            previous.get("completion_tokens"), current.get("completion_tokens")
+        ),
+        "total_tokens": _add_token_counts(
+            previous.get("total_tokens"), current.get("total_tokens")
+        ),
+    }
+    diag.pop("usage_note", None)
+
+
+def _continuation_messages(messages: list[dict], partial: str) -> list[dict]:
+    return [
+        *messages,
+        {"role": "assistant", "content": partial},
+        {"role": "user", "content": _CONTINUE_PROMPT},
+    ]
+
+async def _call_llm_once(
+    cfg: LLMConfig, messages: list[dict], diag: dict | None = None
+) -> tuple[str, bool]:
+    """单轮非流式调用。返回 (正文, 是否因输出上限被截断)。"""
     protocol = _preset(cfg).get("protocol", "openai")
 
     try:
@@ -539,7 +591,7 @@ async def _call_llm(
             headers = _anthropic_headers(cfg)
             body = {
                 "model": cfg.model,
-                "max_tokens": 2048,
+                "max_tokens": _resolve_max_tokens(cfg) or _ANTHROPIC_DEFAULT_MAX_TOKENS,
                 "system": "\n\n".join(system_parts) if system_parts else None,
                 "messages": [
                     {"role": m["role"], "content": m["content"]} for m in user_msgs
@@ -555,17 +607,20 @@ async def _call_llm(
                 _raise_for_upstream(resp, url)
                 data = resp.json()
                 _record_usage(diag, data.get("usage"), USAGE_NOTE_SILENT)
-                # Anthropic 返回 {"content": [{"type":"text","text": "..."}]}
-                return "".join(
+                text = "".join(
                     blk.get("text", "")
                     for blk in data.get("content", [])
                     if blk.get("type") == "text"
                 )
+                return text, _hit_output_limit(data.get("stop_reason"))
         else:
             # OpenAI 兼容协议
             base = _resolve_base_url(cfg, "https://api.openai.com/v1")
             url = f"{base}/chat/completions"
             body = {"model": cfg.model, "messages": messages, "stream": False}
+            openai_max = _resolve_max_tokens(cfg)
+            if openai_max is not None:
+                body["max_tokens"] = openai_max
             async with httpx.AsyncClient(
                 timeout=_LLM_TIMEOUT, trust_env=trust_env_for(base)
             ) as client:
@@ -573,13 +628,57 @@ async def _call_llm(
                 _raise_for_upstream(resp, url)
                 data = resp.json()
                 _record_usage(diag, data.get("usage"), USAGE_NOTE_SILENT)
-                return data["choices"][0]["message"]["content"]
+                choice = (data.get("choices") or [{}])[0]
+                text = ((choice.get("message") or {}).get("content")) or ""
+                return text, _hit_output_limit(choice.get("finish_reason"))
     except _UpstreamHTTPError as exc:
         # 自家异常：消息本身已是完整可读原因，不要再套一层类名
-        return f"【模型调用失败】{exc}"
+        return f"【模型调用失败】{exc}", False
     except Exception as exc:  # noqa: BLE001
-        return f"【模型调用失败】{type(exc).__name__}: {exc}"
+        return f"【模型调用失败】{type(exc).__name__}: {exc}", False
 
+
+async def _call_llm(
+    cfg: LLMConfig, messages: list[dict], diag: dict | None = None
+) -> str:
+    """调用 LLM（非流式）。按预设的 protocol 分流：
+
+    - protocol=openai：走 `/chat/completions`（OpenAI / DeepSeek / 通义 / Kimi / GLM /
+      豆包 / 硅基流动 / OpenRouter / Ollama / 任意兼容网关，均共用这一分支）。
+    - protocol=anthropic：走 Anthropic Messages API `/v1/messages`
+      （system 单独传，max_tokens 必填）。
+
+    需要 key 的供应商未配置 api_key 时返回本地降级回复，保证功能可用不报错。
+
+    调用真的成功时把上游 `usage` 记进 `diag`（§1.12c）；上游没给就只记
+    `usage_note`，**不按字数估算**（见 `_normalize_usage`）。
+
+    单轮因输出上限被截断时自动续写（OpenAI `finish_reason=length` /
+    Anthropic `stop_reason=max_tokens`），上限 `_CONTINUE_MAX_ROUNDS` 轮。
+    未配置的 Anthropic max_tokens 仍是 2048，不在这里抬高。
+    """
+    if not cfg or (_requires_key(cfg) and not has_api_key(cfg.api_key)):
+        return _fallback_text(messages)
+
+    collected: list[str] = []
+    current = messages
+    accumulated_usage: dict | None = None
+    for round_i in range(_CONTINUE_MAX_ROUNDS):
+        if round_i and diag is not None:
+            diag.pop("usage", None)
+            diag.pop("usage_note", None)
+        text, truncated = await _call_llm_once(cfg, current, diag)
+        _merge_round_usage(diag, accumulated_usage)
+        accumulated_usage = _snapshot_usage(diag)
+        if text.startswith("【模型调用失败】") or text.startswith("【本地降级模式】"):
+            if not collected:
+                return text
+            return "".join(collected) + "\n" + text
+        collected.append(text)
+        if not truncated or not text:
+            break
+        current = _continuation_messages(messages, "".join(collected))
+    return "".join(collected)
 
 def _rejects_stream_options(exc: _UpstreamHTTPError) -> bool:
     """上游是不是"不认 `stream_options`"才 400 的。
@@ -591,7 +690,12 @@ def _rejects_stream_options(exc: _UpstreamHTTPError) -> bool:
     return exc.status_code == 400 and "stream_options" in str(exc)
 
 
-async def _stream_anthropic(cfg: LLMConfig, messages: list[dict], diag: dict | None):
+async def _stream_anthropic(
+    cfg: LLMConfig,
+    messages: list[dict],
+    diag: dict | None,
+    round_state: dict | None = None,
+):
     """Anthropic Messages API 的流式取块（含 usage 采集）。
 
     Anthropic 不像 OpenAI 那样在收尾给一个 usage 块，而是**分两处**报：
@@ -601,6 +705,8 @@ async def _stream_anthropic(cfg: LLMConfig, messages: list[dict], diag: dict | N
 
     所以这里把两半攒到最后一次性 `_record_usage`：中途记的话 `completion_tokens`
     会是"到目前为止"，比不记更容易被误读成总量。
+
+    `stop_reason` 记进 `round_state["truncated"]`，供外层决定要不要续写。
     """
     system_parts = [m["content"] for m in messages if m.get("role") == "system"]
     user_msgs = [m for m in messages if m.get("role") in ("user", "assistant")]
@@ -609,7 +715,7 @@ async def _stream_anthropic(cfg: LLMConfig, messages: list[dict], diag: dict | N
     headers = _anthropic_headers(cfg)
     body = {
         "model": cfg.model,
-        "max_tokens": 2048,
+        "max_tokens": _resolve_max_tokens(cfg) or _ANTHROPIC_DEFAULT_MAX_TOKENS,
         "stream": True,
         "system": "\n\n".join(system_parts) if system_parts else None,
         "messages": [
@@ -621,7 +727,7 @@ async def _stream_anthropic(cfg: LLMConfig, messages: list[dict], diag: dict | N
 
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
-
+    stop_reason: str | None = None
     async with httpx.AsyncClient(
         timeout=_LLM_TIMEOUT, trust_env=trust_env_for(base)
     ) as client:
@@ -647,10 +753,25 @@ async def _stream_anthropic(cfg: LLMConfig, messages: list[dict], diag: dict | N
                             "input_tokens"
                         )
                     )
+                    start_reason = (evt.get("message") or {}).get("stop_reason")
+                    if isinstance(start_reason, str) and start_reason:
+                        stop_reason = start_reason
                 elif etype == "message_delta":
                     reported = _as_token((evt.get("usage") or {}).get("output_tokens"))
                     if reported is not None:
                         completion_tokens = reported
+                    delta = evt.get("delta") or {}
+                    reason = delta.get("stop_reason") or evt.get("stop_reason")
+                    if isinstance(reason, str) and reason:
+                        stop_reason = reason
+                elif etype in ("message", "message_stop"):
+                    reason = (
+                        evt.get("stop_reason")
+                        or (evt.get("message") or {}).get("stop_reason")
+                        or (evt.get("delta") or {}).get("stop_reason")
+                    )
+                    if isinstance(reason, str) and reason:
+                        stop_reason = reason
                 elif etype == "content_block_delta":
                     delta = evt.get("delta", {})
                     if delta.get("type") == "text_delta":
@@ -661,9 +782,16 @@ async def _stream_anthropic(cfg: LLMConfig, messages: list[dict], diag: dict | N
         {"input_tokens": prompt_tokens, "output_tokens": completion_tokens},
         USAGE_NOTE_SILENT,
     )
+    if round_state is not None:
+        round_state["truncated"] = _hit_output_limit(stop_reason)
 
 
-async def _stream_openai(cfg: LLMConfig, messages: list[dict], diag: dict | None):
+async def _stream_openai(
+    cfg: LLMConfig,
+    messages: list[dict],
+    diag: dict | None,
+    round_state: dict | None = None,
+):
     """OpenAI 兼容协议的流式取块（含 usage 采集与**降级重发**）。
 
     usage 要**额外索要**：默认的流式响应里根本没有 `usage` 字段，必须带
@@ -679,15 +807,22 @@ async def _stream_openai(cfg: LLMConfig, messages: list[dict], diag: dict | None
     重发是安全的：400 发生在响应头阶段，**早于任何正文**，此刻一个 chunk 都还没
     yield 出去。`yielded` 那道闸就是保这个前提的——已经吐过字的流不许重发，
     否则用户会看到重复内容。
+
+    `finish_reason` 记进 `round_state["truncated"]`，供外层决定要不要续写。
     """
     base = _resolve_base_url(cfg, "https://api.openai.com/v1")
     url = f"{base}/chat/completions"
 
     yielded = False
+    finish_reason: str | None = None
     for include_usage in (True, False):
         body = {"model": cfg.model, "messages": messages, "stream": True}
+        openai_max = _resolve_max_tokens(cfg)
+        if openai_max is not None:
+            body["max_tokens"] = openai_max
         if include_usage:
             body["stream_options"] = {"include_usage": True}
+        finish_reason = None
         try:
             async with httpx.AsyncClient(
                 timeout=_LLM_TIMEOUT, trust_env=trust_env_for(base)
@@ -714,8 +849,13 @@ async def _stream_openai(cfg: LLMConfig, messages: list[dict], diag: dict | None
                             _record_usage(diag, evt.get("usage"), USAGE_NOTE_SILENT)
                         choices = evt.get("choices") or []
                         if choices:
-                            delta = choices[0].get("delta", {})
-                            piece = delta.get("content")
+                            choice = choices[0]
+                            reason = choice.get("finish_reason") or (
+                                (choice.get("delta") or {}).get("finish_reason")
+                            )
+                            if isinstance(reason, str) and reason:
+                                finish_reason = reason
+                            piece = (choice.get("delta") or {}).get("content")
                             if piece:
                                 yielded = True
                                 yield piece
@@ -728,6 +868,8 @@ async def _stream_openai(cfg: LLMConfig, messages: list[dict], diag: dict | None
             diag["usage_note"] = (
                 USAGE_NOTE_STREAM_UNSUPPORTED if not include_usage else USAGE_NOTE_SILENT
             )
+        if round_state is not None:
+            round_state["truncated"] = _hit_output_limit(finish_reason)
         return
 
 
@@ -746,6 +888,9 @@ async def _call_llm_stream(
 
     两个协议的取块细节（含 usage 采集）已各自拆到 `_stream_anthropic` /
     `_stream_openai`：它们的分支差别不只是字段名，重发策略也只有 openai 那条路需要。
+
+    单轮因输出上限被截断时自动续写，上限 `_CONTINUE_MAX_ROUNDS` 轮。
+    未配置的 Anthropic max_tokens 仍是 2048，不在这里抬高。
     """
     if not cfg or (_requires_key(cfg) and not has_api_key(cfg.api_key)):
         for piece in _split_for_stream(_fallback_text(messages)):
@@ -753,14 +898,31 @@ async def _call_llm_stream(
         return
 
     protocol = _preset(cfg).get("protocol", "openai")
+    stream_fn = _stream_anthropic if protocol == "anthropic" else _stream_openai
+    collected: list[str] = []
+    current = messages
+    accumulated_usage: dict | None = None
 
     try:
-        if protocol == "anthropic":
-            async for piece in _stream_anthropic(cfg, messages, diag):
-                yield piece
-        else:
-            async for piece in _stream_openai(cfg, messages, diag):
-                yield piece
+        for round_i in range(_CONTINUE_MAX_ROUNDS):
+            if round_i and diag is not None:
+                diag.pop("usage", None)
+                diag.pop("usage_note", None)
+            round_state: dict = {"truncated": False}
+            round_text: list[str] = []
+            async for piece in stream_fn(cfg, current, diag, round_state):
+                if piece:
+                    round_text.append(piece)
+                    yield piece
+            _merge_round_usage(diag, accumulated_usage)
+            accumulated_usage = _snapshot_usage(diag)
+            text = "".join(round_text)
+            if text.startswith("【模型调用失败】") or text.startswith("【本地降级模式】"):
+                return
+            collected.append(text)
+            if not round_state.get("truncated") or not text:
+                return
+            current = _continuation_messages(messages, "".join(collected))
     except _UpstreamHTTPError as exc:
         yield f"\n【模型调用失败】{exc}"
     except Exception as exc:  # noqa: BLE001

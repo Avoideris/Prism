@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.v1.skills.artifacts import get_artifact
 from app.api.v1.skills.market import export_reply_endpoint
+from app.api.v1.skills.market import export_preview_endpoint
+from app.core.exceptions import NotFoundError
 from app.database import Base
 from app.models.ai import ChatMessage, ChatSession, Skill
 from app.models.system import User
@@ -35,6 +38,10 @@ REPLY_MD = """# 用例清单
 |---|---|
 | 登录 | 1. 打开<br>2. 输入 |
 """
+
+# 两条助手消息：旧的是续写拼进同一 ChatMessage 的全文，新的是之后又聊的一轮。
+FULL_CONTINUATION_200 = "# 完整续写\n\n| 用例 | 步骤 |\n|---|---|\n| TC-旧 | 100+100=200 |"
+LATEST_ONLY_100 = "# 最新短回复\n\n| 用例 | 步骤 |\n|---|---|\n| TC-新 | 只导最新会拿到这段 |"
 
 
 @pytest_asyncio.fixture
@@ -80,14 +87,27 @@ async def env(db, tmp_path, monkeypatch):
     await db.flush()
     return {"user": user, "skill": skill, "session": session}
 
+@pytest_asyncio.fixture
+async def two_replies(env, db):
+    """同一会话再落两条助手消息：旧全文 + 新短回复。"""
+    older = ChatMessage(
+        session_id=env["session"].id, role="assistant", content=FULL_CONTINUATION_200
+    )
+    newer = ChatMessage(
+        session_id=env["session"].id, role="assistant", content=LATEST_ONLY_100
+    )
+    db.add_all([older, newer])
+    await db.flush()
+    return {"older": older, "newer": newer}
+
 
 class _Payload:
-    """端点形参是 pydantic 模型，这里只需要它的两个字段。"""
+    """端点形参是 pydantic 模型；可选 message_id 钉死要导出的那条助手回复。"""
 
-    def __init__(self, session_id: int, formats: list[str]):
+    def __init__(self, session_id: int, formats: list[str], message_id: int | None = None):
         self.session_id = session_id
         self.formats = formats
-
+        self.message_id = message_id
 
 # --------------------------------------------------------------------------
 # 服务层：id 必须落定
@@ -188,3 +208,136 @@ async def test_partial_failure_keeps_http_200_and_reports_why(db, env, monkeypat
     assert res["data"]["errors"], "失败原因不能被吞掉"
     # 文案取后端原句，不在前端改写
     assert "未找到微软雅黑" in "；".join(res["data"]["errors"])
+
+
+# --------------------------------------------------------------------------
+# 端点：可选 message_id 钉死助手回复（无 id 仍走 latest）
+# --------------------------------------------------------------------------
+
+
+async def _capture_export_reply(monkeypatch):
+    """拦截落库导出，只记下端点取出的回复正文。"""
+    captured: dict[str, str] = {}
+
+    async def _fake(db, skill_id, reply, session_id, duration_ms=0, formats=None):
+        captured["reply"] = reply
+        return [], []
+
+    monkeypatch.setattr("app.api.v1.skills.market.export_session_reply", _fake)
+    return captured
+
+
+async def _capture_preview_reply(monkeypatch):
+    """拦截试转换，只记下端点取出的回复正文。"""
+    captured: dict[str, str] = {}
+
+    def _fake(reply, formats, title="导出预览"):
+        captured["reply"] = reply
+        return [], []
+
+    monkeypatch.setattr("app.services.skill_export.export_reply", _fake)
+    return captured
+
+
+async def test_message_id_pins_older_assistant_reply(db, env, two_replies, monkeypatch):
+    """带 message_id 必须导那条旧的全文，不能滑到之后又聊的最新一条。"""
+    captured = await _capture_export_reply(monkeypatch)
+    res = await export_reply_endpoint(
+        env["skill"].id,
+        _Payload(env["session"].id, ["xlsx"], message_id=two_replies["older"].id),
+        current=env["user"],
+        db=db,
+    )
+    assert res["code"] == 200
+    assert captured["reply"] == FULL_CONTINUATION_200
+
+
+async def test_omitted_message_id_uses_latest_assistant_reply(db, env, two_replies, monkeypatch):
+    """老调用方不传 message_id：仍取最新一条助手回复。"""
+    captured = await _capture_export_reply(monkeypatch)
+    res = await export_reply_endpoint(
+        env["skill"].id,
+        _Payload(env["session"].id, ["xlsx"]),
+        current=env["user"],
+        db=db,
+    )
+    assert res["code"] == 200
+    assert captured["reply"] == LATEST_ONLY_100
+
+
+async def test_preview_message_id_pins_older_assistant_reply(db, env, two_replies, monkeypatch):
+    captured = await _capture_preview_reply(monkeypatch)
+    res = await export_preview_endpoint(
+        env["skill"].id,
+        _Payload(env["session"].id, ["xlsx"], message_id=two_replies["older"].id),
+        current=env["user"],
+        db=db,
+    )
+    assert res["code"] == 200
+    assert captured["reply"] == FULL_CONTINUATION_200
+
+
+async def test_preview_omitted_message_id_uses_latest(db, env, two_replies, monkeypatch):
+    captured = await _capture_preview_reply(monkeypatch)
+    res = await export_preview_endpoint(
+        env["skill"].id,
+        _Payload(env["session"].id, ["xlsx"]),
+        current=env["user"],
+        db=db,
+    )
+    assert res["code"] == 200
+    assert captured["reply"] == LATEST_ONLY_100
+
+
+async def test_message_id_foreign_or_non_assistant_is_404(db, env, two_replies):
+    """钉死的消息必须属于该会话、role=assistant、会话归当前用户。"""
+    user_msg = await db.scalar(
+        select(ChatMessage).where(
+            ChatMessage.session_id == env["session"].id, ChatMessage.role == "user"
+        )
+    )
+    assert user_msg is not None
+
+    with pytest.raises(NotFoundError):
+        await export_reply_endpoint(
+            env["skill"].id,
+            _Payload(env["session"].id, ["xlsx"], message_id=user_msg.id),
+            current=env["user"],
+            db=db,
+        )
+
+    with pytest.raises(NotFoundError):
+        await export_reply_endpoint(
+            env["skill"].id,
+            _Payload(env["session"].id, ["xlsx"], message_id=9_999_999),
+            current=env["user"],
+            db=db,
+        )
+
+    other = User(username="other", email="o@example.com", hashed_password="x")
+    db.add(other)
+    await db.flush()
+    foreign = ChatSession(title="别人的会话", user_id=other.id)
+    db.add(foreign)
+    await db.flush()
+    foreign_msg = ChatMessage(
+        session_id=foreign.id, role="assistant", content=FULL_CONTINUATION_200
+    )
+    db.add(foreign_msg)
+    await db.flush()
+
+    with pytest.raises(NotFoundError):
+        await export_reply_endpoint(
+            env["skill"].id,
+            _Payload(foreign.id, ["xlsx"], message_id=foreign_msg.id),
+            current=env["user"],
+            db=db,
+        )
+
+    with pytest.raises(NotFoundError):
+        await export_reply_endpoint(
+            env["skill"].id,
+            _Payload(env["session"].id, ["xlsx"], message_id=foreign_msg.id),
+            current=env["user"],
+            db=db,
+        )

@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 import httpx
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.auth import require_permission
@@ -19,7 +19,7 @@ from app.models.ai import LLMConfig
 from app.models.system import User
 from app.services.ccswitch_import import SUPPORTED_APP_TYPES as _CCS_APP_TYPES, mask_key as _mask_key, parse_legacy_json as _parse_ccswitch_json, parse_rows as _parse_ccswitch_rows
 from app.services.llm_credentials import has_api_key, read_api_key, store_api_key
-from app.services.llm_presets import LLM_PROVIDER_PRESETS, PRESETS_BY_VALUE as _PRESETS_BY_VALUE
+from app.services.llm_presets import LLM_PROVIDER_PRESETS, PRESETS_BY_VALUE as _PRESETS_BY_VALUE, preset_for
 router = APIRouter()
 # ==================== 供应商预设 ====================
 # 预设数据与"取预设"的三个纯函数已下沉到 app/services/llm_presets.py：知识库向量化要按
@@ -132,11 +132,12 @@ class LLMConfigBaseIn(BaseModel):
     is_default: bool = False
     # 故障转移优先级：小的先试。老前端不传时保持 100，行为与加字段前一致。
     priority: int = 100
+    # 单轮生成上限。None = 未配置：Anthropic 调用层仍发 2048，OpenAI 兼容不传该字段。
+    max_tokens: int | None = Field(default=None, ge=1, le=200000)
 
 
 class LLMConfigCreateIn(LLMConfigBaseIn):
-    api_key: str
-
+    api_key: str = ""
 
 class LLMConfigUpdateIn(LLMConfigBaseIn):
     api_key: str | None = None
@@ -156,6 +157,7 @@ class LLMConfigOut(BaseModel):
     has_key: bool = False
     # 来源标记（"cc-switch" / None），列表页据此打标，也让"重复导入"看得见
     source: str | None = None
+    max_tokens: int | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -173,6 +175,7 @@ def _to_llm_out(c: LLMConfig) -> dict:
         "priority": c.priority if c.priority is not None else 100,
         "has_key": has_api_key(c.api_key),
         "source": c.source,
+        "max_tokens": c.max_tokens,
     }
 
 
@@ -245,17 +248,18 @@ async def _remote_probe_values(
     base_url = _validated_remote_base(data.base_url or (cfg.base_url if cfg else ""))
     requested_key = (data.api_key or "").strip()
     api_key = requested_key or read_api_key(cfg.api_key if cfg else "")
-    if not api_key:
+    provider = (data.provider or (cfg.provider if cfg else "custom")).strip().lower()
+    if not api_key and preset_for(provider).get("requires_key", True):
         raise BadRequestError("API Key 不能为空")
     # 复用库里已存的 Key 时，只允许探测这条配置自己的地址。
     # 已存 Key 从不回显（列表只给 has_key），但探测会把它塞进请求头发给调用方指定的
     # base_url——不锁同源，任何登录用户都能把别人存的 Key 探测到自己的收集端点上去。
     # 想换地址探测就自己带 Key：能提供 Key 的人本来就知道 Key，不构成泄露。
-    if not requested_key and not _same_remote_origin(base_url, cfg.base_url if cfg else ""):
+    # 没 Key 可复用时（requires_key=False 的本地网关）同源锁不适用。
+    if api_key and not requested_key and not _same_remote_origin(base_url, cfg.base_url if cfg else ""):
         raise BadRequestError(
             "使用已保存的 API Key 时只能探测该配置自身的 API 地址；换成其他地址请一并填写 API Key"
         )
-    provider = (data.provider or (cfg.provider if cfg else "custom")).strip().lower()
     user_agent = _clean_user_agent(
         data.user_agent or (cfg.user_agent if cfg else None)
     ) or "Prism/1.0"
@@ -264,6 +268,8 @@ async def _remote_probe_values(
 
 def _remote_probe_headers(provider: str, api_key: str, user_agent: str) -> dict:
     headers = {"Accept": "application/json", "User-Agent": user_agent}
+    if not api_key:
+        return headers
     protocol = _PRESETS_BY_VALUE.get(provider, {}).get("protocol", "openai")
     if protocol == "anthropic":
         headers["x-api-key"] = api_key
@@ -288,6 +294,8 @@ def _probe_header_variants(
     只会把同一个错误报两遍，反而更难读。
     """
     primary = _remote_probe_headers(provider, api_key, user_agent)
+    if not api_key:
+        return [("none", primary)]
     if "x-api-key" in primary:
         alt = {
             "Accept": "application/json",
@@ -368,8 +376,10 @@ async def _get_first_remote_json(
                 )
             try:
                 return url, response.json()
-            except ValueError as exc:
-                raise BadRequestError("远端接口未返回 JSON 数据") from exc
+            except ValueError:
+                # 网关根路径 /models 常是 HTML 首页（200），不能在这里打断；继续试 /v1/models。
+                failures.append(f"{url}: 未返回 JSON")
+                continue
     raise BadRequestError(
         "远端 API 未提供兼容接口" + (f"（{'；'.join(failures)}）" if failures else "")
     )
@@ -919,7 +929,7 @@ async def create_llm_config(
     db: AsyncSession = Depends(get_db),
 ):
     """新增大模型配置。设为默认时会取消其他默认项。"""
-    if not data.api_key.strip():
+    if not data.api_key.strip() and preset_for(data.provider).get("requires_key", True):
         raise BadRequestError("API Key 不能为空")
     if data.is_default:
         rows = await db.execute(select(LLMConfig).where(LLMConfig.is_default == 1))

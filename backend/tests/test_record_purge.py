@@ -21,7 +21,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models  # noqa: F401  注册全部模型，否则建表时 FK 找不到目标表
 from app.api.v1.execution import delete_record
-from app.core.pagination import PageParams
 from app.database import Base
 from app.models.execution import ExecutionRecord, ScheduleTask, TestReport
 from app.models.notification import CATEGORY_AI_CHAT, CATEGORY_EXECUTION, Notification
@@ -195,8 +194,19 @@ async def test_report_list_flags_orphans(db):
     前端要靠这个标记决定还画不画「打开报告」，所以不能让它自己拿
     /execution/records 比对 —— 两张表的分页边界不同（报告可能多于记录、
     也可能少），拿一页去比另一页必然把"老但仍在"的记录判成已删。
+
+    走 ASGITransport 的真 app（与 test_ai_usage_api 的 _app/_get 同模式）：
+    依赖注入、分页解析、`response_model` 序列化都被真实执行，端点签名怎么改
+    都由路由层接住；直接调端点函数的版本曾两次脆在**位置传参**上（实参错位
+    到 `Depends` / `None` 上，报错看不出是参数顺序问题）。
     """
-    from app.api.v1.reports import list_reports, report_filters
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from app.api.v1 import reports as reports_api
+    from app.api.v1.auth import get_current_user_dep
+    from app.core.exceptions import register_exception_handlers
+    from app.database import get_db
 
     alive = ExecutionRecord(project_id=1, target_id=1, name="alive", status="passed", logs="[]")
     db.add(alive)
@@ -210,20 +220,33 @@ async def test_report_list_flags_orphans(db):
     )
     await db.commit()
 
-    # 直接调端点函数（不经 FastAPI）：分页参数要显式给一个 `PageParams`。
-    #
-    # **除 `params` 外一律关键字传**：这个端点的过滤参数在 §1.12g 是内联的、
-    # §1.12h 抽成了 `Depends(report_filters)` 依赖 —— 按位置传会让实参错位到别的形参上
-    # （先是 `db` 落到 `Depends` 上 → `'Depends' object has no attribute 'scalar'`；
-    # 抽成依赖后又变成 `f=None` → `'NoneType' object is not subscriptable`）。
-    # 两种报错**都看不出是参数顺序问题**。
-    # 过滤条件是 `Depends(report_filters)`：**直接调端点函数时它不会被注入**
-    # （默认值就是那个 `Depends` 对象 → `'Depends' object is not subscriptable`），
-    # 所以要自己构造一个。
-    body = await list_reports(PageParams(page=1, page_size=50), f=report_filters(), db=db)
-    # 直接调时 `items` 里是 `ReportOut` **对象**（经 FastAPI 的 `response_model`
-    # 才会序列化成 dict），所以这里用属性访问而不是下标。
-    flags = {r.record_id: r.record_exists for r in body["items"]}
+    app = FastAPI()
+    register_exception_handlers(app)
+    # 与 main.py 一致：reports.router 挂在 /api/v1/execution 前缀下。
+    app.include_router(reports_api.router, prefix="/api/v1/execution")
+
+    async def _override_db():
+        yield db
+
+    class _Superuser:
+        is_superuser = True
+        roles: list = []
+
+    async def _override_user():
+        return _Superuser()
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_current_user_dep] = _override_user
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get(
+            "/api/v1/execution/reports", params={"page": 1, "page_size": 50}
+        )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    # 经 `response_model` 序列化后是 dict，用下标访问。
+    flags = {r["record_id"]: r["record_exists"] for r in body["items"]}
     assert flags == {alive.id: True, 9999: False}, flags
     assert body["total"] == 2
 

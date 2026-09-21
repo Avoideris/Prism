@@ -94,7 +94,7 @@ function MindNode({ node, depth, isRoot }: { node: XmindNode; depth: number; isR
         ) : (
           <span className="w-[18px]" />
         )}
-        <span className="whitespace-nowrap">{node.title || "（未命名）"}</span>
+        <span className="whitespace-pre-wrap">{node.title || "（未命名）"}</span>
         {hasChildren && (
           <span className="text-caption text-muted-foreground">{node.children.length}</span>
         )}

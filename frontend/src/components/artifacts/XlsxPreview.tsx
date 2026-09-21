@@ -68,7 +68,7 @@ export function XlsxPreview({ bytes, onDownload }: { bytes: Uint8Array; onDownlo
                 {row.map((cell, ci) => (
                   <td
                     key={ci}
-                    className="max-w-72 truncate border border-border px-3 py-1 text-foreground"
+                    className="max-w-72 whitespace-pre-wrap break-words align-top border border-border px-3 py-1 text-foreground"
                     title={cell}
                   >
                     {cell}

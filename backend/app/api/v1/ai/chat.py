@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 import time
 from pathlib import Path
 from fastapi import APIRouter, Depends
@@ -90,6 +91,23 @@ SKILL_ARTIFACT_INSTRUCTION = (
     "def test_ok(): assert True\n```\n"
     "围栏内的文件名不可含换行；content-type 可省略（默认纯文本）。"
 )
+
+
+_LARGE_LIST_RE = re.compile(r"(\d+)\s*条")
+_BATCH_HINT_THRESHOLD = 40
+_BATCH_HINT = (
+    "用户要求的条目数量较多。请按批次完整输出，每批约 20–40 条，"
+    "全部批次输出完之前不要收尾、不要写「未完待续」。"
+    "如果输出被截断，从断点直接续写，不要重复已给出的内容。"
+)
+
+
+def _large_list_instruction(content: str) -> str:
+    """用户要很多条时给模型一条分批提示；续写仍由 `_call_llm*` 在触顶时执行。"""
+    counts = [int(n) for n in _LARGE_LIST_RE.findall(content or "")]
+    if not counts or max(counts) < _BATCH_HINT_THRESHOLD:
+        return ""
+    return _BATCH_HINT
 
 
 def _extract_artifacts(reply: str) -> list[dict]:
@@ -475,6 +493,9 @@ async def _build_chat_messages(
         )
 
     system_prompt += context_note
+    batch_hint = _large_list_instruction(content)
+    if batch_hint:
+        system_prompt += f"\n\n{batch_hint}"
 
     messages = [{"role": "system", "content": system_prompt}]
     messages += [{"role": m.role, "content": m.content} for m in history]

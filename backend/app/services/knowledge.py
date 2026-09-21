@@ -21,7 +21,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import BadRequestError, NotFoundError
@@ -601,16 +601,156 @@ async def revectorize_kb(db: AsyncSession, kb_id: int) -> dict[str, Any]:
 
 def _reslice_document(doc: KBDocument) -> list[str]:
     """从磁盘原文重新解析并切片。文件不在了就返回空列表（不阻断整库重算）。"""
+    return chunk_text(_extract_document_text(doc))
+
+
+_TEXT_SUFFIXES = {
+    ".txt", ".md", ".markdown", ".csv", ".json", ".yml", ".yaml",
+    ".log", ".xml", ".html", ".htm",
+}
+
+
+def _extract_document_text(doc: KBDocument) -> str:
+    """从磁盘原文提取纯文本。文件不在或解析失败返回空串（不抛）。
+
+    解析器用 ``file_path`` 的后缀，不用展示名：编辑 PDF/DOCX 后 sidecar 是 ``.txt``，
+    ``filename`` 仍是原名，按展示名走 pypdf 会把 UTF-8 正文当二进制解。
+    """
     import os
 
     from app.services.docparser import extract_text
 
     if not doc.file_path or not os.path.isfile(doc.file_path):
-        return []
+        return ""
     try:
         with open(doc.file_path, "rb") as f:
             raw = f.read()
-        text, _ = extract_text(raw, doc.filename, None)
-    except Exception:  # noqa: BLE001  解析失败不该让整库重算失败
-        return []
-    return chunk_text(text)
+        parse_name = os.path.basename(doc.file_path) or doc.filename
+        text, _ = extract_text(raw, parse_name, None)
+    except Exception:  # noqa: BLE001  查看/重切都不该因单文件解析失败而整请求炸掉
+        return ""
+    return text or ""
+
+
+def _is_plain_text_filename(name: str) -> bool:
+    import os
+
+    ext = os.path.splitext(name or "")[1].lower()
+    if not ext:
+        return True
+    return ext in _TEXT_SUFFIXES
+
+
+async def _join_chunk_text(db: AsyncSession, doc_id: int) -> str:
+    rows = (
+        await db.execute(
+            select(KBChunk.content).where(KBChunk.doc_id == doc_id).order_by(KBChunk.seq)
+        )
+    ).scalars().all()
+    return "\n".join(c for c in rows if c)
+
+
+async def get_document_content(db: AsyncSession, doc_id: int) -> dict[str, Any]:
+    """查看文档正文：优先磁盘原文（无 overlap），没有文件再按 seq 拼接切片。"""
+    doc = await db.get(KBDocument, doc_id)
+    if not doc:
+        raise NotFoundError("文档不存在")
+    text = _extract_document_text(doc)
+    source = "file"
+    if not text.strip():
+        text = await _join_chunk_text(db, doc.id)
+        source = "chunks" if text.strip() else "empty"
+    return {
+        "id": doc.id,
+        "kb_id": doc.kb_id,
+        "filename": doc.filename,
+        "status": doc.status,
+        "chunk_count": doc.chunk_count,
+        "content": text,
+        "source": source,
+    }
+
+
+def _persist_edited_text(doc: KBDocument, text: str) -> None:
+    """把编辑后的纯文本落到磁盘，好让重新向量化还能从原文补回。
+
+    PDF/DOCX 不能 round-trip：覆盖会毁掉二进制。那些文件改写成同目录 sidecar `.txt`，
+    并把 `file_path` 指过去；列表上的 filename 仍显示原名。
+    """
+    import os
+
+    payload = text.encode("utf-8")
+    path = doc.file_path or ""
+    directory = os.path.dirname(path) if path else ""
+    if not directory:
+        from app.config import settings
+
+        directory = os.path.join(settings.UPLOAD_DIR, "kb", str(doc.kb_id))
+    os.makedirs(directory, exist_ok=True)
+    if path and os.path.isfile(path) and _is_plain_text_filename(os.path.basename(path)):
+        with open(path, "wb") as f:
+            f.write(payload)
+        return
+    sidecar = os.path.join(directory, f"doc_{doc.id}_edited.txt")
+    with open(sidecar, "wb") as f:
+        f.write(payload)
+    doc.file_path = sidecar
+
+
+async def update_document_content(
+    db: AsyncSession, doc_id: int, content: str
+) -> dict[str, Any]:
+    """用新正文重切并重向量化。先算完全部向量再换切片，失败不留半迁移。"""
+    doc = await db.get(KBDocument, doc_id)
+    if not doc:
+        raise NotFoundError("文档不存在")
+    text = (content or "").strip()
+    if not text:
+        raise BadRequestError("文档内容不能为空")
+    kb = await db.get(KnowledgeBase, doc.kb_id)
+    if not kb:
+        raise NotFoundError("知识库不存在")
+    try:
+        provider = await resolve_kb_provider(db, kb)
+    except EmbeddingError as exc:
+        raise BadRequestError(f"该知识库的向量化通道不可用：{exc}") from exc
+
+    chunks = chunk_text(text)
+    if not chunks:
+        raise BadRequestError("文档内容不能为空")
+    try:
+        vectors = embed_batch(provider, chunks)
+    except EmbeddingError as exc:
+        raise BadRequestError(f"向量化失败（原文未改）：{exc}") from exc
+
+    # 先落盘：写文件失败时切片还没动；向量已算完，换切片不会半迁移。
+    _persist_edited_text(doc, text)
+
+    await db.execute(delete(KBChunk).where(KBChunk.doc_id == doc.id))
+    dim = len(vectors[0]) if vectors else None
+    for seq, (chunk, vec) in enumerate(zip(chunks, vectors)):
+        db.add(
+            KBChunk(
+                kb_id=kb.id,
+                doc_id=doc.id,
+                seq=seq,
+                content=chunk,
+                embedding=json.dumps(vec),
+                embedding_model=provider.tag,
+                embedding_dim=dim,
+            )
+        )
+    doc.chunk_count = len(chunks)
+    doc.status = "done"
+    if dim and kb.embedding_dim != dim:
+        kb.embedding_dim = dim
+    await db.flush()
+    return {
+        "id": doc.id,
+        "kb_id": doc.kb_id,
+        "filename": doc.filename,
+        "status": doc.status,
+        "chunk_count": doc.chunk_count,
+        "provider": provider.label,
+        "dim": dim,
+    }

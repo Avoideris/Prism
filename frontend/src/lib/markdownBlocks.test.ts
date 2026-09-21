@@ -40,6 +40,13 @@ describe("cleanInline", () => {
     }
   });
 
+  it("把 </br>、带属性、转义形都还原成换行", () => {
+    expect(cleanInline("a</br>b")).toBe("a\nb");
+    expect(cleanInline('a<br class="x">b')).toBe("a\nb");
+    expect(cleanInline("a&lt;br&gt;b")).toBe("a\nb");
+    expect(cleanInline("x<br><br><br>y")).toBe("x\n\ny");
+  });
+
   it("<br> 先于行内标记处理", () => {
     // 差异面比想象中窄：`[^*]+` 本来就能跨换行匹配，所以 `**a<br>b**` 两种顺序同解。
     expect(cleanInline("**a<br>b**")).toBe("a\nb");

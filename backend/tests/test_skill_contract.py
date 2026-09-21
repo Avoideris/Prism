@@ -44,6 +44,10 @@ class _FakeDB:
     async def flush(self):
         return None
 
+
+
+    async def scalar(self, _stmt):
+        return None
     async def execute(self, _stmt):
         skills = self.skills
 
@@ -149,6 +153,36 @@ async def test_resolve_reports_hints_for_referenced_but_unmatched_skills(tmp_pat
 
     assert (await resolve_skill_run(db, [], "TC-0042")).skill is None
 
+
+
+@pytest.mark.asyncio
+async def test_export_only_skill_matches_any_nonempty_input(tmp_path, monkeypatch):
+    """纯导出契约（script=None）对非空输入即匹配；空名单仍不命中，所以弹框是技能门控。"""
+    root = tmp_path / "uploads" / "skills" / "case-writer"
+    root.mkdir(parents=True)
+    (root / "SKILL.md").write_text("# 用例导出\n", encoding="utf-8")
+    (root / "prism.skill.json").write_text(
+        json.dumps({"export": ["xlsx", "docx"]}, ensure_ascii=False), encoding="utf-8"
+    )
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path / "uploads"))
+    skill = Skill(
+        id=11,
+        name="case-writer",
+        source="github",
+        install_path=str(root),
+        status="installed",
+    )
+    db = _FakeDB(skill)
+
+    empty_names = await resolve_skill_run(db, [], "输出100条测试用例")
+    assert empty_names.skill is None
+
+    blank = await resolve_skill_run(db, ["case-writer"], "   ")
+    assert blank.skill is None
+
+    hit = await resolve_skill_run(db, ["case-writer"], "输出100条测试用例")
+    assert hit.skill is skill
+    assert hit.export_formats  # 命中后才有可导出格式，前端才弹框
 
 @pytest.mark.parametrize(
     "manifest, needle",

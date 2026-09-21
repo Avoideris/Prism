@@ -3,6 +3,7 @@
 只读 + 标已读（单条 / 全部）三件事。写入不在这里——事件由 `services.inbox.push_notification`
 在执行收口（`services.exec_engine.finalize`）与 AI 生成终态（`api.v1.ai`）处推进来。
 """
+from typing import Annotated
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,7 +40,7 @@ def _to_dict(n: Notification, source_deleted: bool = False) -> dict:
 
 @router.get("")
 async def list_notifications(
-    limit: int = Query(RETENTION_PER_USER, ge=1, le=100),
+    limit: Annotated[int, Query(ge=1, le=100)] = RETENTION_PER_USER,
     current: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
 ):

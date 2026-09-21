@@ -25,11 +25,13 @@ from app.models.ai import KBChunk, KBDocument, KnowledgeBase, LLMConfig
 from app.services import embedding as emb
 from app.services.embedding import EMBED_DIM, EmbeddingError
 from app.services.knowledge import (
+    get_document_content,
     IndexGroup,
     kb_index_health,
     resolve_kb_provider,
     revectorize_kb,
     search_kb,
+    update_document_content,
     summarize_index,
 )
 
@@ -461,3 +463,138 @@ async def test_delete_base_removes_chunks(maker):
         assert (await db.execute(select(KnowledgeBase))).scalars().all() == []
         assert (await db.execute(select(KBDocument))).scalars().all() == []
         assert (await db.execute(select(KBChunk))).scalars().all() == []
+
+
+# ==================== 文档查看 / 编辑 ====================
+@pytest.mark.asyncio
+async def test_get_document_prefers_disk_over_chunks(db, tmp_path):
+    """磁盘原文在时不要用切片拼（切片 overlap 会重复）。"""
+    src = tmp_path / "规范.md"
+    src.write_text("磁盘上的完整正文", encoding="utf-8")
+    kb = await _mk_kb(db)
+    doc = await _mk_chunks(db, kb, [(EMBED_DIM, 1, "local-hash"), (EMBED_DIM, 2, "local-hash")])
+    doc.file_path = str(src)
+    await db.flush()
+
+    out = await get_document_content(db, doc.id)
+    assert out["content"] == "磁盘上的完整正文"
+    assert out["source"] == "file"
+    assert out["filename"] == "规范.md"
+
+
+
+@pytest.mark.asyncio
+async def test_get_document_falls_back_to_chunks(db):
+    """文件没了才按 seq 拼接切片。"""
+    kb = await _mk_kb(db)
+    doc = await _mk_chunks(db, kb, [(EMBED_DIM, 1, "local-hash"), (EMBED_DIM, 2, "local-hash")])
+    doc.file_path = ""
+    await db.flush()
+
+    out = await get_document_content(db, doc.id)
+    assert out["source"] == "chunks"
+    assert out["content"] == "切片0\n切片1"
+
+
+
+@pytest.mark.asyncio
+async def test_update_document_rewrites_chunks_and_plain_file(db, tmp_path):
+    src = tmp_path / "规范.md"
+    src.write_text("旧正文", encoding="utf-8")
+    kb = await _mk_kb(db)
+    doc = KBDocument(kb_id=kb.id, filename="规范.md", file_path=str(src), status="done", chunk_count=1)
+    db.add(doc)
+    await db.flush()
+    db.add(
+        KBChunk(
+            kb_id=kb.id,
+            doc_id=doc.id,
+            seq=0,
+            content="旧切片",
+            embedding=json.dumps(_vec(EMBED_DIM, 1)),
+            embedding_model="local-hash",
+            embedding_dim=EMBED_DIM,
+        )
+    )
+    await db.flush()
+
+    out = await update_document_content(db, doc.id, "新的完整正文")
+    assert out["status"] == "done"
+    assert out["chunk_count"] >= 1
+    assert src.read_text(encoding="utf-8") == "新的完整正文"
+    rows = (await db.execute(select(KBChunk).where(KBChunk.doc_id == doc.id).order_by(KBChunk.seq))).scalars().all()
+    assert rows and all("新的完整正文" in r.content or r.content in "新的完整正文" for r in rows)
+    assert all(r.embedding_model == "local-hash" for r in rows)
+
+
+
+@pytest.mark.asyncio
+async def test_update_document_embed_failure_leaves_old_chunks(db, monkeypatch):
+    from app.core.exceptions import BadRequestError
+
+    fake, _ = _fake_remote(fail_on_call=1)
+    monkeypatch.setattr(emb, "_embed_remote_batch", fake)
+    cfg = await _mk_cfg(db)
+    kb = await _mk_kb(db, model=EMBED_NAME, cfg_id=cfg.id)
+    doc = await _mk_chunks(db, kb, [(EMBED_DIM, 1, "local-hash")])
+    before = {
+        r.id: (r.content, r.embedding, r.embedding_model)
+        for r in (await db.execute(select(KBChunk).where(KBChunk.doc_id == doc.id))).scalars().all()
+    }
+
+    with pytest.raises(BadRequestError) as ei:
+        await update_document_content(db, doc.id, "这段永远向量化不了")
+    assert "原文未改" in str(ei.value)
+
+    after = {
+        r.id: (r.content, r.embedding, r.embedding_model)
+        for r in (await db.execute(select(KBChunk).where(KBChunk.doc_id == doc.id))).scalars().all()
+    }
+    assert after == before
+
+
+
+@pytest.mark.asyncio
+async def test_update_document_pdf_writes_sidecar_not_original(db, tmp_path):
+    pdf = tmp_path / "手册.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake-binary")
+    kb = await _mk_kb(db)
+    doc = KBDocument(kb_id=kb.id, filename="手册.pdf", file_path=str(pdf), status="done", chunk_count=0)
+    db.add(doc)
+    await db.flush()
+
+    await update_document_content(db, doc.id, "编辑后的纯文本")
+    assert pdf.read_bytes() == b"%PDF-1.4 fake-binary"
+    sidecar = tmp_path / f"doc_{doc.id}_edited.txt"
+    assert sidecar.is_file()
+    assert sidecar.read_text(encoding="utf-8") == "编辑后的纯文本"
+    assert doc.file_path == str(sidecar)
+    assert doc.filename == "手册.pdf"
+
+    viewed = await get_document_content(db, doc.id)
+    assert viewed["source"] == "file"
+    assert viewed["content"] == "编辑后的纯文本"
+    assert viewed["filename"] == "手册.pdf"
+
+
+
+@pytest.mark.asyncio
+async def test_update_document_rejects_empty(db):
+    from app.core.exceptions import BadRequestError
+
+    kb = await _mk_kb(db)
+    doc = await _mk_chunks(db, kb, [(EMBED_DIM, 1, "local-hash")])
+    with pytest.raises(BadRequestError):
+        await update_document_content(db, doc.id, "   ")
+
+
+@pytest.mark.asyncio
+async def test_get_document_route_rejects_kb_mismatch(db):
+    from app.api.v1.knowledge import get_document
+    from app.core.exceptions import NotFoundError
+
+    kb = await _mk_kb(db)
+    other = await _mk_kb(db)
+    doc = await _mk_chunks(db, kb, [(EMBED_DIM, 1, "local-hash")])
+    with pytest.raises(NotFoundError):
+        await get_document(other.id, doc.id, _=None, db=db)

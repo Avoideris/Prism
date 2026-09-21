@@ -1,17 +1,18 @@
 "use client";
 
 /**
- * AI 对话的消息列表：历史消息气泡（附件 chips/引用来源/模型耗时）、本会话产物卡片、
+ * AI 对话的消息列表：历史消息气泡（附件 chips/本轮技能与知识库/引用来源/模型耗时）、本会话产物卡片、
  * 流式气泡、后台生成提示、终态横幅（中断/失败/诊断）与滚动容器。
  * 从 chat 页面抽离——组件只吃数据与回调，不持有状态（scrollRef 由页面传入，
  * 页面保有"消息变化自动滚到底"的 effect）。
  */
-import { AlertTriangle, BookOpen, Bot, ChevronDown, ChevronRight, Eye, FileText, Loader2, RefreshCw, User, XCircle } from "lucide-react";
+import { AlertTriangle, BookOpen, Bot, ChevronDown, ChevronRight, Eye, FileDown, FileText, Loader2, RefreshCw, Sparkles, User, XCircle } from "lucide-react";
 import { Button } from "@/components/ui";
 import { AssistantContent, artifactIcon } from "@/components/chat/MessageContent";
 import { humanSize } from "@/components/artifacts/PreviewModal";
 import { QUIET_HINT_SECONDS } from "@/components/chat/quiet";
-import type { ChatMsg, ChatStreamDiag, SkillArtifactItem, ChatSessionItem } from "@/lib/hooks";
+import { collectTurnRefs } from "@/lib/chatTurnMeta";
+import type { ChatMsg, ChatStreamDiag, KnowledgeBaseItem, SkillArtifactItem, ChatSessionItem, SkillItem } from "@/lib/hooks";
 import type { ChatRunView } from "@/components/ai-chat/runs";
 
 export interface MessageListProps {
@@ -38,6 +39,14 @@ export interface MessageListProps {
   activeDiag: ChatStreamDiag | null;
   openCitationId: string | null;
   setOpenCitationId: (v: string | null) => void;
+  /** 助手气泡 id → 可导出技能 id；没有入口就不渲染「导出」。 */
+  exportSkillIdByMessageId?: Record<number, number>;
+  onExportReply?: (messageId: number, skillId: number) => void;
+  /** 解析本轮用户消息 meta.skills / meta.kb 的目录。 */
+  skills?: SkillItem[];
+  kbs?: KnowledgeBaseItem[];
+  /** 点知识库芯片：弹简介并可跳到知识库页。 */
+  onKbChipClick?: (kb: { id: number; name: string; description: string | null; doc_count: number | null }) => void;
 }
 
 export function MessageList({
@@ -64,6 +73,11 @@ export function MessageList({
   activeDiag,
   openCitationId,
   setOpenCitationId,
+  exportSkillIdByMessageId,
+  onExportReply,
+  skills,
+  kbs,
+  onKbChipClick,
 }: MessageListProps) {
   return (
     <>
@@ -76,7 +90,13 @@ export function MessageList({
               <p className="mt-1 text-small text-faint-foreground">在下方输入你的问题开始对话</p>
             </div>
           ) : (
-            visibleMessages.map((m) => (
+            visibleMessages.map((m, i) => {
+              const prev = i > 0 ? visibleMessages[i - 1] : undefined;
+              const turnRefs =
+                m.role === "assistant" && prev?.role === "user"
+                  ? collectTurnRefs(prev.meta?.skills, prev.meta?.kb, skills, kbs)
+                  : { skills: [], kbs: [] };
+              return (
               <div
                 key={m.id}
                 className={"flex gap-3 " + (m.role === "user" ? "flex-row-reverse" : "")}
@@ -117,6 +137,30 @@ export function MessageList({
                   ) : (
                     <span className="whitespace-pre-wrap">{m.content}</span>
                   )}
+                  {m.role === "assistant" && (turnRefs.skills.length > 0 || turnRefs.kbs.length > 0) ? (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      {turnRefs.skills.map((s) => (
+                        <span
+                          key={`skill-${s.key}`}
+                          title={s.description || s.name}
+                          className="inline-flex items-center gap-1 rounded-full border border-border bg-background/60 px-2 py-0.5 text-caption text-muted-foreground"
+                        >
+                          <Sparkles className="h-3 w-3" /> {s.name}
+                        </span>
+                      ))}
+                      {turnRefs.kbs.map((kb) => (
+                        <button
+                          key={`kb-${kb.id}`}
+                          type="button"
+                          onClick={() => onKbChipClick?.(kb)}
+                          title={kb.description || kb.name}
+                          className="inline-flex items-center gap-1 rounded-full border border-border bg-background/60 px-2 py-0.5 text-caption text-muted-foreground transition-colors hover:border-accent hover:text-accent"
+                        >
+                          <BookOpen className="h-3 w-3" /> {kb.name}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
                   {/* 知识库引用来源：[n] 与正文里的标注对应，展开核对出处 */}
                   {m.role === "assistant" && m.meta?.citations && m.meta.citations.length > 0 ? (
                     <div className="mt-1.5">
@@ -149,17 +193,34 @@ export function MessageList({
                       ) : null}
                     </div>
                   ) : null}
-                  {/* 谁答的、答了多久：跟着消息落库，刷新和切会话都还在（以前只有一帧 diag，一走就没）。
-                      model 为空说明一个配置都没连上，正文是本地降级文案——照实写，不编模型名。 */}
-                  {m.role === "assistant" && (m.model || m.duration_ms != null) ? (
-                    <div className="mt-1.5 text-caption text-faint-foreground">
-                      {m.model || "无模型收口"}
-                      {m.duration_ms != null ? ` · ${(m.duration_ms / 1000).toFixed(1)}s` : ""}
+                  {/* 模型/耗时在左，主题主色导出按钮贴气泡右下。 */}
+                  {m.role === "assistant" &&
+                  ((m.model || m.duration_ms != null) ||
+                    (m.id > 0 && exportSkillIdByMessageId?.[m.id] != null && onExportReply)) ? (
+                    <div className="mt-1.5 flex items-center justify-between gap-2">
+                      <div className="text-caption text-faint-foreground">
+                        {m.model || (m.duration_ms != null ? "无模型收口" : "")}
+                        {m.duration_ms != null ? ` · ${(m.duration_ms / 1000).toFixed(1)}s` : ""}
+                      </div>
+                      {m.id > 0 && exportSkillIdByMessageId?.[m.id] != null && onExportReply ? (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          onClick={() => {
+                            const skillId = exportSkillIdByMessageId?.[m.id];
+                            if (skillId != null) onExportReply(m.id, skillId);
+                          }}
+                        >
+                          <FileDown className="h-3.5 w-3.5" />
+                          导出
+                        </Button>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
               </div>
-            ))
+              );
+            })
           )}
           {sessionArtifacts && sessionArtifacts.length > 0 ? (
             <div className="ml-11 max-w-[75%] space-y-2">

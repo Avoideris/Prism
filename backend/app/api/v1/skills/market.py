@@ -531,16 +531,33 @@ def _remove_skill_files(skill: Skill) -> None:
                 pass
 
 
-async def _latest_assistant_reply(db: AsyncSession, user_id: int, session_id: int) -> str:
-    """取（本人会话的）最新一条助手回复正文；没有就 404。
+async def _assistant_reply(
+    db: AsyncSession,
+    user_id: int,
+    session_id: int,
+    message_id: int | None = None,
+) -> str:
+    """取（本人会话的）一条助手回复正文；没有就 404。
 
-    export-reply 与 export-preview 共用：消息归属校验走会话所有权，
-    不是自己的会话拿不到这条回复，也就无从导出/预览。
+    给了 message_id：必须属于该会话、role=assistant、会话归当前用户。
+    没给：仍取最新一条助手回复（老调用方不变）。
+    export-reply 与 export-preview 共用。
     """
     from app.models.ai import ChatMessage
     from app.api.v1.ai.sessions import _get_owned_session
 
     session = await _get_owned_session(db, session_id, user_id)
+    if message_id is not None:
+        row = await db.scalar(
+            select(ChatMessage).where(
+                ChatMessage.id == message_id,
+                ChatMessage.session_id == session.id,
+                ChatMessage.role == "assistant",
+            )
+        )
+        if row is None or not (row.content or "").strip():
+            raise NotFoundError("该会话还没有可导出的回复")
+        return row.content
     reply = await db.scalar(
         select(ChatMessage.content)
         .where(ChatMessage.session_id == session.id, ChatMessage.role == "assistant")
@@ -677,10 +694,11 @@ async def put_export_default(
 
 
 class ExportReplyRequest(BaseModel):
-    """回复导出/预览共用：会话 id + 格式清单（空数组 = 不导出，端点直接空转）。"""
+    """回复导出/预览共用：会话 id + 格式清单；可选 message_id 钉死助手回复。"""
 
     session_id: int
     formats: list[str]
+    message_id: int | None = None
 
 
 @router.post("/{skill_id}/export-reply")
@@ -690,9 +708,9 @@ async def export_reply_endpoint(
     current: User = Depends(require_permission("skill:manage")),
     db: AsyncSession = Depends(get_db),
 ):
-    """把指定会话**最新一条助手回复**按勾选的格式导出成产物落库。
+    """把指定会话的一条助手回复按勾选的格式导出成产物落库。
 
-    前端在生成完成后的"导出产物"弹框里确认时调用。消息归属校验走会话：
+    给了 payload.message_id 就钉死那条；没给仍取最新。消息归属校验走会话：
     不是自己的会话拿不到这条回复，也就无从导出。
     """
     formats = normalize_export_formats(payload.formats)
@@ -703,7 +721,9 @@ async def export_reply_endpoint(
             "message": "未选择任何导出格式",
             "data": {"files": [], "artifacts": [], "errors": []},
         }
-    reply = await _latest_assistant_reply(db, current.id, payload.session_id)
+    reply = await _assistant_reply(
+        db, current.id, payload.session_id, payload.message_id
+    )
 
     saved, errors = await export_session_reply(
         db, skill_id, reply, payload.session_id, duration_ms=0, formats=formats
@@ -730,13 +750,11 @@ async def export_preview_endpoint(
     current: User = Depends(require_permission("skill:manage")),
     db: AsyncSession = Depends(get_db),
 ):
-    """对会话最新一条助手回复做**试转换**，返回预览数据但不落任何产物。
+    """对会话一条助手回复做**试转换**，返回预览数据但不落任何产物。
 
-    导出弹框的富预览用：前端在弹框打开/切换格式时调本端点，拿到的
-    xlsx/xmind/pdf 是 base64 字节（前端转 Uint8Array 喂给产物库同款渲染器），
-    docx 直接给 HTML 片段（沙箱 iframe 渲染）。转换全部走确认导出同一套
-    skill_export 转换器——预览即所见，确认后落库的文件与预览一致。
-    请求模型与 export-reply 共用（ExportReplyRequest）。
+    给了 payload.message_id 就钉死那条；没给仍取最新。导出弹框/格式页的富预览用：
+    前端拿到的 xlsx/xmind/pdf 是 base64 字节，docx 直接给 HTML 片段。
+    转换全部走确认导出同一套 skill_export 转换器。请求模型与 export-reply 共用。
     """
     import base64
 
@@ -747,7 +765,9 @@ async def export_preview_endpoint(
     if not formats:
         return {"code": 200, "message": "未选择任何格式", "data": {"previews": {}}}
 
-    reply = await _latest_assistant_reply(db, current.id, payload.session_id)
+    reply = await _assistant_reply(
+        db, current.id, payload.session_id, payload.message_id
+    )
     produced, errors = export_reply(reply, formats, title="导出预览")
     previews: dict[str, dict] = {}
     for item in produced:

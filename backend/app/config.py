@@ -230,6 +230,10 @@ class Settings(BaseSettings):
     # 清理在启动时按批执行（见 core/audit.purge_expired_audits）。
     AUDIT_RETENTION_DAYS: int = 180
 
+    # 导出：单次导出行数上限（CSV/JSON 共用）。超过直接 400 让用户缩小范围，
+    # 绝不静默截断（理由见 app/core/csv_export.py 模块 docstring ②）。
+    EXPORT_MAX_ROWS: int = 20_000
+
     model_config = SettingsConfigDict(
         env_file=".env", case_sensitive=True, extra="ignore"
     )

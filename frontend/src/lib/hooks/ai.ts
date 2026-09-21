@@ -18,6 +18,8 @@ export interface LLMConfigItem {
   has_key: boolean;
   /** 来源：null/"manual" 为页面手工新增，"cc-switch" 为从 cc-switch 导入。 */
   source?: string | null;
+  /** 单轮生成上限。null/未返回 = 未配置（Anthropic 仍发 2048，OpenAI 兼容不传）。 */
+  max_tokens?: number | null;
 }
 
 export function useLLMConfigs() {
@@ -61,12 +63,13 @@ export async function createLLMConfig(data: {
   name: string;
   provider: string;
   model: string;
-  api_key: string;
+  api_key?: string;
   base_url: string;
   user_agent?: string;
   enabled?: boolean;
   is_default?: boolean;
   priority?: number;
+  max_tokens?: number | null;
 }) {
   await api.post("/ai/llm-configs", data);
   await mutate("/ai/llm-configs");
@@ -85,6 +88,7 @@ export async function updateLLMConfig(
     enabled?: boolean;
     is_default?: boolean;
     priority?: number;
+    max_tokens?: number | null;
   }
 ) {
   await api.put(`/ai/llm-configs/${id}`, data);
@@ -338,8 +342,7 @@ export interface ChatStreamDiag {
   skill_error: string | null;
   /**
    * 本轮命中的导出契约技能 id（引用的是普通技能/可执行技能时为 null/缺省）。
-   * 回复生成完成后前端凭它在 [DONE] 后弹"导出产物"确认框，勾选格式调
-   * POST /skills/{id}/export-reply。
+   * 回复生成完成后前端凭它询问是否导出，确认后跳转格式页。
    */
   export_skill_id?: number | null;
   /**

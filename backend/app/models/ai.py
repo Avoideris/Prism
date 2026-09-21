@@ -29,6 +29,10 @@ class LLMConfig(IDMixin, TimestampMixin, Base):
     # 故障转移顺序：数字小的先试（默认 100，留出前后插入空间）。
     # 与 is_default 是两件事：is_default 决定"没指定时用谁"，priority 决定"它挂了之后按什么顺序退"。
     priority: Mapped[int] = mapped_column(Integer, default=100, server_default="100")
+    # 单轮生成上限。NULL = 未配置：Anthropic 仍用历史默认 2048（该协议必填）；
+    # OpenAI 兼容路径不传该字段，沿用网关默认。长列表/长文把这里调到 8192/16384。
+    max_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
     # 这条配置从哪来：NULL/"manual" = 页面手工新增，"cc-switch" = 从 cc-switch 导入。
     # source_ref 存来源侧的唯一键（cc-switch 是 "{providers.id}@{app_type}"），
     # 用来做**重复导入的去重**——只按 name 去重不行，用户在 cc-switch 里改个备注名

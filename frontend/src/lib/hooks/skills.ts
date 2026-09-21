@@ -104,13 +104,20 @@ export interface SkillArtifactRef {
 }
 
 /**
- * 把指定会话最新一条助手回复按勾选的格式导出成产物（聊天完成后的弹框确认时调用）。
+ * 把指定会话的一条助手回复按勾选的格式导出成产物。
+ * 可传 message_id 钉死那条回复；省略则后端取最新一条助手消息。
  * 产物落库后同时刷新全局列表与当前会话列表；后者是聊天页卡片的真实数据源。
  */
-export async function exportSkillReply(skillId: number, sessionId: number, formats: string[]) {
+export async function exportSkillReply(
+  skillId: number,
+  sessionId: number,
+  formats: string[],
+  messageId?: number | null,
+) {
   const res = (await api.post(`/skills/${skillId}/export-reply`, {
     session_id: sessionId,
     formats,
+    ...(messageId != null ? { message_id: messageId } : {}),
   })) as {
     code: number;
     message: string;
@@ -135,18 +142,20 @@ export interface ExportPreviewItem {
 }
 
 /**
- * 导出弹框的富预览：对会话最新一条助手回复按格式**试转换但不落库**，
+ * 导出格式页 / 弹框的富预览：对指定助手回复按格式**试转换但不落库**，
  * 返回各格式的预览数据（xlsx/xmind/pdf 为 base64 字节，docx 为 HTML）。
- * 与确认导出走同一套后端转换器——预览即所见。
+ * 可传 message_id 钉死那条回复；省略则后端取最新一条。与确认导出走同一套转换器。
  */
 export async function fetchExportPreview(
   skillId: number,
   sessionId: number,
-  formats: string[]
+  formats: string[],
+  messageId?: number | null,
 ): Promise<{ previews: Record<string, ExportPreviewItem>; errors: string[] }> {
   const res = (await api.post(`/skills/${skillId}/export-preview`, {
     session_id: sessionId,
     formats,
+    ...(messageId != null ? { message_id: messageId } : {}),
   })) as {
     code: number;
     message: string;

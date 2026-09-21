@@ -21,8 +21,9 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui";
 import type { ChatFileRef, KnowledgeBaseItem, SkillItem } from "@/lib/hooks";
+import type { UiContextMode } from "@/lib/chatTurnMeta";
 
-export type ContextMode = "auto" | "none" | "pick";
+export type ContextMode = UiContextMode;
 
 export interface ComposerProps {
   input: string;
@@ -80,6 +81,7 @@ export function Composer({
 }: ComposerProps) {
   // 三个下拉的开关状态与 refs：输入区私有，外点关闭/Escape 的 effect 也在这里
   const [skillsOpen, setSkillsOpen] = useState(false);
+  const [hoveredSkillId, setHoveredSkillId] = useState<number | null>(null);
   const [kbsOpen, setKbsOpen] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
   const skillsPickerRef = useRef<HTMLDivElement>(null);
@@ -115,9 +117,16 @@ export function Composer({
     };
   }, []);
 
+  useEffect(() => {
+    if (!skillsOpen) setHoveredSkillId(null);
+  }, [skillsOpen]);
+
+  const hoveredSkill = hoveredSkillId != null ? (skills ?? []).find((s) => s.id === hoveredSkillId) : undefined;
+  const hoveredDesc = hoveredSkill?.description?.trim() || "";
+
   return (
     <div className="border-t border-border p-4">
-      {/* 已选的历史回复 chips（自选结合模式）：x 即删，全删回自动 */}
+      {/* 已选的历史回复 chips（自选结合模式）：x 即删，全删回仅本次 */}
       {contextMode === "pick" && pickedIds.length > 0 && (
         <div className="mb-2 flex flex-wrap items-center gap-1.5">
           <span className="text-caption text-muted-foreground">将结合：</span>
@@ -135,7 +144,7 @@ export function Composer({
                   onClick={() => {
                     const next = pickedIds.filter((x) => x !== id);
                     setPickedIds(next);
-                    if (next.length === 0) setContextMode("auto");
+                    if (next.length === 0) setContextMode("none");
                   }}
                   className="text-muted-foreground transition-colors hover:text-foreground"
                   aria-label="移除该回复"
@@ -148,7 +157,7 @@ export function Composer({
           <button
             onClick={() => {
               setPickedIds([]);
-              setContextMode("auto");
+              setContextMode("none");
             }}
             className="text-caption text-muted-foreground underline-offset-2 hover:underline"
           >
@@ -194,33 +203,54 @@ export function Composer({
             <Sparkles className="h-3.5 w-3.5" /> 技能{refSkills.length ? ` (${refSkills.length})` : ""}
           </button>
           {skillsOpen && (
-            <div className="absolute bottom-full z-20 mb-1 max-h-60 w-56 overflow-y-auto rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg">
-              {(skills ?? []).length === 0 ? (
-                <div className="px-2 py-1.5 text-caption text-faint-foreground">暂无已安装技能</div>
-              ) : (
-                (skills ?? []).map((s) => {
-                  const checked = refSkills.includes(s.name);
-                  return (
-                    <label key={s.id} className="flex cursor-pointer items-center gap-2 rounded px-2 py-1 hover:bg-muted/60">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() =>
-                          setRefSkills((prev) =>
-                            checked ? prev.filter((x) => x !== s.name) : [...prev, s.name]
-                          )
+            <div className="absolute bottom-full z-20 mb-1">
+              <div className="max-h-60 w-56 overflow-y-auto rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg">
+                {(skills ?? []).length === 0 ? (
+                  <div className="px-2 py-1.5 text-caption text-faint-foreground">暂无已安装技能</div>
+                ) : (
+                  (skills ?? []).map((s) => {
+                    const checked = refSkills.includes(s.name);
+                    return (
+                      <label
+                        key={s.id}
+                        className="flex cursor-pointer items-center gap-2 rounded px-2 py-1 hover:bg-muted/60"
+                        onMouseEnter={() => setHoveredSkillId(s.id)}
+                        onMouseLeave={() =>
+                          setHoveredSkillId((id) => (id === s.id ? null : id))
                         }
-                        className="accent-foreground"
-                      />
-                      <span className="truncate text-small text-foreground">{s.name}</span>
-                    </label>
-                  );
-                })
-              )}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setRefSkills((prev) =>
+                              checked ? prev.filter((x) => x !== s.name) : [...prev, s.name]
+                            )
+                          }
+                          className="accent-foreground"
+                        />
+                        <span className="truncate text-small text-foreground">{s.name}</span>
+                      </label>
+                    );
+                  })
+                )}
+              </div>
+              {hoveredSkill ? (
+                <div
+                  role="tooltip"
+                  data-surface="overlay"
+                  className="pointer-events-none absolute left-full top-0 z-30 ml-2 w-64 rounded-md border border-border bg-popover px-3 py-2 text-small text-popover-foreground shadow-lg"
+                >
+                  <p className="font-medium text-foreground">{hoveredSkill.name}</p>
+                  {hoveredDesc ? (
+                    <p className="mt-1 whitespace-pre-wrap text-caption text-muted-foreground">{hoveredDesc}</p>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           )}
         </div>
-        {/* 结合历史：三选一下拉（自动/仅本次/自选） */}
+        {/* 结合历史：仅本次 / 自选 */}
         <div ref={contextPickerRef} className="relative">
           <button
             type="button"
@@ -232,31 +262,17 @@ export function Composer({
             }}
             className={
               "flex h-7 items-center gap-1 rounded px-2 text-caption transition-colors hover:bg-muted/60 " +
-              (contextMode === "auto" ? "text-muted-foreground" : "text-accent")
+              (contextMode === "none" ? "text-muted-foreground" : "text-accent")
             }
             title="控制本轮对话结合哪些历史内容"
           >
             <History className="h-3.5 w-3.5" />
-            {contextMode === "auto"
-              ? "自动结合"
-              : contextMode === "none"
-                ? "仅本次"
-                : `已选 ${pickedIds.length} 条`}
+            {contextMode === "none"
+              ? "仅本次"
+              : `已选 ${pickedIds.length} 条`}
           </button>
           {contextOpen && (
             <div className="absolute bottom-full z-20 mb-1 w-56 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg">
-              <button
-                type="button"
-                onClick={() => {
-                  setContextMode("auto");
-                  setPickedIds([]);
-                  setContextOpen(false);
-                }}
-                className="block w-full rounded px-2 py-1.5 text-left text-small text-foreground hover:bg-muted/60"
-              >
-                自动结合
-                <span className="block text-caption text-faint-foreground">最近 20 条消息作为上下文</span>
-              </button>
               <button
                 type="button"
                 onClick={() => {

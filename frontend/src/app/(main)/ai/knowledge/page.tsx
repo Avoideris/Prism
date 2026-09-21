@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Plus, Trash2, Pencil, RefreshCw } from "lucide-react";
 import {
   PageHeader,
@@ -30,6 +30,7 @@ import {
 } from "@/lib/hooks";
 import { KBDocumentsPanel } from "@/components/kb/KBDocumentsPanel";
 
+import { useDeepLinkParam } from "@/lib/deepLink";
 const LOCAL_MODEL = "local-hash";
 const DEFAULT_REMOTE_MODEL = "text-embedding-3-small";
 
@@ -68,6 +69,13 @@ export default function KnowledgePage() {
   const [hits, setHits] = useState<KBSearchHit[]>([]);
   const [searchMeta, setSearchMeta] = useState<KBSearchMeta | null>(null);
   const [searchError, setSearchError] = useState("");
+  const deepKb = useDeepLinkParam("kb");
+  useEffect(() => {
+    if (deepKb == null) return;
+    const id = Number(deepKb);
+    if (!Number.isFinite(id) || id <= 0) return;
+    setActiveKb(id);
+  }, [deepKb]);
 
   // 只有启用中的配置能做向量化（停用的配置后端会直接拒绝，别让它出现在下拉里）
   const embedConfigs = (llmConfigs ?? []).filter((c) => c.enabled);

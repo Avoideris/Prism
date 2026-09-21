@@ -7,11 +7,13 @@
 """
 import base64
 import io
+import tempfile
+from pathlib import Path
 
 import openpyxl
 
+from app.api.v1.skills.artifacts import _docx_to_html
 from app.services.skill_export import export_reply
-
 
 def test_br_variants_all_convert_to_newlines():
     md = (
@@ -61,3 +63,22 @@ def test_preview_payload_shapes():
     # 全部能无损转 base64（端点里的打包方式）
     for ext in ("xlsx", "pdf", "xmind"):
         assert isinstance(base64.b64encode(by_ext[ext]["data"]), bytes)
+
+
+def test_docx_preview_html_turns_cell_newlines_into_br():
+    """docx 预览 HTML 必须把单元格 \\n 转成 <br/>，否则浏览器会压成空格。"""
+    md = (
+        "| 用例 | 步骤 |\n|---|---|\n"
+        "| TC1 | 1. 输入工单号后4位或中间片段<br>2. 查询 |"
+    )
+    arts, errs = export_reply(md, ["docx"], "换行预览")
+    assert not errs
+    with tempfile.NamedTemporaryFile(suffix=".docx", delete=False) as f:
+        f.write(arts[0]["data"])
+        path = f.name
+    try:
+        html = _docx_to_html(path)
+    finally:
+        Path(path).unlink(missing_ok=True)
+    assert "1. 输入工单号后4位或中间片段<br/>2. 查询" in html
+    assert "1. 输入工单号后4位或中间片段\n2. 查询" not in html

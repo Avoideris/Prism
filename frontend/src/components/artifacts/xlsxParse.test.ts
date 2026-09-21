@@ -46,6 +46,18 @@ describe("parseXlsx", () => {
   it("坏文件抛错而不是返回空数据", () => {
     expect(() => parseXlsx(new Uint8Array([1, 2, 3, 4, 5]))).toThrow();
   });
+
+  it("单元格里的换行原样保留，不被压成空格", () => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([["步骤"], ["1. 输入工单号后4位或中间片段\n2. 查询"]]),
+      "用例",
+    );
+    const buf = XLSX.write(wb, { type: "array", bookType: "xlsx" }) as ArrayBuffer;
+    const { sheets } = parseXlsx(buf);
+    expect(sheets[0].rows[1][0]).toBe("1. 输入工单号后4位或中间片段\n2. 查询");
+  });
 });
 
 describe("isExcelFile", () => {

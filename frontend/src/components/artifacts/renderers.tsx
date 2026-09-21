@@ -52,8 +52,9 @@ export function docxPreviewSrcDoc(html: string): string {
   return `<html><head><meta charset="utf-8"><style>`
     + `body{font-family:system-ui,-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;`
     + `color:#1f2328;line-height:1.65;padding:10px}`
-    + `table{width:100%;border-collapse:collapse}td,th{border:1px solid #d0d7de;padding:5px 8px;font-size:13px}`
-    + `th{background:#ddebf7}h1,h2,h3,h4,h5,h6{margin:.6em 0 .3em}p{margin:.4em 0}`
+    + `table{width:100%;border-collapse:collapse}`
+    + `td,th{border:1px solid #d0d7de;padding:5px 8px;font-size:13px;white-space:pre-wrap;vertical-align:top}`
+    + `th{background:#ddebf7}h1,h2,h3,h4,h5,h6{margin:.6em 0 .3em}p{margin:.4em 0;white-space:pre-wrap}`
     + `</style></head><body>${html}</body></html>`;
 }
 

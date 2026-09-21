@@ -1,6 +1,7 @@
 """AI 对话会话与消息：CRUD、代次重置/停止、SSE 订阅。"""
 import json
 from datetime import datetime, timedelta, timezone
+from typing import Annotated
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -262,7 +263,7 @@ async def reset_generation(
 @router.get("/sessions/{session_id}/stream")
 async def attach_session_stream(
     session_id: int,
-    from_index: int = Query(0, alias="from", ge=0),
+    from_index: Annotated[int, Query(alias="from", ge=0)] = 0,
     current: User = Depends(require_permission("ai:manage")),
     db: AsyncSession = Depends(get_db),
 ):

@@ -53,9 +53,11 @@ from app.schemas.common import PageOut
 router = APIRouter()
 
 __all__ = [
+    "ChatUsageByModel",
     "ChatUsageByProvider",
     "ChatUsageOut",
     "ChatUsageSummaryOut",
+    "DailyUsageOut",
     "list_ai_usage",
     "summarize_ai_usage",
 ]
@@ -95,6 +97,39 @@ class ChatUsageByProvider(BaseModel):
     gap_rows: int
 
 
+class ChatUsageByModel(BaseModel):
+    """按（供应商, 模型）分组的汇总 —— 回答"哪个模型吃掉最多 token"。
+
+    `model=None` 的行 = 连上了但上游没报模型名（或没连上），单列一组、如实展示，
+    不并入任何已名模型 —— 并入会让"对不上的量"消失在某个模型的数字里。
+    """
+
+    provider: str | None = None
+    model: str | None = None
+    rows: int
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    gap_rows: int
+
+
+class DailyUsageOut(BaseModel):
+    """一天的聚合用量（ccusage 的 daily 视图对应物）。
+
+    `day` 是 **UTC 日历日**字符串（`YYYY-MM-DD`）：与 `created_at` 的 UTC 语义一致，
+    聚合口径若混进本地时区，同一行会在"服务器在 UTC、用户在中国"时注意跨日跳变。
+    token 列是 SUM 聚合：当天没有任何行有值时是 0（合计语义，见 docstring ②），
+    不是 NULL —— "这一天没人用" 与 "这一天有调用但全是洞" 靠 `gap_rows` 分辨。
+    """
+
+    day: str
+    rows: int
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    gap_rows: int
+
+
 class ChatUsageSummaryOut(BaseModel):
     """当前筛选条件下的合计（**不含分页**：它是对整个结果集的合计）。"""
 
@@ -105,7 +140,7 @@ class ChatUsageSummaryOut(BaseModel):
     #: `usage_note IS NOT NULL` 的行数 = 计量有洞的行数（**不是**"没连上"的行数）。
     gap_rows: int
     by_provider: list[ChatUsageByProvider]
-
+    by_model: list[ChatUsageByModel]
 
 # ==================== 过滤条件（两个端点共用，唯一一份）====================
 def _conditions(
@@ -254,6 +289,27 @@ async def summarize_ai_usage(
         )
     ).all()
 
+    grouped_model = (
+        await db.execute(
+            select(
+                ChatMessage.provider,
+                ChatMessage.model,
+                func.count(ChatMessage.id),
+                func.coalesce(func.sum(ChatMessage.prompt_tokens), 0),
+                func.coalesce(func.sum(ChatMessage.completion_tokens), 0),
+                func.coalesce(func.sum(ChatMessage.total_tokens), 0),
+                _gap_count_expr(),
+            )
+            .where(*conds)
+            .group_by(ChatMessage.provider, ChatMessage.model)
+            .order_by(
+                func.count(ChatMessage.id).desc(),
+                ChatMessage.provider,
+                ChatMessage.model,
+            )
+        )
+    ).all()
+
     return ChatUsageSummaryOut(
         rows=row[0],
         prompt_tokens=row[1],
@@ -266,7 +322,70 @@ async def summarize_ai_usage(
             )
             for g in grouped
         ],
+        by_model=[
+            ChatUsageByModel(
+                provider=g[0], model=g[1], rows=g[2],
+                prompt_tokens=g[3], completion_tokens=g[4],
+                total_tokens=g[5], gap_rows=g[6],
+            )
+            for g in grouped_model
+        ],
     )
+
+
+@router.get(
+    "/usage/daily",
+    response_model=list[DailyUsageOut],
+    dependencies=[Depends(require_permission("ai:manage"))],
+)
+async def usage_daily(
+    provider: Annotated[str | None, Query(description="同 `/usage`")] = None,
+    model: Annotated[str | None, Query(description="同 `/usage`")] = None,
+    session_id: Annotated[int | None, Query(description="同 `/usage`")] = None,
+    gaps: Annotated[bool | None, Query(description="同 `/usage`")] = None,
+    start: Annotated[datetime | None, Query(description="同 `/usage`")] = None,
+    end: Annotated[datetime | None, Query(description="同 `/usage`")] = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """按天聚合（ccusage 的 daily 视图）。
+
+    `func.date()` 在 SQLite 与 MySQL 上都能用（`date()` / `DATE()`），
+    落库时间本行就是 UTC（`UTCDateTime`），所以 `day` 天然是 UTC 日历日。
+    """
+    conds = _conditions(
+        provider=blank_to_none(provider),
+        model=blank_to_none(model),
+        session_id=session_id,
+        gaps=gaps,
+        start=start,
+        end=end,
+    )
+    day_expr = func.date(ChatMessage.created_at).label("day")
+    rows = (
+        await db.execute(
+            select(
+                day_expr,
+                func.count(ChatMessage.id),
+                func.coalesce(func.sum(ChatMessage.prompt_tokens), 0),
+                func.coalesce(func.sum(ChatMessage.completion_tokens), 0),
+                func.coalesce(func.sum(ChatMessage.total_tokens), 0),
+                _gap_count_expr(),
+            )
+            .where(*conds)
+            .group_by(day_expr)
+            .order_by(day_expr)
+        )
+    ).all()
+    return [
+        DailyUsageOut(
+            # str() 归一不可省：SQLite 的 date() 返回 str，MySQL 的 DATE() 返回
+            # datetime.date，而 pydantic v2 不会把 date 隐式强转成 str（直接 500）。
+            # 两种库 str() 后都是 "YYYY-MM-DD"。
+            day=str(r[0]), rows=r[1], prompt_tokens=r[2],
+            completion_tokens=r[3], total_tokens=r[4], gap_rows=r[5],
+        )
+        for r in rows
+    ]
 
 
 #: CSV 表头。**与 `ChatUsageOut` 的字段一一对应**，顺序也照它。
@@ -274,7 +393,6 @@ USAGE_CSV_HEADER = [
     "id", "时间", "会话id", "供应商", "模型",
     "输入token", "输出token", "合计token", "计量缺口", "耗时ms",
 ]
-
 
 def _usage_csv_row(r: ChatMessage) -> list:
     return [

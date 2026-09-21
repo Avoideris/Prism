@@ -6,7 +6,7 @@
  * 内聚在本组件；cc-switch 导入按钮通过 onOpenCcImport 交给页面开弹框。
  */
 import { useState } from "react";
-import { ArrowDown, ArrowUp, CheckCircle2, Cpu, Loader2, Pencil, Plus, RefreshCw, Shuffle, Star, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, CheckCircle2, Cpu, Eye, EyeOff, Loader2, Pencil, Plus, RefreshCw, Shuffle, Star, Trash2 } from "lucide-react";
 import { apiErrorMessage } from "@/lib/api";
 import {
   useLLMConfigs,
@@ -83,10 +83,20 @@ const EMPTY_MODEL_FORM = {
   base_url: "",
   api_key: "",
   user_agent: "",
+  max_tokens: "",
   is_default: false,
   auth_header: "bearer",
   api_format: "chat/completions",
 };
+
+/** 空串 = 未配置（Anthropic 调用层仍发 2048，OpenAI 兼容不传）。非法值当未配置。 */
+function parseMaxTokens(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < 1 || n > 200000) return null;
+  return n;
+}
 
 export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => void }) {
   const { data: llmConfigs } = useLLMConfigs();
@@ -98,6 +108,7 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
     base_url: "",
     api_key: "",
     user_agent: "",
+    max_tokens: "",
     is_default: false,
     // §3.1 反查供应商的输入项：认证字段 / api 格式。只用于反查匹配，
     // 匹配结果落在 provider 上（运行期的 protocol / 认证头由 provider 预设决定），故不入库。
@@ -108,6 +119,7 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
   const [editingModelId, setEditingModelId] = useState<number | null>(null);
   const [savingModel, setSavingModel] = useState(false);
   const [editingHasKey, setEditingHasKey] = useState(false);
+  const [showApiKey, setShowApiKey] = useState(false);
   const [modelOptions, setModelOptions] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   // 「获取模型」时后端换认证头才探通的提示：说明当前供应商形态发错了头（黑与白那类中转网关只认 Bearer）
@@ -216,6 +228,7 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
   function openCreateModel() {
     setEditingModelId(null);
     setEditingHasKey(false);
+    setShowApiKey(false);
     setModelOptions([]);
     setAuthHint("");
     const preset = providers?.find((p) => p.value === "openai");
@@ -231,6 +244,7 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
   function openEditModel(m: LLMConfigItem) {
     setEditingModelId(m.id);
     setEditingHasKey(m.has_key);
+    setShowApiKey(false);
     setModelOptions([]);
     setAuthHint("");
     // 认证字段 / api 格式不入库：编辑时按该配置的 provider 预设回显，与运行期实际行为一致
@@ -242,6 +256,7 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
       base_url: m.base_url ?? "",
       api_key: "", // 留空 = 后端保留原 key
       user_agent: m.user_agent ?? "",
+      max_tokens: m.max_tokens != null ? String(m.max_tokens) : "",
       is_default: m.is_default,
       auth_header: preset?.auth_header ?? "bearer",
       api_format: preset?.api_format ?? "chat/completions",
@@ -260,17 +275,18 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
     editingModelId == null ||
     (savedBaseUrl !== "" && !sameProbeOrigin(modelForm.base_url, savedBaseUrl));
   const storedKeyUsable = editingModelId != null && Boolean(savedBaseUrl) && !probeBlocked;
-  const canProbe = Boolean(modelForm.api_key.trim()) || storedKeyUsable;
+  const needsKey = currentPreset?.requires_key !== false;
+  const canProbe = !needsKey || Boolean(modelForm.api_key.trim()) || storedKeyUsable;
   const needKeyForProbe =
-    editingModelId != null && editingHasKey && !canProbe && Boolean(modelForm.base_url.trim());
+    needsKey && editingModelId != null && editingHasKey && !canProbe && Boolean(modelForm.base_url.trim());
 
   async function handleSaveModel() {
     if (
       !modelForm.name.trim() ||
       !modelForm.model.trim() ||
       !modelForm.base_url.trim() ||
-      (!editingModelId && !modelForm.api_key.trim()) ||
-      (editingModelId != null && !editingHasKey && !modelForm.api_key.trim())
+      (needsKey && !editingModelId && !modelForm.api_key.trim()) ||
+      (needsKey && editingModelId != null && !editingHasKey && !modelForm.api_key.trim())
     ) return;
     setSavingModel(true);
     try {
@@ -284,6 +300,7 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
         user_agent: modelForm.user_agent.trim() || undefined,
         is_default: modelForm.is_default,
         enabled: true,
+        max_tokens: parseMaxTokens(modelForm.max_tokens),
       };
       if (editingModelId != null) {
         await updateLLMConfig(editingModelId, {
@@ -299,11 +316,12 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
       setModelOpen(false);
       setEditingModelId(null);
       setEditingHasKey(false);
+      setShowApiKey(false);
       setModelOptions([]);
       setAuthHint("");
       setModelForm(EMPTY_MODEL_FORM);
     } catch (e) {
-      alert("保存失败:" + (e instanceof Error ? e.message : "未知错误"));
+      alert("保存失败:" + apiErrorMessage(e));
     } finally {
       setSavingModel(false);
     }
@@ -327,7 +345,7 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
         setModelForm((form) => ({ ...form, model: result.models[0] }));
       }
     } catch (e) {
-      alert("获取模型失败:" + (e instanceof Error ? e.message : "未知错误"));
+      alert("获取模型失败:" + apiErrorMessage(e));
     } finally {
       setLoadingModels(false);
     }
@@ -337,7 +355,7 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
     try {
       await setDefaultLLMConfig(m.id);
     } catch (e) {
-      alert("设为默认失败：" + (e instanceof Error ? e.message : "未知错误"));
+      alert("设为默认失败：" + apiErrorMessage(e));
     }
   }
   async function handleMoveModel(m: LLMConfigItem, delta: -1 | 1) {
@@ -351,7 +369,7 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
     try {
       await reorderLLMConfigs(ids);
     } catch (e) {
-      alert("调整顺序失败：" + (e instanceof Error ? e.message : "未知错误"));
+      alert("调整顺序失败：" + apiErrorMessage(e));
     } finally {
       setReordering(false);
     }
@@ -498,7 +516,7 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
     modelForm.name.trim() &&
     modelForm.model.trim() &&
     modelForm.base_url.trim() &&
-    hasModelKey
+    (!needsKey || hasModelKey)
   );
 
   return (
@@ -549,11 +567,11 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
       {/* 新增/编辑大模型弹窗（复用同一 Modal，editingModelId 区分） */}
       <Modal
         open={modelOpen}
-        onClose={() => { setModelOpen(false); setEditingModelId(null); }}
+        onClose={() => { setModelOpen(false); setEditingModelId(null); setShowApiKey(false); }}
         title={editingModelId != null ? "编辑大模型配置" : "新增大模型配置"}
         footer={
           <>
-            <Button variant="default" onClick={() => { setModelOpen(false); setEditingModelId(null); }}>
+            <Button variant="default" onClick={() => { setModelOpen(false); setEditingModelId(null); setShowApiKey(false); }}>
               取消
             </Button>
             <Button onClick={handleSaveModel} disabled={savingModel || !canSaveModel}>
@@ -633,19 +651,31 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
             )}
           </div>
           <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">API Key(必填)</label>
-            <Input
-              className="w-full"
-              type="password"
-              value={modelForm.api_key}
-              onChange={(e) => setModelForm({ ...modelForm, api_key: e.target.value })}
-              onBlur={() => runProviderMatch()}
-              placeholder={
-                editingModelId != null
-                  ? "留空保留原 Key"
-                  : "sk-..."
-              }
-            />
+            <label className="mb-1.5 block text-small text-muted-foreground">{needsKey ? "API Key(必填)" : "API Key(选填)"}</label>
+            <div className="relative">
+              <Input
+                className="w-full pr-9"
+                type={showApiKey ? "text" : "password"}
+                value={modelForm.api_key}
+                onChange={(e) => setModelForm({ ...modelForm, api_key: e.target.value })}
+                onBlur={() => runProviderMatch()}
+                autoComplete="off"
+                placeholder={
+                  editingModelId != null
+                    ? "留空保留原 Key"
+                    : "sk-..."
+                }
+              />
+              <button
+                type="button"
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-faint-foreground transition-colors hover:text-foreground"
+                onClick={() => setShowApiKey((v) => !v)}
+                aria-label={showApiKey ? "隐藏 API Key" : "显示 API Key"}
+                title={showApiKey ? "隐藏 API Key" : "显示 API Key"}
+              >
+                {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
             {needKeyForProbe && (
               <p className="mt-1.5 text-caption text-warning">
                 API 地址已改到其它站点：已保存的 Key 只能探测原地址，要获取模型请重填 API
@@ -705,6 +735,22 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
               onChange={(e) => setModelForm({ ...modelForm, user_agent: e.target.value })}
               placeholder="留空使用 Prism/1.0"
             />
+          </div>
+          <div>
+            <label className="mb-1.5 block text-small text-muted-foreground">单轮生成上限 max_tokens(可选)</label>
+            <Input
+              className="w-full"
+              type="number"
+              min={1}
+              max={200000}
+              step={1}
+              value={modelForm.max_tokens}
+              onChange={(e) => setModelForm({ ...modelForm, max_tokens: e.target.value })}
+              placeholder="如:8192 或 16384"
+            />
+            <p className="mt-1.5 text-caption text-muted-foreground">
+              留空则不覆盖供应商默认。Anthropic 未填时仍发 2048；长列表/长文建议填 8192 或 16384。
+            </p>
           </div>
           <div className="flex items-center justify-between">
             <span className="text-small text-muted-foreground">设为默认模型</span>

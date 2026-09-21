@@ -41,6 +41,29 @@ export interface ChatUsageByProvider {
   gap_rows: number;
 }
 
+/** 按（供应商, 模型）分组的汇总 —— 回答"哪个模型吃掉最多 token"。 */
+export interface ChatUsageByModel {
+  provider: string | null;
+  /** null = 连上了但上游没报模型名（或没连上），单列一组，不并入任何已名模型。 */
+  model: string | null;
+  rows: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  gap_rows: number;
+}
+
+/** 一天的聚合用量（与后端 `DailyUsageOut` 对应）。`day` 是 **UTC 日历日**字符串。 */
+export interface DailyUsage {
+  day: string;
+  rows: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  /** 当天有洞的行数 —— "这一天没人用"（rows=0 不出现）与"有调用但全是洞"靠它分辨。 */
+  gap_rows: number;
+}
+
 /** 当前筛选条件下的合计（**对整个结果集**，不是当前页）。 */
 export interface ChatUsageSummary {
   rows: number;
@@ -50,6 +73,7 @@ export interface ChatUsageSummary {
   /** `usage_note` 非空的行数 = 计量有洞的行数（不是"没连上"的行数）。 */
   gap_rows: number;
   by_provider: ChatUsageByProvider[];
+  by_model: ChatUsageByModel[];
 }
 
 /* ============================================================
@@ -75,10 +99,11 @@ export function isGap(item: ChatUsageItem): boolean {
 /**
  * 模型/供应商的显示。
  *
- * `model` 为 null 有明确含义（没有任何配置连上），照实说，**不要回落成配置名** ——
- * 那等于给一次没调模型的生成配张模型的凭证。
+ * `model` 为 null 有明确含义（没有任何配置连上 / 上游没报模型名），照实说，
+ * **不要回落成配置名** —— 那等于给一次没调模型的生成配张模型的凭证。
+ * 入参收窄成 `Pick<…>`：`by_model` 分组行（只有 provider/model 两列）也能直接用。
  */
-export function modelLabel(item: ChatUsageItem): string {
+export function modelLabel(item: Pick<ChatUsageItem, "provider" | "model">): string {
   if (!item.model) return "未连模型";
   return item.provider ? `${item.model}（${item.provider}）` : item.model;
 }
@@ -179,6 +204,16 @@ export function useAiUsageSummary(filters: UsageFilters = {}, enabled = true) {
   );
 }
 
+/**
+ * 按天聚合（`/usage/daily`）。与列表/汇总**共用同一个 `filters`** ——
+ * 改了筛选，三个视图一起收窄，不会出现"列表和图表对不上"。
+ * 返回按 `day` 升序的数组；空结果集是 `[]`。传 `null` key 可关掉请求。
+ */
+export function useAiUsageDaily(filters: UsageFilters = {}, enabled = true) {
+  return useApi<DailyUsage[]>(
+    enabled ? `/ai/usage/daily${buildUsageQuery(filters)}` : null
+  );
+}
 /**
  * 让计量列表的**所有页**缓存失效。
  *

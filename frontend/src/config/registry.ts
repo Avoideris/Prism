@@ -28,6 +28,7 @@ export const PAGE_REGISTRY: PageRegistryEntry[] = [
   { key: "design.cases", label: "用例管理", load: () => import("@/app/(main)/design/cases/page") },
   { key: "design.suites", label: "用例套件", load: () => import("@/app/(main)/design/suites/page") },
   { key: "ai.chat", label: "AI 对话", load: () => import("@/app/(main)/ai/chat/page") },
+  { key: "ai.export", label: "导出产物", load: () => import("@/app/(main)/ai/export/page") },
   { key: "ai.knowledge", label: "知识库管理", load: () => import("@/app/(main)/ai/knowledge/page") },
   { key: "ai.skills-market", label: "Skills 市场", load: () => import("@/app/(main)/ai/skills-market/page") },
   { key: "ai.skills-artifacts", label: "Skills 产物库", load: () => import("@/app/(main)/ai/skills-artifacts/page") },

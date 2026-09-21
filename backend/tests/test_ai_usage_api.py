@@ -4,9 +4,9 @@
 是这四列 token **唯一的读取面**。没有它们，`chat_messages` 的用量只能连库敲 SQL ——
 等于 §1.12c 白做了一半。
 
-这一组钉住七件事：
+这一组钉住九件事：
 
-1. **权限**：两条路由都挂 `ai:manage`（`/api/v1/ai` 是 §1.1b 的受管前缀），
+1. **权限**：三条查询路由都挂 `ai:manage`（`/api/v1/ai` 是 §1.1b 的受管前缀），
    无权者 403。判据落在**路由依赖树**上，不是"源码里出现过这行字"。
 2. **分页是真的**：`total` / `pages` / `page_size` 三者自洽；超上限截断不报 422；
    越界返回空页不报 404（读接口宽容）。
@@ -19,6 +19,11 @@
    （`app.core.query` 的唯一来源，§1.12b 的教训）。
 7. **汇总与列表口径一致**：同一筛选下 `summary.rows == list.total`；
    汇总覆盖**整个结果集**（不是当前页）；`gap_rows` 只数 `usage_note` 非空的行。
+8. **按（供应商, 模型）分组**：`by_model` 里 `model=None` 的行**单列一组**，
+   不并入任何已名模型（并入会让"对不上的量"消失在某个模型的数字里）；
+   分组排序是全序：行数降序 → provider 升序 → model 升序。
+9. **按天聚合**：`/usage/daily` 的 `day` 是 **UTC 日历日**字符串；跨日两行
+   （哪怕只差两分钟）不落进同一天；空结果集返回 `[]` 而不是报错。
 """
 from __future__ import annotations
 
@@ -39,6 +44,7 @@ from app.models.system import User
 
 URL = "/api/v1/ai/usage"
 SUMMARY = "/api/v1/ai/usage/summary"
+DAILY = "/api/v1/ai/usage/daily"
 
 
 # ==================== 夹具 ====================
@@ -112,17 +118,18 @@ async def _seed_rows(db, rows: list[dict]) -> None:
 
 
 # ==================== 1. 权限 ====================
-async def test_both_routes_carry_ai_manage(db):
+async def test_query_routes_carry_ai_manage(db):
     """判据落在**路由依赖树**上：受管前缀下不许有裸奔路由。
 
     抄"源码里出现过 `require_permission(\"ai:manage\")`"是判据的第二个来源 ——
-    路由改了它不跟着动。这里直接问路由自己。
+    路由改了它不跟着动。这里直接问路由自己。（`/usage/export` 的同款钉子
+    在 `test_export_csv.py`，这里只管三条查询路由。）
     """
     import app.main as main_module
 
     found: dict[str, list[str]] = {}
     for r in main_module.app.routes:
-        if getattr(r, "path", "") not in (URL, SUMMARY):
+        if getattr(r, "path", "") not in (URL, SUMMARY, DAILY):
             continue
         perms: list[str] = []
         stack = list(r.dependant.dependencies)
@@ -134,7 +141,7 @@ async def test_both_routes_carry_ai_manage(db):
             stack.extend(dep.dependencies)
         found[r.path] = perms
 
-    assert set(found) == {URL, SUMMARY}, f"路由没注册上：{sorted(found)}"
+    assert set(found) == {URL, SUMMARY, DAILY}, f"路由没注册上：{sorted(found)}"
     for path, perms in found.items():
         assert perms == ["ai:manage"], f"{path} 的权限点不对：{perms}"
 
@@ -394,3 +401,107 @@ async def test_invalid_page_is_rejected_loudly(db, bad_page):
     app = _app(db, _User("ai:manage"))
     res = await _get(app, URL, page=bad_page)
     assert res.status_code in (400, 422), res.text
+
+
+# ==================== 8. 按（供应商, 模型）分组 ====================
+async def test_summary_groups_by_model_with_null_model_as_own_group(db):
+    """`model=None` 的行**单列一组** —— 并入已名模型会让"对不上的量"消失。
+
+    排序全序：行数降序 → provider 升序 → model 升序。这里刻意造三个 1 行的
+    并列组，逼第二、三段判据生效；NULL 在 SQLite / MySQL 的 ASC 下都排最前，
+    所以 (None, None) 组落在并列组的最前面。
+    """
+    await _seed_rows(
+        db,
+        [
+            {"provider": "openai", "model": "m", "prompt_tokens": 1,
+             "completion_tokens": 2, "total_tokens": 3},
+            {"provider": "openai", "model": "m", "prompt_tokens": 4,
+             "completion_tokens": 5, "total_tokens": 9},
+            {"provider": "openai", "model": "gpt-x", "total_tokens": 5},
+            # 连上了但上游没回 usage → 计量有洞
+            {"provider": "claude", "model": "m", "usage_note": "上游未返回 usage"},
+            # 没连上：provider/model 全 NULL —— 单列一组，且**不算洞**
+            {"provider": None, "model": None},
+        ],
+    )
+    app = _app(db, _User("ai:manage"))
+    body = (await _get(app, SUMMARY)).json()
+    groups = {(g["provider"], g["model"]): g for g in body["by_model"]}
+
+    assert len(groups) == 4, "None 组必须单列，不能并入任何已名模型"
+    assert groups[("openai", "m")] == {
+        "provider": "openai", "model": "m", "rows": 2,
+        "prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12,
+        "gap_rows": 0,
+    }
+    assert groups[("claude", "m")]["gap_rows"] == 1
+    none_group = groups[(None, None)]
+    assert none_group["rows"] == 1 and none_group["gap_rows"] == 0, (
+        "没连上的行（无 usage_note）不算洞 —— 算进去会让'计量有洞'虚高"
+    )
+
+    # 全序：2 行的排最前；三个 1 行组并列，按 (provider, model) 升序，
+    # NULL 最前 → (None,None) → claude/m → openai/gpt-x。
+    assert [(g["provider"], g["model"]) for g in body["by_model"]] == [
+        ("openai", "m"), (None, None), ("claude", "m"), ("openai", "gpt-x"),
+    ], "by_model 的顺序必须是确定的：行数降序，并列按 provider → model 升序"
+
+    # 过滤条件与列表/汇总共用同一份：带上 provider 后 by_model 一起收窄。
+    narrowed = (await _get(app, SUMMARY, provider="openai")).json()
+    assert {(g["provider"], g["model"]) for g in narrowed["by_model"]} == {
+        ("openai", "m"), ("openai", "gpt-x"),
+    }
+
+
+# ==================== 9. 按天聚合（UTC 日历日）====================
+async def test_daily_aggregates_by_utc_calendar_day(db):
+    """`day` 是 UTC 日历日：23:59 与 00:01 只差两分钟，但必须落进两天。
+
+    user 行不参与（它永远没有 token，混进来只会多出假洞）。
+    """
+    from datetime import datetime
+    await _seed_rows(
+        db,
+        [
+            {"created_at": datetime(2026, 9, 1, 23, 59),
+             "provider": "openai", "model": "m",
+             "prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10},
+            {"created_at": datetime(2026, 9, 2, 0, 1),
+             "provider": "openai", "model": "m", "total_tokens": 5},
+            {"created_at": datetime(2026, 9, 2, 12, 0),
+             "provider": "openai", "model": "m", "usage_note": "上游未返回 usage"},
+            {"role": "user", "content": "问题",
+             "created_at": datetime(2026, 9, 2, 13, 0)},
+        ],
+    )
+    app = _app(db, _User("ai:manage"))
+    body = (await _get(app, DAILY)).json()
+
+    assert [d["day"] for d in body] == ["2026-09-01", "2026-09-02"], (
+        "跨 UTC 日的两行必须分开，且按天升序"
+    )
+    assert all(isinstance(d["day"], str) for d in body)
+    assert body[0] == {
+        "day": "2026-09-01", "rows": 1,
+        "prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10,
+        "gap_rows": 0,
+    }
+    d2 = body[1]
+    assert d2["rows"] == 2, "user 行不该进按天聚合（它永远没有 token）"
+    assert d2["total_tokens"] == 5
+    assert d2["gap_rows"] == 1
+    assert d2["prompt_tokens"] == 0, (
+        "当天有调用但行级没报 prompt → SUM 合计语义是 0，不是 NULL"
+    )
+
+    # 按天也要挂权限。
+    assert (await _get(_app(db, _User("some:other")), DAILY)).status_code == 403
+
+
+async def test_daily_with_no_matching_rows_is_an_empty_list(db):
+    """筛选后一行都没有时返回 `[]` —— 读接口宽容，不能 404/500。"""
+    await _seed_rows(db, [{"provider": "openai", "model": "m", "total_tokens": 1}])
+    app = _app(db, _User("ai:manage"))
+    body = (await _get(app, DAILY, provider="claude")).json()
+    assert body == []

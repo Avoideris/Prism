@@ -135,6 +135,7 @@ def test_delete_file_defaults_to_true_for_old_callers():
     """默认值仍是「连文件一起删」= 历史行为，改默认会静默改变直连接口的老调用方。
 
     前端不吃这个默认值：两个按钮各自显式传 true/false，人的选择不经过默认值。
+    Annotated 写法下签名默认值**就是真值**（不再是 Query 包装），直接断言它。
     """
     default = inspect.signature(delete_artifact).parameters["delete_file"].default
-    assert default.default is True
+    assert default is True
