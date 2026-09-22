@@ -48,6 +48,7 @@ from app.core.audit import AuditMiddleware
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import RequestContextMiddleware, setup_logging
 from app.database import Base, engine
+from app.services import browser_recorder
 
 # 结构化日志装配（§1.12a）。这里先调一次，覆盖"导入期 → lifespan 之间"的日志；
 # lifespan 里还会再调一次 —— 那时 uvicorn 已经配好自己的 logging，后调的一次才压得住
@@ -247,6 +248,10 @@ async def lifespan(app: FastAPI):
         for task in queue_tasks:
             with suppress(asyncio.CancelledError):
                 await task
+        # 录制会话是**独立子进程**（里头顶着整个 chromium），进程退出时必须显式收掉，
+        # 否则它们会变成孤儿一直占内存。close_all 会等子进程自己退、退不掉就杀整棵树，
+        # 所以丢进线程跑：别把关停路径堵在这上面。
+        await asyncio.to_thread(browser_recorder.close_all)
 
 
 async def _trim_notification_backlog() -> None:

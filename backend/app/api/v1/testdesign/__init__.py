@@ -16,7 +16,6 @@ from .apis import (
 )
 from .cases import ScriptDebugReq, debug_script, reparse_recorded_steps
 from .recording import (
-    RECORD_CHANNELS,
     LocalRecordingStartIn,
     RecorderImportIn,
     RecordingStartIn,

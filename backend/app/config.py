@@ -234,6 +234,23 @@ class Settings(BaseSettings):
     # 绝不静默截断（理由见 app/core/csv_export.py 模块 docstring ②）。
     EXPORT_MAX_ROWS: int = 20_000
 
+    # ── 脚本录制器（服务器端浏览器）──────────────────────────────────────
+    # 录制 = 服务端起一个 headless chromium（独立进程，见 services/browser_recorder.py），
+    # 画面经 CDP 出帧、前端轮询回显，输入反向转发 —— 用户本机不需要装任何东西，
+    # 录出来的脚本也是在服务器上跑的（收敛掉「自带录制器导入」与「本机 helper 上传」两条路）。
+    #
+    # headless 默认 true；设 false 是排障手段（服务器上必须真有显示器，容器里通常没有）。
+    RECORDER_HEADLESS: bool = True
+    # 视口 `宽x高`。出帧的上限也取它（bridge 用 maxWidth/maxHeight 直接交给 chromium 缩放），
+    # 换分辨率只改这一处；1280x720 是「一屏能看全一个后台页面」与出帧体积的折中。
+    RECORDER_VIEWPORT: str = "1280x720"
+    # 同时进行的录制场次上限。每场都要一整个 chromium（约 200~400MB），
+    # 这是防呆不是配额：到顶时接口回 4xx，让用户先停一场。
+    RECORDER_MAX_SESSIONS: int = 3
+    # 已结束会话在内存里保留多久（秒），便于前端在停止后仍能拉到最后一帧与最终步骤。
+    # 最小 60 秒（sweep 里兜底），别调到 0 —— 那会让「停止」的响应先于前端最后一轮轮询。
+    RECORDER_SESSION_TTL: int = 300
+
     model_config = SettingsConfigDict(
         env_file=".env", case_sensitive=True, extra="ignore"
     )

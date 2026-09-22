@@ -304,12 +304,11 @@ async def test_stop_before_upload_is_a_clear_400(session, user):
 async def test_local_stop_never_touches_subprocesses(session, user, monkeypatch):
     """`origin=local` 的 stop 不许去杀进程 —— 本机录制在服务端没有进程可杀。"""
     def boom(*_a, **_k):
-        raise AssertionError("本机录制的 stop 不该调用服务端 stop_recording")
+        raise AssertionError("本机录制的 stop 不该去停服务端录制会话")
 
-    # 打在 testdesign 的名字上，不是 browser_recorder 的：端点是
-    # `from ... import stop_recording` 直接绑进来的，改源模块属性对它没有影响，
-    # 那样的 monkeypatch 看着像在测东西，其实什么都没锁住。
-    monkeypatch.setattr("app.api.v1.testdesign.recording.stop_recording", boom)
+    # 打在 browser_recorder 的模块属性上：端点是 `browser_recorder.stop(...)` 现取的属性，
+    # 只有真把源模块换掉才拦得住（打包进 testdesign 的名字改源模块是无效的）。
+    monkeypatch.setattr("app.services.browser_recorder.stop", boom)
     data = await _start(session, user)
     await upload_recorded_script(
         data["id"], _request(RECORDED.encode()), x_record_token=_token_of(data), db=session

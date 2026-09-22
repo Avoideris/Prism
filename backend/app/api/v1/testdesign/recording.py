@@ -15,12 +15,12 @@ from app.models.system import User
 from app.models.project import Project
 from app.models.testdesign import Element, ElementPage, RecordingSession, TestCase, TestScript
 from app.services.codegen_parser import parse_codegen_script
-from app.services.browser_recorder import RecorderStartError, get_recording, recording_info, start_recording, stop_recording
+from app.services import browser_recorder
+from app.services.browser_recorder import RecorderStartError
 from app.services import local_recording
 from app.services.recorder_import import RecorderImportError, convert_recorder_json
 router = APIRouter()
 
-RECORD_CHANNELS = {"", "chrome", "msedge"}
 class RecordingStartIn(BaseModel):
     project_id: int
     name: str
@@ -54,56 +54,30 @@ async def start_browser_recording(
     user: User = Depends(require_permission("case:manage")),
     db: AsyncSession = Depends(get_db),
 ):
-    """**服务端录制**：在后端所在机器上起 Playwright codegen。
+    """**服务端录制**：在后端所在机器上起一个 headless chromium（见 services/browser_recorder.py）。
 
-    容器部署下这条路需要镜像里有 Xvfb + x11vnc + noVNC（构建开关
-    `WITH_RECORDER_VNC`）并且 `ENABLE_RECORDER_VNC=true`，用户隔着 noVNC 网页操作。
-    不想在服务器上驮这套依赖的，用 `/recordings/local`（本机录制）。
+    `browser_channel` 只为了兼容旧前端而留着，值被忽略：录制一律用 Playwright 自带内核 ——
+    让用户挑浏览器内核在服务器侧没有意义（那是「本机录制」才有的自由度）。
     """
     parsed = urlparse(data.url.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return {"code": 400, "message": "请输入完整的 http/https 地址", "data": None}
-    channel = (data.browser_channel or "").strip()
-    if channel not in RECORD_CHANNELS:
-        return {
-            "code": 400,
-            "message": f"不支持的录制浏览器 {channel!r}，只能是 chrome / msedge 或留空（自带内核）",
-            "data": None,
-        }
     try:
-        # start_recording 里有 2 秒探活（确认 codegen 没有起来就退），
+        # `start` 要等 bridge 报 ready（浏览器真的开好了）才算成功，最长几秒，
         # 放到线程里跑，别把单 worker 的事件循环堵住。
         recording = await asyncio.to_thread(
-            start_recording,
+            browser_recorder.start,
             data.project_id,
             data.name.strip() or "录制 UI 用例",
             data.url.strip(),
-            channel,
         )
+    except browser_recorder.RecorderLimitError as exc:
+        return {"code": 400, "message": str(exc), "data": None}
     except RecorderStartError as exc:
-        # 本机发行版缺失是勾了「本机 Chrome」之后最常见的失败，而 codegen 只会丢
-        # 一堆英文 node 栈。把可操作的那句话排在前面，别让用户去读栈。
-        hint = ""
-        low = (exc.detail or "").lower()
-        if channel and ("executable doesn't exist" in low or "channel" in low):
-            label = "Chrome" if channel == "chrome" else "Edge"
-            hint = (
-                f"本机没找到 {label}（或它不在默认安装位置）。"
-                f"取消勾选「用本机 {label} 录制」即可改用 Playwright 自带内核。原始报错："
-            )
-        elif "$display" in low or "x server" in low or "xvfb" in low:
-            # 容器里默认不带虚拟屏幕（WITH_RECORDER_VNC=false）。codegen 是有头浏览器，
-            # 没有 X server 就起不来，原始报错是一句英文 node 栈，用户看不出该改哪里。
-            hint = (
-                "服务器上没有可用的图形环境：codegen 是有头浏览器，需要镜像带虚拟屏幕"
-                "（构建参数 WITH_RECORDER_VNC=true）并设置 ENABLE_RECORDER_VNC=true。"
-                "更省事的做法是改用「我的电脑」录制，服务器一侧不需要任何浏览器依赖。原始报错："
-            )
         return {
             "code": 500,
             "message": (
-                hint
-                + f"Playwright 录制进程启动后立即退出（退出码 {exc.exit_code}）："
+                f"Playwright 录制进程启动失败（退出码 {exc.exit_code}）："
                 + f"{exc.detail or '子进程没有任何输出'}"
             ),
             "data": None,
@@ -129,7 +103,7 @@ async def start_browser_recording(
         )
     )
     await db.flush()
-    return {"code": 200, "message": "浏览器已打开，请开始操作", "data": recording_info(recording)}
+    return {"code": 200, "message": "浏览器已打开，请开始操作", "data": browser_recorder.info(recording.id)}
 
 
 class LocalRecordingStartIn(BaseModel):
@@ -296,9 +270,9 @@ async def get_browser_recording(
     顺序不能反：服务端录制的**实时**状态（进程是不是已经自己退了）只有内存里那份
     知道，库里的行只记「开始过」。
     """
-    recording = get_recording(recording_id)
+    recording = browser_recorder.get(recording_id)
     if recording:
-        return {"code": 200, "message": "success", "data": recording_info(recording)}
+        return {"code": 200, "message": "success", "data": browser_recorder.info(recording.id)}
     session = await local_recording.get_session(db, recording_id)
     if session is None:
         raise NotFoundError("录制会话不存在或已过期")
@@ -535,14 +509,14 @@ async def stop_browser_recording(
         return result
 
     try:
-        recording, script = await asyncio.to_thread(stop_recording, recording_id)
+        recording, script = await asyncio.to_thread(browser_recorder.stop, recording_id)
     except KeyError:
         raise NotFoundError("录制会话不存在或服务已重启")
     if not script:
-        info = recording_info(recording)
+        info = browser_recorder.info(recording.id)
         # 分清两种「没脚本」：进程自己死了（环境问题，要给日志）vs 用户没操作（提示重来）
         reason = (
-            f"录制进程已退出（退出码 {info['exit_code']}）：{info['error'] or '子进程没有任何输出'}"
+            f"录制进程已退出：{info['error'] or '子进程没有任何输出'}"
             if info["error"]
             else "请至少在浏览器中完成一次操作后再停止录制"
         )
