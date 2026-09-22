@@ -14,6 +14,7 @@ import openpyxl
 
 from app.api.v1.skills.artifacts import _docx_to_html
 from app.services.skill_export import export_reply
+from tests.test_skill_export import _has_font
 
 def test_br_variants_all_convert_to_newlines():
     md = (
@@ -51,7 +52,11 @@ def test_preview_payload_shapes():
     鉴权/会话归属属于 API 测试范畴。
     """
     md = "| 用例 | 预期 |\n|---|---|\n| TC1 | 通过 |"
-    produced, errors = export_reply(md, ["xlsx", "docx", "pdf", "xmind"], "预览")
+    # pdf 这一路要中文字体（to_pdf 硬编码 C:/Windows/Fonts，缺字体时诚实报错）——
+    # CI 的 Linux runner 没有，与 test_skill_export.needs_pdf_font 是同一个判断。
+    # 只摘 pdf、不整体 skip：xlsx/docx/xmind 的形状跟字体无关，不该给 pdf 陪葬。
+    formats = ["xlsx", "docx", "pdf", "xmind"] if _has_font() else ["xlsx", "docx", "xmind"]
+    produced, errors = export_reply(md, formats, "预览")
     assert not errors
     by_ext = {p["filename"].rsplit(".", 1)[-1]: p for p in produced}
     # bytes 类：base64 可解、是各自格式的魔数
@@ -59,10 +64,12 @@ def test_preview_payload_shapes():
     assert xlsx_bytes[:2] == b"PK", "xlsx 是 zip 容器"
     xmind_bytes = base64.b64decode(base64.b64encode(by_ext["xmind"]["data"]))
     assert xmind_bytes[:2] == b"PK", "xmind 是 zip 容器"
-    assert by_ext["pdf"]["data"][:5] == b"%PDF-"
+    if "pdf" in by_ext:
+        assert by_ext["pdf"]["data"][:5] == b"%PDF-"
     # 全部能无损转 base64（端点里的打包方式）
     for ext in ("xlsx", "pdf", "xmind"):
-        assert isinstance(base64.b64encode(by_ext[ext]["data"]), bytes)
+        if ext in by_ext:
+            assert isinstance(base64.b64encode(by_ext[ext]["data"]), bytes)
 
 
 def test_docx_preview_html_turns_cell_newlines_into_br():
