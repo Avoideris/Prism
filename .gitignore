@@ -122,6 +122,10 @@ dist/
 .cli-manager/
 .workflow/
 .zcode/
+
+# ==== 项目文档不入库（2026-09-21 用户拍板）====
+# docs/ 是本地文档（需求/设计/部署指南），不推 GitHub，磁盘保留。
+docs/
 # ==== 与本项目无关的本机文件（如需共享请删掉对应行）====
 update-claude.bat
 新建文本文档*.js
