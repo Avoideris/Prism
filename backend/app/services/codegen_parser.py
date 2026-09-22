@@ -339,11 +339,20 @@ _SKIP_METHODS = {
 }
 
 
-def _title(action: str, locator: ParsedLocator | None, value: str) -> str:
+def step_title(action: str, locator_name: str | None = None, value: str = "") -> str:
+    """步骤标题：解析结果与实时录制面板共用同一份标签表。
+
+    面板要显示「点击「登录」」，生成步骤后也得是同一句；各写一份必然迟早对不上，
+    所以公开这一个入口给录制侧调用。
+    """
     label = _ACTION_LABEL.get(action, action)
-    if locator is not None:
-        return f"{label}「{locator.name}」"[:128]
+    if locator_name:
+        return f"{label}「{locator_name}」"[:128]
     return f"{label} {value}".strip()[:128]
+
+
+def _title(action: str, locator: ParsedLocator | None, value: str) -> str:
+    return step_title(action, locator.name if locator is not None else None, value)
 
 
 def _make_step(action: str, locator: ParsedLocator | None = None, value: str = "") -> ParsedStep:
