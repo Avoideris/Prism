@@ -1,14 +1,24 @@
-"""浏览器/本地录制：起停、脚本上传、步骤物化、录制 JSON 导入。"""
+"""浏览器录制：起停、实时画面与输入转发、步骤物化。
+
+录制只有**一条路**：bridge 子进程在后端所在机器上开一个 headless chromium
+（见 `services/browser_recorder.py`），画面经 CDP 出帧、前端轮询取帧回显、输入反向转发。
+并存的「本机 helper 回传脚本」与「浏览器自带录制器导入 JSON」两条路已删除：三者产物
+完全相同，差别只在各自的环境要求，用户要记的是「哪种环境该走哪条」——收益是零，成本是
+三套端点、三套前端分支与三套排障口径。
+"""
 import asyncio
 import json
+from datetime import timedelta
 from urllib.parse import urlparse
-from fastapi import APIRouter, Depends, Header, Request
+
+from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.api.v1.auth import require_permission
 from app.config import settings
-from app.core.exceptions import BadRequestError, ConflictError, NotFoundError, UnauthorizedError
+from app.core.exceptions import BadRequestError, NotFoundError
 from app.database import get_db
 from app.models.mixins import utcnow
 from app.models.system import User
@@ -17,35 +27,33 @@ from app.models.testdesign import Element, ElementPage, RecordingSession, TestCa
 from app.services.codegen_parser import parse_codegen_script
 from app.services import browser_recorder
 from app.services.browser_recorder import RecorderStartError
-from app.services import local_recording
-from app.services.recorder_import import RecorderImportError, convert_recorder_json
+
 router = APIRouter()
+
+# ── 输入事件的边界 ──────────────────────────────────────────────────────
+# 事件形状与 bridge 的 stdin 协议逐字一致（`app/runner/recorder_bridge.py` 的 `dispatch`）：
+#   {"type":"mouse","action":"move|down|up|wheel","x","y","button","clickCount","mods","dx","dy"}
+#   {"type":"key","action":"down|up|char","key","code","vk","mods","text"}
+#   {"type":"text","text"}
+# 这里是**唯一一次**校验：越界一律 400，绝不把可疑数据转给子进程。转发出去的字段由本层
+# 按白名单重新拼装（不是原样透传），所以「客户端指定任意 CDP 方法」在结构上就不可能。
+_MAX_EVENTS = 64
+_MAX_BATCH_BYTES = 16 * 1024
+_MAX_COORD = 4096.0
+_MAX_KEY_CHARS = 64
+_MAX_TEXT_CHARS = 4096
+_MOUSE_ACTIONS = {"move", "down", "up", "wheel"}
+_KEY_ACTIONS = {"down", "up", "char"}
+_BUTTONS = {"left", "middle", "right"}
+_MODS = {"alt", "ctrl", "meta", "shift"}
+# 帧响应一律不缓存：少了它浏览器会把 204/200 缓存起来，画面停在某一帧不动。
+_NO_STORE = {"Cache-Control": "no-store"}
+
 
 class RecordingStartIn(BaseModel):
     project_id: int
     name: str
     url: str
-    # 前端那个「用本机 Chrome 录制」勾选框。给默认值是硬要求：
-    # 旧前端（浏览器里缓存的旧 JS）不会带这个字段，不给默认会直接 422。
-    browser_channel: str = ""
-
-
-@router.get("/recordings/capabilities")
-async def recorder_capabilities(user: User = Depends(require_permission("case:manage"))) -> dict:
-    """录制位置的默认值该给哪个 —— 由服务端环境决定，不让前端猜。
-
-    注册顺序必须在 `GET /recordings/{recording_id}` **之前**：FastAPI 按声明顺序
-    匹配，反过来的话 "capabilities" 会被当成 recording_id 吃掉，永远返回 404。
-
-    前端拿到 server_recording=true 就默认「服务器浏览器」（点一下直接弹窗，最省事），
-    false 就默认「我的电脑」并把 reason 显示出来（用户才知道不是坏了）。
-    """
-    ready, reason = local_recording.server_recording_ready()
-    return {
-        "code": 200,
-        "message": "ok",
-        "data": {"server_recording": ready, "reason": reason},
-    }
 
 
 @router.post("/recordings/start")
@@ -54,14 +62,18 @@ async def start_browser_recording(
     user: User = Depends(require_permission("case:manage")),
     db: AsyncSession = Depends(get_db),
 ):
-    """**服务端录制**：在后端所在机器上起一个 headless chromium（见 services/browser_recorder.py）。
+    """起一场录制：在后端所在机器上开一个 headless chromium（见 services/browser_recorder.py）。
 
-    `browser_channel` 只为了兼容旧前端而留着，值被忽略：录制一律用 Playwright 自带内核 ——
-    让用户挑浏览器内核在服务器侧没有意义（那是「本机录制」才有的自由度）。
+    启动失败必须把 bridge 的**日志尾巴**带回给前端：两种失败（没装内核、缺动态库）在
+    用户眼里长得一样，只回一句「启动失败」时唯一能自救的线索就丢了。绝不允许出现
+    「接口说已打开、而进程两秒前就退了」——前端会一直转「正在录制」到超时。
     """
     parsed = urlparse(data.url.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return {"code": 400, "message": "请输入完整的 http/https 地址", "data": None}
+    if await db.get(Project, data.project_id) is None:
+        raise NotFoundError("项目不存在")
+
     try:
         # `start` 要等 bridge 报 ready（浏览器真的开好了）才算成功，最长几秒，
         # 放到线程里跑，别把单 worker 的事件循环堵住。
@@ -88,6 +100,7 @@ async def start_browser_recording(
             "message": f"无法启动 Playwright 录制：{type(exc).__name__}: {exc}。请先安装 playwright 并执行 playwright install chromium",
             "data": None,
         }
+
     # 会话登记进库：进程句柄仍然只在内存里（实时状态靠它），库里这行是为了在后端
     # 重启后还能说清「录制进程丢了」而不是「会话不存在」。
     db.add(
@@ -99,191 +112,266 @@ async def start_browser_recording(
             url=recording.url,
             origin="server",
             status="pending",
-            expires_at=utcnow() + local_recording.SESSION_TTL,
+            # 内存态过了保留期就被 sweep 掉了，库里这行也就只用来解释「进程丢了」。
+            expires_at=utcnow() + timedelta(seconds=max(60, int(settings.RECORDER_SESSION_TTL))),
         )
     )
-    await db.flush()
-    return {"code": 200, "message": "浏览器已打开，请开始操作", "data": browser_recorder.info(recording.id)}
-
-
-class LocalRecordingStartIn(BaseModel):
-    project_id: int
-    name: str = "录制 UI 用例"
-    url: str
-
-
-def _client_base_url(request: Request) -> str:
-    """客户端脚本该往哪个地址回传。
-
-    优先用浏览器页面的 Origin：**用户的机器就是开着这个页面的那台机器**，页面能访问到
-    的地址，客户端脚本一定也能访问到。反过来，后端自己看到的地址（`request.url`）在
-    容器里是 `backend:3088` 这种内网名，或者只绑回环的 `127.0.0.1:3088`——写进脚本
-    用户机器上根本连不上。
-
-    容器部署下浏览器打的是前端 3066，`/api/v1` 由前端的 Next.js rewrites 转发到内网
-    后端（见 `frontend/next.config.js`），所以 Origin 这条路对本机和服务器部署都成立。
-    """
-    origin = (request.headers.get("origin") or "").strip()
-    if origin.startswith("http"):
-        return origin.rstrip("/")
-    referer = (request.headers.get("referer") or "").strip()
-    if referer.startswith("http"):
-        ref = urlparse(referer)
-        if ref.scheme and ref.netloc:
-            return f"{ref.scheme}://{ref.netloc}"
-    # 兜底：反代给的转发头，最后才是后端自己看到的地址。
-    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
-    return f"{proto}://{host}"
-
-
-@router.post("/recordings/local")
-async def start_local_recording(
-    data: LocalRecordingStartIn,
-    request: Request,
-    user: User = Depends(require_permission("case:manage")),
-    db: AsyncSession = Depends(get_db),
-):
-    """开一个**本机录制**会话：浏览器在用户自己电脑上开，服务器只等脚本回传。
-
-    与 `/recordings/start`（服务端录制）的分工：
-      - 服务端录制：浏览器跑在后端容器里，要 Xvfb + noVNC 才看得见、点得动；
-      - 本机录制：浏览器跑在用户机器上，服务器一个浏览器依赖都不需要。
-    两条路的产物完全一样（一段 `--target=python-pytest` 脚本），因此 `stop` 之后
-    建用例、建元素、解析步骤全部共用同一套实现。
-
-    本端点只发"作业单"：会话行 + 一次性回传 token + 两个平台的客户端脚本原文。
-    """
-    parsed = urlparse(data.url.strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return {"code": 400, "message": "请输入完整的 http/https 地址", "data": None}
-    if await db.get(Project, data.project_id) is None:
-        raise NotFoundError("项目不存在")
-
-    await local_recording.sweep_expired_sessions(db)
-
-    session_id = local_recording.new_session_id()
-    token = local_recording.issue_token()
-    session = RecordingSession(
-        id=session_id,
-        project_id=data.project_id,
-        user_id=user.id,
-        name=data.name.strip() or "录制 UI 用例",
-        url=data.url.strip(),
-        origin="local",
-        status="pending",
-        token_hash=local_recording.hash_token(token),
-        expires_at=utcnow() + local_recording.SESSION_TTL,
-    )
-    db.add(session)
-    await db.flush()
-
-    pin = local_recording.playwright_pin()
-    target = local_recording.upload_url(
-        _client_base_url(request), settings.API_V1_PREFIX, session_id
-    )
-    info = local_recording.session_info(session)
-    info.update(
-        {
-            "upload_url": target,
-            "playwright_version": pin,
-            "expires_at": session.expires_at.isoformat() if session.expires_at else None,
-            # token 明文只在这里出现一次：库里只有 sha256。
-            "powershell": local_recording.render_powershell(session.url, target, token, pin),
-            "shell": local_recording.render_shell(session.url, target, token, pin),
-        }
-    )
-    return {"code": 200, "message": "已创建本机录制会话", "data": info}
-
-
-@router.post("/recordings/{recording_id}/upload")
-async def upload_recorded_script(
-    recording_id: str,
-    request: Request,
-    x_record_token: str = Header(..., alias="X-Record-Token"),
-    client_version: str = "",
-    error: str = "",
-    db: AsyncSession = Depends(get_db),
-):
-    """客户端把录制好的 codegen 脚本回传到这里。
-
-    **无登录态、只认一次性 token**——调用方是用户机器上的 PowerShell / curl，没有
-    浏览器会话；把长期 JWT 写进一个会落在 `%TEMP%`、还可能被贴进聊天的脚本里更危险。
-    同 `api/v1/ci.py` 的 Webhook 端点（`X-CI-Token`）一个口径，但权限收得更紧：
-    一次性、2 小时、绑定单个会话、只能写这一个字段、用完即烧。
-
-    回传内容不在这里执行、也不在这里解析：解析发生在 `stop`（`ast` 静态分析）。
-    """
-    session = await local_recording.get_session(db, recording_id)
-    if session is None:
-        raise NotFoundError("录制会话不存在")
-    if session.origin != "local":
-        raise BadRequestError("该会话是服务端录制，不接受脚本回传")
-    if not local_recording.token_matches(x_record_token, session.token_hash):
-        # 定长比较（见 local_recording.token_matches）：token 是可以反复试的输入。
-        raise UnauthorizedError("无效或已失效的录制回传 Token")
-    if session.expires_at and session.expires_at < utcnow():
-        session.status = "expired"
-        raise UnauthorizedError("录制会话已过期，请在页面上重新开始录制")
-    if session.status != "pending":
-        raise ConflictError("该会话已经收到过脚本，请在页面上点「生成用例」")
-
-    session.client_version = (client_version or "").strip()[:32] or None
-
-    body = await request.body()
-    if len(body) > local_recording.MAX_SCRIPT_BYTES:
-        raise BadRequestError(
-            f"脚本太大（{len(body)} 字节）：正常录制产物只有几 KB，"
-            f"上限 {local_recording.MAX_SCRIPT_BYTES} 字节"
-        )
-    script = body.decode("utf-8", errors="replace").strip()
-    if not script:
-        # 客户端脚本失败时也会回传（带 error），此时不烧 token：用户修好环境后
-        # 可以拿同一条命令重试，不用回页面重开会话。
-        session.error = (error or "").strip()[:2000] or "回传内容为空"
-        await db.flush()
-        raise BadRequestError(f"没有收到脚本内容：{session.error}")
-
-    session.script = script
-    session.status = "uploaded"
-    session.error = (error or "").strip()[:2000] or None
-    # 单次使用由 status 守着（上面的 `status != "pending"` 分支），不清掉 token_hash：
-    # 清了以后重传就撞在"token 无效"上，而真实场景里最常见的重传是"服务器收到了、
-    # 客户端没看到 200 的网络抖动"，用户看到的应该是「已经收到过脚本」而不是「Token 无效」。
-    # 留着 hash 也没放宽权限：status 已经不是 pending，这个 token 再也写不进任何东西。
     await db.flush()
     return {
         "code": 200,
-        "message": "已收到录制脚本，请回到平台页面点「生成用例」",
-        "data": local_recording.session_info(session),
+        "message": "浏览器已打开，请开始操作",
+        "data": {
+            "id": recording.id,
+            "status": recording.status,
+            "viewport": dict(recording.viewport),
+            "started_at": recording.started_at,
+        },
     }
 
 
+@router.get("/recordings/{recording_id}/frame")
+async def get_recording_frame(
+    recording_id: str,
+    since: int = 0,
+    _: User = Depends(require_permission("case:manage")),
+):
+    """取一帧画面。没有更新的帧回 **204**（零字节），前端那一拍直接省掉一次传输。
+
+    `since` 是前端手上那帧的 `X-Frame-Seq`；`latest_frame` 只回更新的帧，所以同一帧
+    不会被重复拉走。这个端点同时是「有客户端在看」的唯一信号：bridge 在没人取帧时
+    会停掉 CDP 出帧（省编码与带宽），下一次取帧把它唤醒。
+    """
+    frame = await asyncio.to_thread(browser_recorder.latest_frame, recording_id, since)
+    if frame is None:
+        # 两种「没帧」必须分开：会话不在（404，前端该收工）vs 帧还没变（204，继续轮询）。
+        if browser_recorder.get(recording_id) is None:
+            raise NotFoundError("录制会话不存在或已结束")
+        return Response(status_code=204, headers=_NO_STORE)
+    seq, data = frame
+    return Response(
+        content=data,
+        media_type="image/jpeg",
+        headers={**_NO_STORE, "X-Frame-Seq": str(seq)},
+    )
+
+
+
+
+def _reject(reason: str) -> None:
+    raise BadRequestError(f"输入事件不合法：{reason}")
+
+
+def _bounded(event: dict, key: str, low: float, high: float) -> float:
+    """取一个范围内的小数。`NaN`/`inf` 会被范围比较自然挡掉，不用单独判。"""
+    value = event.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        _reject(f"{key} 必须是 {low}~{high} 之间的数字")
+    return float(value)
+
+
+def _mods(event: dict) -> list[str]:
+    raw = event.get("mods") or []
+    if not isinstance(raw, list):
+        _reject("mods 必须是数组")
+    mods: list[str] = []
+    for name in raw:
+        text = str(name).lower()
+        if text not in _MODS:
+            _reject(f"mods 只支持 {sorted(_MODS)}，收到「{name}」")
+        if text not in mods:
+            mods.append(text)
+    return mods
+
+
+def _text_field(event: dict, key: str, limit: int) -> str:
+    value = event.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        _reject(f"{key} 必须是字符串")
+    if len(value) > limit:
+        _reject(f"{key} 过长（{len(value)} 字符，上限 {limit}）")
+    return value
+
+
+def _mouse_event(event: dict) -> dict:
+    action = str(event.get("action") or "move")
+    if action not in _MOUSE_ACTIONS:
+        _reject(f"mouse 的 action 只支持 {sorted(_MOUSE_ACTIONS)}，收到「{action}」")
+    button = str(event.get("button") or "left").lower()
+    if button not in _BUTTONS:
+        _reject(f"button 只支持 {sorted(_BUTTONS)}，收到「{button}」")
+    out = {
+        "type": "mouse",
+        "action": action,
+        "x": _bounded(event, "x", 0.0, _MAX_COORD),
+        "y": _bounded(event, "y", 0.0, _MAX_COORD),
+        "button": button,
+        "mods": _mods(event),
+    }
+    if action in {"down", "up"}:
+        clicks = event.get("clickCount", 1)
+        if isinstance(clicks, bool) or not isinstance(clicks, int) or not 1 <= clicks <= 3:
+            _reject("clickCount 只支持 1~3")
+        out["clickCount"] = clicks
+    if action == "wheel":
+        out["dx"] = _bounded(event, "dx", -_MAX_COORD, _MAX_COORD)
+        out["dy"] = _bounded(event, "dy", -_MAX_COORD, _MAX_COORD)
+    return out
+
+
+def _key_event(event: dict) -> dict:
+    action = str(event.get("action") or "down")
+    if action not in _KEY_ACTIONS:
+        _reject(f"key 的 action 只支持 {sorted(_KEY_ACTIONS)}，收到「{action}」")
+    out = {"type": "key", "action": action, "mods": _mods(event)}
+    for key in ("key", "code"):
+        text = _text_field(event, key, _MAX_KEY_CHARS)
+        if text:
+            out[key] = text
+    vk = event.get("vk")
+    if vk is not None:
+        if isinstance(vk, bool) or not isinstance(vk, int) or not 0 <= vk <= 0xFFFF:
+            _reject("vk 必须是 0~65535 的整数")
+        out["vk"] = vk
+    text = _text_field(event, "text", _MAX_TEXT_CHARS)
+    if text and action != "up":
+        out["text"] = text
+    return out
+
+
+def _text_event(event: dict) -> dict:
+    text = _text_field(event, "text", _MAX_TEXT_CHARS)
+    if not text:
+        _reject("text 事件必须带非空 text")
+    return {"type": "text", "text": text}
+
+
+def _validated_events(raw: list[dict]) -> list[dict]:
+    """一批原始事件 → 一批可直接下发给 bridge 的事件（越界抛 400）。"""
+    if len(raw) > _MAX_EVENTS:
+        _reject(f"单批最多 {_MAX_EVENTS} 条，收到 {len(raw)} 条")
+    # 按**原样**体积算，比转发出去的那一行只大不小：夹带未知字段占的体积也算在里面。
+    size = len(json.dumps(raw, ensure_ascii=False).encode("utf-8"))
+    if size > _MAX_BATCH_BYTES:
+        _reject(f"单批最大 {_MAX_BATCH_BYTES} 字节，收到 {size} 字节")
+
+    events: list[dict] = []
+    for index, event in enumerate(raw):
+        kind = str(event.get("type") or "")
+        if kind == "mouse":
+            events.append(_mouse_event(event))
+        elif kind == "key":
+            events.append(_key_event(event))
+        elif kind == "text":
+            events.append(_text_event(event))
+        else:
+            _reject(f"第 {index + 1} 条的类型「{kind}」不在白名单（mouse/key/text）")
+    return events
+
+
+class RecordingInputIn(BaseModel):
+    events: list[dict]
+
+
+@router.post("/recordings/{recording_id}/input")
+async def send_recording_input(
+    recording_id: str,
+    data: RecordingInputIn,
+    _: User = Depends(require_permission("case:manage")),
+):
+    """把一批输入事件转给录制进程，回 `{accepted:n}`。
+
+    `accepted` 可能小于送来的条数（会话刚结束、写队列被挤爆），前端不必重试：输入是
+    实时信号，补发一批过期坐标只会把点击打到别的元素上。
+    """
+    if browser_recorder.get(recording_id) is None:
+        raise NotFoundError("录制会话不存在或已结束")
+    events = _validated_events(data.events)
+    accepted = await asyncio.to_thread(browser_recorder.submit_input, recording_id, events)
+    return {"code": 200, "message": "success", "data": {"accepted": accepted}}
+
+
+# 静态路径必须声明在 `GET /recordings/{recording_id}` **之前**：FastAPI 按声明顺序匹配，
+# 反过来的话 "start" 会被当成 recording_id 吃掉，永远进不到这个端点。
 @router.get("/recordings/{recording_id}")
 async def get_browser_recording(
     recording_id: str,
+    since: int = 0,
     _: User = Depends(require_permission("case:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """录制状态轮询。两种来源共用：先看服务端进程，再看库里的会话行。
 
-    顺序不能反：服务端录制的**实时**状态（进程是不是已经自己退了）只有内存里那份
+    顺序不能反：**实时**状态（进程是不是已经自己退了、收到了哪些动作）只有内存里那份
     知道，库里的行只记「开始过」。
+
+    `since` 是前端已经拿到的步骤数，只回增量（游标只增不减）。
     """
-    recording = browser_recorder.get(recording_id)
-    if recording:
-        return {"code": 200, "message": "success", "data": browser_recorder.info(recording.id)}
-    session = await local_recording.get_session(db, recording_id)
+    info = await asyncio.to_thread(browser_recorder.info, recording_id, since)
+    if info is not None:
+        return {"code": 200, "message": "success", "data": _wire_info(info)}
+    session = await db.get(RecordingSession, recording_id)
     if session is None:
         raise NotFoundError("录制会话不存在或已过期")
-    info = local_recording.session_info(session)
-    if session.origin == "server" and session.status == "pending":
-        # 库里说还在录，内存里却查不到进程 —— 后端在录制期间重启过（dev 的 --reload
-        # 或生产滚更）。以前这里只会回一句「会话不存在或服务已重启」，用户看着
-        # 「正在录制」转圈到超时；现在说清楚，并让前端能直接引导重开。
-        info["status"] = "stopped"
-        info["error"] = "后端在录制期间重启过，服务端录制进程已丢失，请重新开始录制"
-    return {"code": 200, "message": "success", "data": info}
+    return {"code": 200, "message": "success", "data": _orphan_info(session)}
+
+
+# 库里那行还在、内存里却没有进程的成因。大多是「后端在录制期间重启过」（dev 的 --reload
+# 或生产滚更）：以前这里只会回一句「会话不存在或服务已重启」，用户看着「正在录制」转圈到
+# 超时；现在说清楚，并让前端能直接引导重开。
+_ORPHAN_REASONS = {
+    "pending": "后端在录制期间重启过，服务端录制进程已丢失，请重新开始录制",
+    "expired": "录制会话已过期，请重新开始录制",
+}
+
+
+def _orphan_info(session: RecordingSession) -> dict:
+    """只剩库行的会话：状态取「已停止」，字段与实时快照同形，前端一套渲染。"""
+    started_at = session.created_at.timestamp() if session.created_at else None
+    return {
+        "id": session.id,
+        "project_id": session.project_id,
+        "name": session.name,
+        "url": session.url,
+        "current_url": session.url,
+        "status": "stopped",
+        "error": _ORPHAN_REASONS.get(session.status, ""),
+        "started_at": started_at,
+        "duration_seconds": (
+            max(0, round((utcnow() - session.created_at).total_seconds()))
+            if session.created_at
+            else 0
+        ),
+        "frame_seq": 0,
+        "viewport": {},
+        "capture_version": "",
+        "actions_total": 0,
+        "step_count": 0,
+        "step_cursor": 0,
+        "steps": [],
+        "warnings": [],
+        "script_ready": bool((session.script or "").strip()),
+    }
+
+
+def _wire_info(info: dict) -> dict:
+    """内存快照 → 接口面。只做两件事：`element` 改名 `locator_label`（`element` 在本仓
+    是领域实体 Element，步骤里那个字段其实是定位器的展示名，同名会读错），以及补上
+    `step_cursor` = 这一轮之后前端手上的步骤数（也就是下一轮该传的 `since`）。"""
+    steps = [
+        {
+            "action": step["action"],
+            "title": step["title"],
+            "value": step["value"],
+            "locator_label": step.get("element", ""),
+        }
+        for step in info["steps"]
+    ]
+    payload = {key: value for key, value in info.items() if key != "steps"}
+    payload["steps"] = steps
+    payload["step_cursor"] = info["step_count"]
+    return payload
 
 
 async def _materialize_recorded_steps(
@@ -365,10 +453,10 @@ async def _materialize_recording(
     url: str,
     script: str,
 ) -> dict:
-    """把一段 codegen 脚本变成「脚本模板 + 可执行 UI 用例 + 元素」。
+    """把一段录制脚本变成「脚本模板 + 可执行 UI 用例 + 元素」。
 
-    本机录制与服务端录制共用这一份实现：两者的产物就是同一段
-    `--target=python-pytest` 文本，差别只在浏览器开在谁的机器上。
+    录制只有一条路，所以这里没有分支：产物就是一段 `--target=python-pytest` 文本，
+    生成脚本的那一端（bridge / 会话管理器的纯函数）换过几轮，这一段一直是同一份实现。
     """
     template = TestScript(
         project_id=project_id,
@@ -414,100 +502,17 @@ async def _materialize_recording(
     }
 
 
-class RecorderImportIn(BaseModel):
-    project_id: int
-    name: str = ""
-    recorder_json: str
-
-
-@router.post("/recordings/import")
-async def import_recorder_json(
-    data: RecorderImportIn,
-    _: User = Depends(require_permission("case:manage")),
-    db: AsyncSession = Depends(get_db),
-):
-    """导入浏览器自带录制器（DevTools → 录制器/Recorder）导出的 JSON，直接生成 UI 用例。
-
-    这是三条录制路里唯一**本机零安装**且浏览器开在用户自己电脑上的：
-      - 服务端录制：浏览器在后端机器上，远程部署时要 Xvfb + noVNC 才看得见；
-      - 本机录制：浏览器在用户机器上，但要本机装 Python + playwright + 内核；
-      - 本端点：Chrome/Edge 自带录制器录完导出 JSON，用户机器上什么都不用装。
-
-    产物仍是同一段 pytest 文本，所以建脚本模板、建用例、建元素、解析步骤全部复用
-    `_materialize_recording`——多一种录制来源，不多一条解析链路。
-    """
-    if await db.get(Project, data.project_id) is None:
-        raise NotFoundError("项目不存在")
-
-    raw = data.recorder_json or ""
-    size = len(raw.encode("utf-8"))
-    if size > local_recording.MAX_SCRIPT_BYTES:
-        # 与脚本回传同一个上限：导出的录制正常是几十 KB，来多少收多少会把库和解析都拖垮
-        return {
-            "code": 400,
-            "message": (
-                f"录制文件太大（{size} 字节）：正常导出只有几十 KB，"
-                f"上限 {local_recording.MAX_SCRIPT_BYTES} 字节"
-            ),
-            "data": None,
-        }
-
-    try:
-        converted = convert_recorder_json(raw)
-    except RecorderImportError as exc:
-        # 用户能自己修的输入问题（选错导出格式、录制为空），照实说清怎么改
-        return {"code": 400, "message": str(exc), "data": None}
-
-    name = ((data.name or "").strip() or converted.title)[:128]
-    result = await _materialize_recording(
-        db,
-        project_id=data.project_id,
-        name=name,
-        url=converted.url,
-        script=converted.script,
-    )
-    # 两段 warning 都要给：转换阶段的是「哪几步没导进来」，解析阶段的是「哪几行没成步骤」
-    result["data"]["warnings"] = [*converted.warnings, *result["data"].get("warnings", [])]
-    result["message"] = f"已导入 {converted.action_count} 个录制操作，{result['message']}"
-    return result
-
-
 @router.post("/recordings/{recording_id}/stop")
 async def stop_browser_recording(
     recording_id: str,
     _: User = Depends(require_permission("case:manage")),
     db: AsyncSession = Depends(get_db),
 ):
-    """结束录制并生成用例。
+    """结束录制并生成用例：杀掉 bridge 进程树，脚本就地从已收到的动作生成。
 
-    两种来源在这里合流：
-      - 本机录制：脚本早就由客户端 POST 回来了，这里只是"确认生成"，不碰任何进程；
-      - 服务端录制：先按进程树杀掉 codegen，再从产物文件里读脚本。
+    脚本是动作的派生物，所以 bridge 死了也照样能出脚本；出不来只有一种情况 —— 用户一次
+    操作都没做，那要照实说清是哪一种（进程自己退了 vs 没操作），否则用户会以为功能坏了。
     """
-    session = await local_recording.get_session(db, recording_id)
-    if session is not None and session.origin == "local":
-        script = (session.script or "").strip()
-        if not script:
-            return {
-                "code": 400,
-                "message": (
-                    f"还没有收到录制脚本：{session.error}"
-                    if session.error
-                    else "还没有收到录制脚本：请先在本机跑完录制命令（浏览器关闭后会自动回传）"
-                ),
-                "data": local_recording.session_info(session),
-            }
-        result = await _materialize_recording(
-            db,
-            project_id=session.project_id,
-            name=session.name,
-            url=session.url,
-            script=script,
-        )
-        session.status = "materialized"
-        await db.flush()
-        return result
-
     try:
         recording, script = await asyncio.to_thread(browser_recorder.stop, recording_id)
     except KeyError:
@@ -532,9 +537,11 @@ async def stop_browser_recording(
         url=recording.url,
         script=script,
     )
+    # 库里那行是这场录制的留档：推进到 materialized 并存下脚本，免得后端重启后
+    # 只看到一行 pending 的「幽灵录制」。
+    session = await db.get(RecordingSession, recording_id)
     if session is not None:
         session.status = "materialized"
         session.script = script
         await db.flush()
     return result
-

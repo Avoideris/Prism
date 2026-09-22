@@ -115,10 +115,9 @@ GUARDED_PREFIXES = (
 )
 
 # 例外：非 JWT 鉴权端点（一次性 token / webhook），**必须没有** require_permission。
-# 给它们接上权限守卫会把 CI 流水线与本机录制直接打死——那两条路根本没有 user 对象。
+# 给它们接上权限守卫会把 CI 流水线直接打死——那条路根本没有 user 对象。
 TOKEN_AUTH_ENDPOINTS = {
     ("POST", "/api/v1/ci/trigger"),  # X-CI-Token
-    ("POST", "/api/v1/design/recordings/{recording_id}/upload"),  # X-Record-Token
 }
 
 

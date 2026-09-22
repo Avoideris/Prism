@@ -16,14 +16,13 @@ from .apis import (
 )
 from .cases import ScriptDebugReq, debug_script, reparse_recorded_steps
 from .recording import (
-    LocalRecordingStartIn,
-    RecorderImportIn,
+    RecordingInputIn,
     RecordingStartIn,
     get_browser_recording,
-    import_recorder_json,
-    start_local_recording,
+    get_recording_frame,
+    send_recording_input,
+    start_browser_recording,
     stop_browser_recording,
-    upload_recorded_script,
 )
 from .apis import _body_payload
 from .apis import router as apis_router

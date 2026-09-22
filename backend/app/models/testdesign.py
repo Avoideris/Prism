@@ -230,21 +230,18 @@ class SuiteItem(IDMixin, Base):
 
 
 class RecordingSession(TimestampMixin, Base):
-    """一次浏览器录制会话。**本机录制**（origin="local"）必须落库，服务端录制顺带登记。
+    """一次服务端录制会话的留档。
 
-    为什么非落库不可：服务端录制的会话状态可以靠 `browser_recorder._recordings`
-    这个进程内字典 + `process.poll()` 推断，本机录制根本没有服务端进程可 poll ——
-    浏览器在用户自己电脑上，服务端在「签发会话」和「收到脚本」之间完全不知道进展。
-    而且本机录制的时间跨度远大于服务端录制（用户慢慢点几分钟到几十分钟），期间
-    后端很可能重启一次（dev 的 --reload、生产的滚更），内存态一丢用户白录。
+    录制的**实时**状态在 `browser_recorder._sessions`（进程句柄、最新帧、已收动作）里，
+    落库只为一件事：后端在录制期间重启过（dev 的 --reload、生产的滚更）时，内存态一丢
+    进程句柄就没了，但库里这行还在 —— 于是接口能说清「这场录制丢了，请重开」，而不是回一句
+    「会话不存在」让用户以为是自己点错了。
 
-    id 是 uuid hex 字符串而不是自增整数：与 `browser_recorder.Recording.id` 同形，
-    前端那三个端点的路径参数（`/recordings/{id}`）两种来源共用一套，不用分流。
+    `origin` 恒为 "server"（"local" 是已删除的「本机 helper 回传脚本」那条路留下的历史值，
+    那些行的 `token_hash` / `client_version` / `error` 只在它们身上有意义）。
 
-    token_hash 只存 sha256：一次性 token 明文只在创建时回一次。它的作用是让客户端
-    脚本不用内嵌用户的长期 JWT，**不是**免鉴权——upload 端点仍然要校验登录用户与
-    项目权限（脚本回传后会被 `ui_runner` 当 pytest 源码执行，权限口径必须与"用户手写
-    前置脚本"一致）。
+    id 是 uuid hex 字符串而不是自增整数：与 `browser_recorder.Session.id` 同形，
+    前端那几个端点的路径参数（`/recordings/{id}`）两边共用一套，不用分流。
     """
     __tablename__ = "recording_sessions"
 
@@ -253,15 +250,18 @@ class RecordingSession(TimestampMixin, Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     name: Mapped[str] = mapped_column(String(128), default="录制 UI 用例")
     url: Mapped[str] = mapped_column(String(2048), default="")
-    # local = 用户本机浏览器录、脚本回传；server = 服务端 codegen 子进程（noVNC 那条路）
+    # server = 后端机器上的 bridge 子进程（唯一在用的值）；local = 已删除的「本机 helper
+    # 回传脚本」那条路的历史值。列默认值仍是 local（历史列，不动 DDL），新行一律显式写 server。
     origin: Mapped[str] = mapped_column(String(16), default="local")
-    # pending（等回传）→ uploaded（脚本已收到）→ materialized（已生成用例）；过期为 expired
+    # pending（已起录制）→ materialized（已生成用例）；uploaded / expired 是旧的「本机录制」
+    # 留下的历史状态，新行不会再出现。
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    # 一次性回传 token 的 sha256（历史列：本机 helper 回传那条路删掉后不再写入）
     token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     script: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # 客户端自报的 playwright 版本。录制端与服务端版本不一致时 codegen 可能产出
-    # codegen_parser 没覆盖的 API 形态，出问题时这一列是第一手线索。
+    # 客户端自报的 playwright 版本（历史列：本机 helper 回传那条路删掉后不再写入）。
+    # 老行仍有用：录制端与服务端版本不一致时，脚本形态可能与 codegen_parser 不匹配。
     client_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # 回传时的错误/告警原文（客户端脚本失败也会 POST 上来，便于用户自查）
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
