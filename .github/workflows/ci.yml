@@ -20,6 +20,10 @@
 #      「未知语言 / 未装 quickjs 必须留痕」那一类**照常跑**，它们证明的是降级行为本身。
 #      **注意**：这一组原来是硬断言"本机装了 quickjs"，在本 job 里**必然红** ——
 #      一条常驻红会把真正的新红淹掉，所以改成诚实跳过（见该文件顶部的 `requires_quickjs`）。
+#   5. **后端 job 钉 `ubuntu-22.04`，不跟 `ubuntu-latest`**：latest 滚到 24.04 后，钉死的
+#      playwright 1.42.0 的系统依赖清单在新发行版上失效（libasound2 已改名 libasound2t64，
+#      apt 报 "no installation candidate" exit 100）。同根因同药见 backend/Dockerfile 钉
+#      bookworm 的那段注释。要解这个钉，先升 playwright 并同步 chromium rev 与录制端约定。
 name: CI
 
 on:
@@ -45,7 +49,12 @@ env:
 jobs:
   backend:
     name: 后端（pytest）
-    runs-on: ubuntu-latest
+    # 钉 ubuntu-22.04 不跟 latest：ubuntu-latest 已滚到 24.04（noble），而仓里钉的
+    # playwright 1.42.0 早于 noble 发布，它的系统依赖清单还写着 libasound2 —— 该包名
+    # 在 noble 已改名 libasound2t64（虚拟包无安装候选），`playwright install --with-deps`
+    # 直接 apt 报错 exit 100。这与 backend/Dockerfile 钉 bookworm 是同一个根因、同一味药：
+    # 升级 playwright 要连带换 chromium rev、镜像核对注释与录制端版本约定，那是另一个任务。
+    runs-on: ubuntu-22.04
     defaults:
       run:
         working-directory: backend
