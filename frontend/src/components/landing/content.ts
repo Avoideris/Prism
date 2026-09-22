@@ -66,6 +66,19 @@ export const SUBTEXT = "通过 / 失败 / 跳过按原生语义记账，报告�
 export const CTA_LABEL = "登录平台";
 
 /**
+ * 底部技术栈条 —— 参照稿那个位置是「Trusted by …」的厂商 logo 墙。
+ * 平台没有可列的客户名单，写厂商就是编社会证明（本文件存在的理由就是不许编）。
+ * 换成平台**自己真的跑在上面**的技术栈，每条都能指到仓库里的出处：
+ *   pytest   `runner/pytest_driver.py`（执行驱动）
+ *   Allure   `pytest_driver.py` 追加 `--alluredir`（报告归档）
+ *   FastAPI  `backend/app/main.py`（后端框架）
+ *   Next.js  `frontend/`（本页就跑在它上面）
+ *   MySQL    `docker-compose.yml` 的 mysql 服务 / DATABASE_URL
+ */
+export const STACK_HEADING = "平台自身的技术栈";
+export const STACK: readonly string[] = ["pytest", "Allure", "FastAPI", "Next.js", "MySQL"];
+
+/**
  * 登录盒子（模态卡）的标题与说明。
  *
  * 这两条不含技术断言，本来不受上面「必须指得出出处」那条约束；放这里只为守住

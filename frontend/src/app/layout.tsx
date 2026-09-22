@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { Inter } from "next/font/google";
+import localFont from "next/font/local";
 import { SCHEMES, DEFAULT_SCHEME } from "@/lib/themes";
 import "./globals.css";
 
@@ -7,6 +8,17 @@ import "./globals.css";
 const inter = Inter({
   subsets: ["latin"],
   variable: "--font-inter",
+  display: "swap",
+});
+
+/* Fustat Bold：门面页（/login）的大标题与品牌字标用，经 --font-fustat 引用。
+   next/font/google 没有它（Next 14.2 的字体清单早于 Fustat 发布），所以本地化：
+   woff2 躺在 src/app/fonts/ 随仓库发布（latin 子集，Google Fonts OFL 字体）。
+   只覆盖拉丁字形，中文标题按 font-family 顺序落回系统字体，属预期。 */
+const fustat = localFont({
+  src: "./fonts/Fustat-Bold.woff2",
+  weight: "700",
+  variable: "--font-fustat",
   display: "swap",
 });
 
@@ -61,7 +73,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="zh-CN" className={inter.variable} suppressHydrationWarning>
+    <html lang="zh-CN" className={`${inter.variable} ${fustat.variable}`} suppressHydrationWarning>
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>

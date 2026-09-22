@@ -70,13 +70,13 @@ const PALETTE = {
     { sel: "[data-landing-subtext]", name: "副文案", note: "参照稿 gray-400 只有 2.22:1", want: "rgb(75, 85, 99)" },
     { sel: "[data-landing-badge]", name: "徽标条", note: "参照稿 blue-500 只有 3.22:1", want: "rgb(29, 78, 216)" },
     { sel: "[data-landing-headline]", name: "标题", note: "参照稿 gray-900", want: "rgb(17, 24, 39)" },
-    { sel: "[data-landing-cta]", name: "CTA 文字", note: "参照稿 blue-500 只有 3.22:1", want: "rgb(29, 78, 216)" },
+    { sel: "[data-landing-cta]", name: "CTA 文字", note: "填充态 bg-blue-600 上白字 5.17:1（参照稿 rgba(0,132,255,0.8) 只有 3.68:1）", want: "rgb(255, 255, 255)" },
   ],
   dark: [
     { sel: "[data-landing-subtext]", name: "副文案", note: "gray-400 压 #101011 = 7.49:1", want: "rgb(156, 163, 175)" },
     { sel: "[data-landing-badge]", name: "徽标条", note: "blue-400 压 #101011 = 7.48:1", want: "rgb(96, 165, 250)" },
     { sel: "[data-landing-headline]", name: "标题", note: "gray-50 压 #101011 = 18.2:1", want: "rgb(249, 250, 251)" },
-    { sel: "[data-landing-cta]", name: "CTA 文字", note: "blue-400 压 #101011 = 7.48:1", want: "rgb(96, 165, 250)" },
+    { sel: "[data-landing-cta]", name: "CTA 文字", note: "填充态 bg-blue-600 上白字 5.17:1", want: "rgb(255, 255, 255)" },
   ],
 };
 
@@ -151,6 +151,18 @@ async function videoReady(page) {
     }
     return { found: true, readyState: v.readyState, w: v.videoWidth, duration: v.duration };
   });
+}
+
+/**
+ * 跨负载比帧（④⑤）之前的落稳等待。videoReady 只保证"有帧可画"，不保证这一拍画上去的
+ * 是视频第 0 帧还是 poster，也不保证 Fustat/Inter 两个异步字体已经到齐 —— 这三个来源
+ * 在同一次加载里 1.5s 后必然收敛（④ 的 a==b 验的是这个），但 ⑤ 拿**不同加载**的字节比，
+ * 早一拍截图就吃到海报/缺字体的中间态：玻璃档红过一次，重跑又绿，根因就是这个窗口。
+ * 等到 fonts.ready + 固定一拍再截，把窗口关死。不断言页面行为，只是量之前等它落稳。
+ */
+async function settle(page) {
+  await page.evaluate(() => document.fonts.ready);
+  await page.waitForTimeout(500);
 }
 
 /** 把视频定到某个时刻，等 seek 落地。 */
@@ -247,9 +259,9 @@ async function pixels(page, selector) {
     else bad(`导航 ${s.navLinks.length} 条，期望 4：${s.navLinks.join(" / ")}`);
     if (s.logoPaths === 1) ok("品牌标记是单路径 SVG");
     else bad(`品牌标记 path ${s.logoPaths} 条，期望 1`);
-    // hero 固定 max-w-xs = 320px
-    if (s.heroWidth === 320) ok("hero 列宽 320px（max-w-xs）");
-    else bad(`hero 列宽 ${s.heroWidth}px，期望 320`);
+    // hero 固定 max-w-xl = 576px
+    if (s.heroWidth === 576) ok("hero 列宽 576px（max-w-xl）");
+    else bad(`hero 列宽 ${s.heroWidth}px，期望 576`);
     if (s.themeToggle === 1 && s.toggleLabel.includes("明暗")) ok(`明暗开关在位（aria-label：${s.toggleLabel}）`);
     else bad(`明暗开关 ${s.themeToggle} 个 / aria-label "${s.toggleLabel}"，期望 1 个且标签说明是切明暗`);
     if (s.boxAtRest === 0) ok("登录盒子默认关着（静止版式与参照稿一致）");
@@ -355,6 +367,7 @@ async function pixels(page, selector) {
   for (const theme of ["light", "dark"]) {
     const { ctx, page } = await open(browser, { theme, reduced: true });
     await videoReady(page);
+    await settle(page);
     const a = await page.screenshot();
     await page.waitForTimeout(1500);
     const b = await page.screenshot();
@@ -379,6 +392,7 @@ async function pixels(page, selector) {
     for (const scheme of SCHEMES) {
       const { ctx, page } = await open(browser, { scheme, theme: "light" });
       await videoReady(page);
+      await settle(page);
       const shot = await page.screenshot();
       if (Buffer.compare(shot, base) !== 0) diff.push(scheme);
       await ctx.close();
@@ -399,6 +413,7 @@ async function pixels(page, selector) {
     ]) {
       const { ctx, page } = await open(browser, { scheme: "art-design", theme, material });
       await videoReady(page);
+      await settle(page);
       const shot = await page.screenshot();
       if (Buffer.compare(shot, theme === "dark" ? darkBase : base) !== 0) {
         diff.push(`art-design/${theme}/${material}`);
