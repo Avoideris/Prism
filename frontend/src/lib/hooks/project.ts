@@ -353,114 +353,169 @@ export async function testDBConnection(id: number) {
   };
 }
 
-export interface BrowserRecordingInfo {
-  id: string;
-  status: "recording" | "stopped";
-  duration_seconds: number;
-  script_ready: boolean;
-  /** 进程已退出时的退出码；仍在录制时为 null */
-  exit_code?: number | null;
-  /** 进程自己死了又没留下脚本时的日志尾巴，用来告诉用户浏览器为什么关了 */
-  error?: string;
-  /** 本机录制会话才有：local=浏览器在用户自己电脑上；server=浏览器在后端机器上。 */
-  origin?: "local" | "server";
-}
-
-/** 本机录制作业单：会话 + 一次性回传 token 已经内嵌在两个客户端脚本里。 */
-export interface LocalRecordingSession extends BrowserRecordingInfo {
-  /** 客户端脚本回传的目标地址（由页面 Origin 推导，用户机器一定能访问到）。 */
-  upload_url: string;
-  /** 客户端要装的 playwright 版本 —— 与服务端一致，避免 codegen 产物形态漂移。 */
-  playwright_version: string;
-  expires_at: string | null;
-  /** Windows 客户端脚本（落盘必须带 UTF-8 BOM，见下方 downloadClientScript）。 */
-  powershell: string;
-  /** macOS / Linux 客户端脚本。 */
-  shell: string;
-}
-
 /** 后端统一信封里 code != 200 不会被 axios 拦截器 reject，必须自己查，否则会拿到 undefined。 */
 function unwrap<T>(res: { code: number; message: string; data: T }): T {
   if (res.code !== 200) throw new Error(res.message || "请求失败");
   return res.data;
 }
 
-/** 服务端环境能不能开出一个「人看得见的」浏览器 —— 录制弹窗默认模式的唯一依据。
- *  纯环境判断（看 DISPLAY/桌面 + playwright 内核目录），不起进程，弹窗打开时调一次就够。 */
-export interface RecorderCapabilities {
-  server_recording: boolean;
-  /** 判定理由，真假两种情况都有值；为 false 时必须展示给用户，否则会以为功能坏了。 */
-  reason: string;
+/** 一场录制里已经发生的操作，字段与后端 `GET /design/recordings/{id}` 的 `steps[i]` 一一对应。 */
+export interface RecordedStep {
+  /** 动作名（goto / click / fill / press / set_checked / select / hover / scroll / popup）。 */
+  action: string;
+  /** 展示标题。与「停止」生成后的步骤标题**同源**（后端两步用同一个函数算），
+   *  所以面板上的字与落库的字一字不差，用户点完不会发现名字变了。 */
+  title: string;
+  /** 输入类动作的内容；其余为空串。 */
+  value: string;
+  /** 定位器的展示名；空串表示这一步没有元素（如 goto）。 */
+  locator_label: string;
 }
 
-export async function fetchRecorderCapabilities(): Promise<RecorderCapabilities> {
-  const res = (await api.get("/design/recordings/capabilities")) as {
-    code: number;
-    message: string;
-    data: RecorderCapabilities;
-  };
-  return unwrap(res);
+/** 录制会话快照。`starting` / `ready` 才算「浏览器还活着」，其余是已经结束的成因。 */
+export interface BrowserRecordingInfo {
+  id: string;
+  status: "starting" | "ready" | "stopped" | "error";
+  duration_seconds: number;
+  /** 浏览器当前地址：用户点了链接会跟着变，用来确认「操作真的进去了」。 */
+  current_url: string;
+  /** 录制视口的像素尺寸。前端等比缩放画面后，坐标要按它换算回录制视口再发回去。 */
+  viewport: { width?: number; height?: number };
+  /** 最新一帧的序号；也就是下一拍取帧要带的 `since`。 */
+  frame_seq: number;
+  /** 已收到的动作总数（含没转成步骤的），「还在录」的心跳看它。 */
+  actions_total: number;
+  /** 已录到的步骤总数（**全量**，不是这一轮的增量）。 */
+  step_count: number;
+  /** 下一轮该传的 `since`，等于「这一轮之后前端手上的步骤数」。 */
+  step_cursor: number;
+  /** 自上次 `since` 之后的**新增**步骤。 */
+  steps: RecordedStep[];
+  /** 采集阶段的告警（如 iframe 里的点击没法定位），与停止后的 warnings 同源。 */
+  warnings: string[];
+  /** 「这场录制为什么结束了」的原因；进行中为空。后端重启过时也在这里说明，
+   *  否则用户会一直看着「正在录制」转圈。 */
+  error: string;
 }
 
+/** 起一场录制后的回执。**只有起录时这几个字段**，实时状态要 `fetchBrowserRecording` 拉。 */
+export interface StartedRecording {
+  id: string;
+  status: string;
+  /** 录制视口，与画面一起给出：坐标换算的基准，别用渲染尺寸猜。 */
+  viewport: { width?: number; height?: number };
+  /** 起录时刻（秒级 unix 时间戳）。 */
+  started_at: number;
+}
+
+/** 起一场录制：浏览器由后端在它自己那台机器上开（headless chromium），
+ *  画面经 `fetchRecordingFrame` 取回、输入经 `sendRecordingInput` 送回去。 */
 export async function startBrowserRecording(data: {
   project_id: number;
   name: string;
   url: string;
-  /** ""=Playwright 自带 Chromium；"chrome"/"msedge"=驱动本机已装发行版。 */
-  browser_channel?: string;
-}): Promise<BrowserRecordingInfo> {
+}): Promise<StartedRecording> {
   const res = (await api.post("/design/recordings/start", data)) as {
     code: number;
     message: string;
+    data: StartedRecording;
+  };
+  return unwrap(res);
+}
+
+/** 拉一次录制状态。`since` 传上一轮拿到的 `step_cursor`，只回增量步骤（游标只增不减）。 */
+export async function fetchBrowserRecording(id: string, since = 0): Promise<BrowserRecordingInfo> {
+  const res = (await api.get(`/design/recordings/${id}?since=${since}`)) as {
+    code: number;
+    message: string;
     data: BrowserRecordingInfo;
   };
   return unwrap(res);
 }
 
-/** 开一个本机录制会话：浏览器开在用户自己电脑上，服务器只等脚本回传。
- *  服务器一侧不需要任何浏览器依赖（Xvfb / noVNC 都不用），这也是它优先于服务器录制的原因。 */
-export async function startLocalRecording(data: {
-  project_id: number;
-  name: string;
-  url: string;
-}): Promise<LocalRecordingSession> {
-  const res = (await api.post("/design/recordings/local", data)) as {
-    code: number;
-    message: string;
-    data: LocalRecordingSession;
-  };
-  return unwrap(res);
+/** 一帧画面和它对应的序号。`null` 表示这一拍画面没变（后端回 204），不要重画。 */
+export interface RecordingFrame {
+  seq: number;
+  blob: Blob;
 }
 
-/** 把客户端脚本存成文件。
+/** 取一帧画面。
  *
- *  `.ps1` **必须带 UTF-8 BOM**：Windows PowerShell 5.1 对没有 BOM 的文件按系统 ANSI
- *  代码页解码，脚本里的中文注释被按 GBK 拆开后会漏出 ASCII 引号，直接报「字符串缺少
- *  终止符」——脚本还没跑就死了。`.sh` 反过来不能带 BOM：BOM 会被当成 shebang 前的
- *  垃圾字节，`#!/usr/bin/env bash` 就不生效了。 */
-export function downloadClientScript(kind: "powershell" | "shell", content: string, id: string) {
-  const isPs = kind === "powershell";
-  const blob = new Blob([isPs ? `\ufeff${content}` : content], {
-    type: "text/plain;charset=utf-8",
+ *  **刻意走 `fetch` 而不是 axios**（与 `_shared.ts::downloadCsv` 同一理由）：
+ *  1. 响应拦截器统一 `return response.data`，`X-Frame-Seq` 这个响应头就没了 —— 而它是
+ *     下一拍要带的 `since`，少了它就只能一直从 0 取，等于每拍重拉第一帧；
+ *  2. `204 No Content` 走 axios 会进成功分支但 data 是空字符串，与「拿不到帧」的失败混在
+ *     一起，而这两件事对轮询的含义完全相反（继续轮 vs 收工重开）。
+ */
+export async function fetchRecordingFrame(
+  id: string,
+  since: number,
+): Promise<RecordingFrame | null> {
+  const token = typeof window === "undefined" ? null : localStorage.getItem("atp_token");
+  const res = await fetch(`/api/v1/design/recordings/${id}/frame?since=${since}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    cache: "no-store",
   });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = `prism-record-${id.slice(0, 8)}.${isPs ? "ps1" : "sh"}`;
-  a.click();
-  URL.revokeObjectURL(a.href);
+  if (res.status === 204) return null;
+  if (!res.ok) {
+    let message = `取画面失败（HTTP ${res.status}）`;
+    try {
+      const body = (await res.json()) as { message?: unknown };
+      if (typeof body?.message === "string" && body.message.trim()) message = body.message;
+    } catch {
+      // 不是 JSON（例如代理层的 HTML 错误页）就保留 HTTP 状态那句
+    }
+    throw new Error(message);
+  }
+  const seq = Number(res.headers.get("X-Frame-Seq"));
+  return { seq: Number.isFinite(seq) ? seq : since, blob: await res.blob() };
 }
 
-/** 拉一次录制会话状态：录制进程可能在用户操作期间自己退出（浏览器自动关闭）。 */
-export async function fetchBrowserRecording(id: string): Promise<BrowserRecordingInfo> {
-  const res = (await api.get(`/design/recordings/${id}`)) as {
+/** 一个输入事件，字段与后端 `POST /design/recordings/{id}/input` 的白名单一一对应。
+ *  这里多给的字段不会报错，但也不会被转发（后端按白名单重新拼装），所以别指望它。 */
+export type RecordingInputEvent =
+  | {
+      type: "mouse";
+      action: "move" | "down" | "up" | "wheel";
+      x: number;
+      y: number;
+      button?: "left" | "middle" | "right";
+      clickCount?: number;
+      /** 滚动量，只在 action=wheel 时有意义。 */
+      dx?: number;
+      dy?: number;
+      mods?: string[];
+    }
+  | {
+      type: "key";
+      action: "down" | "up" | "char";
+      key?: string;
+      code?: string;
+      /** Windows 虚拟键码（老 API 只看这个）。 */
+      vk?: number;
+      text?: string;
+      mods?: string[];
+    }
+  | { type: "text"; text: string };
+
+/** 把一批输入事件发给录制进程，返回真正收下的条数。
+ *
+ *  `accepted` 可能小于送来的条数（会话刚结束、写队列被挤爆），**不要重试**：输入是实时
+ *  信号，补发一批过期坐标只会把点击打到别的元素上。 */
+export async function sendRecordingInput(
+  id: string,
+  events: RecordingInputEvent[],
+): Promise<number> {
+  const res = (await api.post(`/design/recordings/${id}/input`, { events })) as {
     code: number;
     message: string;
-    data: BrowserRecordingInfo;
+    data: { accepted: number };
   };
-  return unwrap(res);
+  return unwrap(res).accepted;
 }
 
-/** 停止录制：后端把 codegen 脚本解析成 UI 步骤并建用例。
+/** 停止录制：后端把已录到的动作生成 pytest 脚本，再把脚本解析成 UI 步骤并建用例。
+ *
  *  warnings 是「这几行没转成步骤」的逐条说明（如文件上传、iframe），必须给用户看见，
  *  否则录制结果看起来是完整的、实际少了几步。 */
 export interface StopRecordingResult {
@@ -482,25 +537,3 @@ export async function stopBrowserRecording(id: string): Promise<StopRecordingRes
   await mutate((key) => typeof key === "string" && key.startsWith("/design/cases"));
   return data;
 }
-
-/** 导入浏览器自带录制器（Chrome/Edge DevTools → 录制器）导出的 JSON，直接生成 UI 用例。
- *
- *  与另外两条录制路的产物、返回结构完全一致（同一段 pytest 脚本、同一套解析结果），
- *  区别只在「录制器是谁」：这条路用户机器上什么都不用装，也不需要服务端有图形环境。
- *  warnings 会把转换阶段（哪几步没导进来）和解析阶段（哪几行没成步骤）一起带回来。 */
-export async function importRecorderJson(data: {
-  project_id: number;
-  /** 留空则用录制文件里的 title 当用例名。 */
-  name?: string;
-  recorder_json: string;
-}): Promise<StopRecordingResult> {
-  const res = (await api.post("/design/recordings/import", data)) as {
-    code: number;
-    message: string;
-    data: StopRecordingResult;
-  };
-  const result = unwrap(res);
-  await mutate((key) => typeof key === "string" && key.startsWith("/design/cases"));
-  return result;
-}
-
