@@ -48,8 +48,6 @@ fi
 MYSQL_ROOT_PASSWORD="$(rand_alnum 24)"
 MYSQL_PASSWORD="$(rand_alnum 24)"
 ADMIN_INIT_PASSWORD="$(rand_alnum 16)"
-# VNC 协议的认证只取前 8 个字符（DES 8 字节密钥），生成更长的没有意义。
-VNC_PASSWORD="$(rand_alnum 8)"
 
 echo "[2/3] 写入 $ENV_FILE（权限 600）…"
 # 先建空文件再收权限，避免内容在 600 之前有一瞬间是可读的
@@ -83,21 +81,19 @@ MYSQL_PASSWORD=$MYSQL_PASSWORD
 # MySQL 3306 与后端 3088 不受这个变量影响，永远只绑 127.0.0.1。
 BIND_HOST=0.0.0.0
 
-# ── 服务器录制（noVNC，默认关）────────────────────────────────────────────
-# 录制默认在使用者自己的电脑上进行（页面里选「我的电脑」），服务器不起 Xvfb/noVNC，
-# 6080 也不映射。下面这个口令只在你打开服务器录制时才用得上：
-# ENABLE_RECORDER_VNC=true + 构建参数 WITH_RECORDER_VNC=true + 放开 6080 端口映射。
-VNC_PASSWORD=$VNC_PASSWORD
+# ── 脚本录制（服务端浏览器）───────────────────────────────────────────────
+# 录制由后端自己起 headless chromium + CDP 完成，本机零安装、容器不需要 X server，
+# 因此这里没有任何需要配的东西（旧的 VNC 口令与 ENABLE_RECORDER_VNC 已删除）。
+# 需要微调时才加：RECORDER_HEADLESS / RECORDER_VIEWPORT，见 .env.docker.example。
 EOF
 
 echo "[3/3] 完成。"
 echo
 echo "生成了这些（值没有打印出来，要看请用下面的命令）："
-echo "    SECRET_KEY / MYSQL_ROOT_PASSWORD / MYSQL_PASSWORD / ADMIN_INIT_PASSWORD / VNC_PASSWORD"
+echo "    SECRET_KEY / MYSQL_ROOT_PASSWORD / MYSQL_PASSWORD / ADMIN_INIT_PASSWORD"
 echo
 echo "登录平台要用的 admin 口令："
 echo "    grep '^ADMIN_INIT_PASSWORD=' .env"
-echo "（服务器录制默认关闭；开了才需要 noVNC 口令：grep '^VNC_PASSWORD=' .env）"
 echo
 echo "────────────────────────────────────────────────────────────────────────"
 echo "防火墙：只放行你自己的 IP"
@@ -116,7 +112,6 @@ cat <<EOF
 
     sudo firewall-cmd --permanent --direct --add-rule ipv4 filter DOCKER-USER 0 \\
         -p tcp --dport 3066 '!' -s $IP_SHOW -j DROP
-    # 如果你另外打开了服务器录制（6080），再给 6080 加一条一样的规则
     sudo firewall-cmd --reload
 
     注意：reload 时 docker 必须是运行状态，否则 DOCKER-USER 链还不存在、规则会加不上。
@@ -132,7 +127,8 @@ cat <<EOF
 
     ssh -N -L 3066:127.0.0.1:3066 <用户名>@<服务器IP>
 
-  录制不需要这个端口：它在使用者自己的电脑上进行，脚本回传走的就是 3066。
+  这一条隧道就够用：录制虽然跑在服务器的浏览器里，但画面是平台页面自己去取的，
+  走的还是 3066 这一个端口，没有额外的远程桌面端口要开。
 EOF
 echo
 echo "接下来："

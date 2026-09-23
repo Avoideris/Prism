@@ -23,10 +23,10 @@
 #
 #   放到服务器给人访问（CentOS 等）：先在服务器上跑一次
 #       bash scripts/gen-server-env.sh
-#   它会生成强 SECRET_KEY / MySQL 口令 / admin 口令 / VNC 口令写进 .env，
+#   它会生成强 SECRET_KEY / MySQL 口令 / admin 口令写进 .env，
 #   并打印 firewalld 只放行你自己 IP 的命令；再在 .env 里加 BIND_HOST=0.0.0.0。
 #   只有前端 3066 会跟着 BIND_HOST 对外，MySQL 3306 与后端 3088 永远只绑回环
-#   （原因写在各自的 ports 注释里）；服务器录制的 6080 默认整行注释掉。
+#   （原因写在各自的 ports 注释里）。
 #
 # ⚠ 基础镜像走的是国内镜像站（实测本机直连 registry-1.docker.io 不通）
 #   IMAGE_PREFIX 默认 docker.m.daocloud.io/library/ ——它是 Docker Hub 的
@@ -115,15 +115,9 @@ services:
         WITH_OCR: ${WITH_OCR:-false}
         WITH_QUICKJS: ${WITH_QUICKJS:-false}
         WITH_DAMENG: ${WITH_DAMENG:-false}
-        # 【服务器录制】才需要的 Xvfb + x11vnc + noVNC + 中文字体（约几十 MB）。
-        # 默认 false：录制现在走「我的电脑」——浏览器开在用户自己机器上，脚本回传给平台，
-        # 服务器一侧不需要图形环境（见 app/services/local_recording.py）。
-        # UI 用例**执行**不受影响：那条路是 headless，靠上面的 WITH_CHROMIUM。
-        # 想要隔着网页操作服务器上的浏览器，就把这个和 ENABLE_RECORDER_VNC 一起设 true。
-        WITH_RECORDER_VNC: ${WITH_RECORDER_VNC:-false}
     restart: unless-stopped
     # 用 tini 当 PID 1 回收僵尸进程。这个项目确实需要：浏览器录制是
-    # `python -m playwright codegen` → node driver → chrome 三层子进程，
+    # 录制桥（app/runner/recorder_bridge.py）→ node driver → chrome 三层子进程，
     # 没有 init 的话退出的孙进程会一直挂成 <defunct> 攒在容器里。
     init: true
     # ── 降权与限额 ──────────────────────────────────────────────────────────
@@ -185,19 +179,14 @@ services:
       OPENAI_BASE_URL: "${OPENAI_BASE_URL:-https://api.openai.com/v1}"
       GITHUB_MIRROR: "${GITHUB_MIRROR:-}"
       PRE_SCRIPT_HTTP_ALLOWLIST: "${PRE_SCRIPT_HTTP_ALLOWLIST:-}"
-      # ── 服务器录制（Xvfb + noVNC）默认关 ──────────────────────────────────
-      # 录制默认走「我的电脑」：浏览器开在用户自己机器上，客户端脚本把 codegen 产物
-      # 回传给平台，服务器不需要 X server，也没有 VNC 的延迟和输入法问题。
-      # 想改回「隔着网页操作服务器上的浏览器」：这里和构建参数 WITH_RECORDER_VNC 一起
-      # 设 true，再放开下面 ports 里 6080 那行，然后 docker compose build backend。
-      # 只开这一个不够 —— 镜像里得先有 Xvfb，否则入口脚本只会打印一句找不到。
-      ENABLE_RECORDER_VNC: "${ENABLE_RECORDER_VNC:-false}"
-      # 留空 = 首次启动随机生成 8 位并存进 backend/.secrets/vnc_password。
-      # VNC 协议只认前 8 个字符，写更长的没用。
-      VNC_PASSWORD: "${VNC_PASSWORD:-}"
-      # 虚拟屏幕分辨率。录制窗口比它大就会有一部分点不到，别设太小。
-      RECORDER_SCREEN: "${RECORDER_SCREEN:-1920x1080x24}"
-      RECORDER_VNC_PORT: "${RECORDER_VNC_PORT:-6080}"
+      # ── 脚本录制（服务端浏览器）────────────────────────────────────────────
+      # 录制 = 后端自己起一个 headless chromium（app/runner/recorder_bridge.py），
+      # 画面经 CDP 出帧、输入反向转发，用户本机什么也不用装。容器里不需要 X server，
+      # 也没有 VNC 的延迟与中文输入法问题。
+      RECORDER_HEADLESS: "${RECORDER_HEADLESS:-true}"
+      # 录制视口 `宽x高`。出帧的上限也取它，换分辨率只改这一处；
+      # 分辨率越高每秒出帧的字节数越大（画面清晰度与网络之间的折中）。
+      RECORDER_VIEWPORT: "${RECORDER_VIEWPORT:-1280x720}"
       # 提醒：ADMIN_INIT_PASSWORD / GITHUB_MIRROR / PRE_SCRIPT_HTTP_ALLOWLIST 这三个
       # 是代码里直接 os.environ 读的，不走 pydantic settings。写在 backend/.env 里对它们
       # 无效（.env 只进 settings、不进 os.environ），只有像这里这样作为真正的容器环境
@@ -226,13 +215,6 @@ services:
       #      也就是说只开 3066 就够用，开 3088 只会多一个攻击面。
       # 真要单独调后端接口，用 ssh -L 3088:127.0.0.1:3088 隧道，别改这行。
       - "127.0.0.1:${BACKEND_HOST_PORT:-3088}:3088"
-      # 服务器录制的 noVNC 网页。默认注释掉：录制走「我的电脑」，容器里既没有
-      # Xvfb 也没起 noVNC（WITH_RECORDER_VNC / ENABLE_RECORDER_VNC 都是 false），
-      # 映射出来只是个连不上的端口。
-      # 要用服务器录制：打开那两个开关、build backend，再放开下面这行。
-      # 放开前先想清楚 —— 它等于"任何能访问这个端口的人都能操作服务器上的一个浏览器"，
-      # 而认证只有 8 个字符的 VNC 口令，务必配合防火墙只放行自己的 IP。
-      # - "${BIND_HOST:-127.0.0.1}:${RECORDER_VNC_HOST_PORT:-6080}:${RECORDER_VNC_PORT:-6080}"
 
   frontend:
     image: ${FRONTEND_IMAGE:-prism-frontend:latest}

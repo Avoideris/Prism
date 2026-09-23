@@ -121,47 +121,16 @@ RUN set -eux; \
         rm -rf /var/lib/apt/lists/*; \
     fi
 
-# ── 服务器录制（Xvfb + noVNC，默认不装）─────────────────────────────────────────
-#
-# 默认 false：录制走「我的电脑」——浏览器开在使用者自己的机器上，客户端脚本把 codegen
-# 产出的 pytest 文本回传给平台（app/services/local_recording.py）。服务器一侧不需要
-# 图形环境，镜像也就不用驮这几十 MB 的 Xvfb + VNC + 中文字体。
-# UI 用例**执行**与这段无关：那条路是 headless，看上面的 WITH_CHROMIUM。
-#
-# 下面这段只服务于另一条路：「在服务器上开浏览器、隔着 noVNC 网页去点」。
-# 为什么那条路非装不可：录制走的是 `python -m playwright codegen`，它**必须**开一个有头
-# 浏览器窗口给人点（headless 录制没有意义，没人能点）。容器里没有 X server，
-# codegen 会直接以「Missing X server or $DISPLAY」退出——就是 browser_recorder.py
-# 模块注释里第 2 条描述的「接口回已打开、进程 2 秒前就退了」那种现象。
-#
-# 光有 Xvfb 还不够：窗口画在服务器的虚拟屏幕上，你坐在自己电脑前什么也看不见。
-# 所以再加 x11vnc（把这块虚拟屏幕当 VNC 服务端导出）+ noVNC（浏览器里的 VNC
-# 客户端，走 WebSocket，不用装任何客户端软件）。最终你在网页里操作服务器上的浏览器。
-#
-# 装了不等于开，运行期还要 ENABLE_RECORDER_VNC=true；两个都要 true 才有服务器录制。
-ARG WITH_RECORDER_VNC=false
+# 中文字体：录制与执行都会打开中文站点，缺字体时整页是豆腐块（□□□），选择器与断言
+# 跟着失准。它跟「哪条录制路」无关 —— 录制现在是服务端 headless chromium，同样要用。
+# （WITH_CHROMIUM=true 时 playwright --with-deps 会顺带装一批字体，这里显式补上，
+#   保证单独打开录制/执行时也不缺；apt 重复装是幂等的。）
 RUN set -eux; \
-    if [ "$WITH_RECORDER_VNC" = "true" ]; then \
-        apt-get update; \
-        apt-get install -y --no-install-recommends \
-            xvfb \
-            x11vnc \
-            novnc \
-            websockify \
-            fluxbox \
-            fonts-wqy-zenhei \
-            fonts-wqy-microhei; \
-        rm -rf /var/lib/apt/lists/*; \
-        test -d /usr/share/novnc; \
-        ln -sf /usr/share/novnc/vnc.html /usr/share/novnc/index.html; \
-    fi
-# fluxbox 的作用：Xvfb 下没有窗口管理器时，Chromium 的窗口不会被正确调整大小/置顶，
-#   录制时经常出现窗口跑到屏幕外、点不到目标元素。装一个最小 WM 更省事。
-# fonts-wqy-*：录制中文站点如果没有中文字体，页面全是豆腐块方框，选择器都点不准。
-#   （WITH_CHROMIUM=true 时 playwright --with-deps 也会带一批字体，这里显式补，
-#    保证 WITH_CHROMIUM=false 单独用录制时也不缺字体。apt 重复装是幂等的。）
-# ln index.html：让 http://<host>:6080/ 直接进 VNC 页面，不用手打 /vnc.html。
-
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        fonts-wqy-zenhei \
+        fonts-wqy-microhei; \
+    rm -rf /var/lib/apt/lists/*
 COPY --chown=appuser:appuser . .
 
 # 入口脚本可能带着 Windows 的 CRLF 进镜像，sh 会报 "\r: not found"，这里就地剥掉。
@@ -173,15 +142,10 @@ RUN sed -i 's/\r$//' docker-entrypoint.sh && chmod +x docker-entrypoint.sh
 #
 # /ms-playwright 刻意不 chown：浏览器内核是 root 装的 755，appuser 只读即可执行；
 # 给它写权限反而让逃逸出来的脚本能改浏览器二进制。
-# /tmp/.X11-unix 也要预建：服务器录制（WITH_RECORDER_VNC=true）时 Xvfb 要在那里建
-# unix socket。root 跑会自己建，非 root 建不出来 → 录制起不来，而现场只有一句
-# "Missing X server or $DISPLAY"，很难反查到是权限问题。
 RUN set -eux; \
     mkdir -p uploads reports_output/allure reports_output/html reports_output/perf \
              runtime logs .secrets; \
-    chown -R appuser:appuser /app/backend; \
-    mkdir -p /tmp/.X11-unix; \
-    chmod 1777 /tmp/.X11-unix
+    chown -R appuser:appuser /app/backend
 
 # 到此为止都需要 root（apt / pip / playwright install / chown）。之后一律降权。
 USER appuser
