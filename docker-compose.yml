@@ -141,6 +141,8 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+      backend-init:
+        condition: service_completed_successfully
     environment:
       # 留空即可：入口脚本会随机生成一次并存到 backend/.secrets/secret_key 复用。
       # 后端对 SECRET_KEY 是 fail-fast 校验（拒弱值、要求 ≥32 字符），所以别手写短口令。
@@ -241,6 +243,21 @@ services:
       #      也就是说只开 3066 就够用，开 3088 只会多一个攻击面。
       # 真要单独调后端接口，用 ssh -L 3088:127.0.0.1:3088 隧道，别改这行。
       - "127.0.0.1:${BACKEND_HOST_PORT:-3088}:3088"
+
+  # 一次性目录初始化（root，跑完即退）
+  # 全新 clone 时 ./backend/{uploads,reports_output,.secrets} 不存在，bind mount
+  # 会自动创建成 root 属主，容器内 appuser(10001) 写不进 -> 后端 fail-fast。
+  # 这个一次性服务用 root 把这三个目录 chown 给 10001；backend 等它成功完成
+  # 才启动，保证"一行 docker compose up -d"在全新 clone 上也能零配置跑起来。
+  # （旧部署重跑一遍也是幂等的：目录已是 10001，chown 不会改坏任何东西。）
+  backend-init:
+    image: ${IMAGE_PREFIX-docker.m.daocloud.io/library/}alpine:3.20
+    command: ["sh", "-c", "mkdir -p /data/uploads /data/reports_output /data/.secrets && chown -R 10001:10001 /data"]
+    volumes:
+      - ./backend/uploads:/data/uploads:z
+      - ./backend/reports_output:/data/reports_output:z
+      - ./backend/.secrets:/data/.secrets:z
+    restart: "no"
 
   frontend:
     image: ${FRONTEND_IMAGE:-prism-frontend:latest}
