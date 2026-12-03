@@ -14,15 +14,23 @@ import os
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import require_permission
+from app.config import settings
+from app.core.audit import mark_audit
 from app.core.exceptions import BadRequestError, NotFoundError
-from app.core.csv_export import csv_response, ensure_exportable, stamped_filename
+from app.core.csv_export import (
+    EXPORT_FORMATS,
+    csv_response,
+    ensure_exportable,
+    json_response,
+    stamped_filename,
+)
 from app.core.exec_vocab import REPORT_TYPES
 from app.core.pagination import PageParams, page_params, page_payload, paginate
 from app.core.query import blank_to_none, check_vocabulary
@@ -33,6 +41,7 @@ from app.schemas.common import PageOut
 from app.schemas.execution import ReportOut
 from app.services.allure import build_allure_report, purge_generated_report
 from app.services.native_report import build_native_report, purge_native_report
+from app.services.report_detail import inline_legacy_screenshot_urls
 from app.services.report_package import (
     artifact_kind,
     build_report_zip,
@@ -140,10 +149,17 @@ def _build_reports_stmt(f: dict):
     return stmt
 
 
-#: CSV 表头（§1.12h）。**与 `ReportOut` 的字段一一对应**，顺序也照它。
+#: CSV 表头。与 ReportOut 的字段一一对应，顺序也照它。
 REPORTS_CSV_HEADER = [
     "id", "执行记录id", "记录还在", "报告类型", "名称", "状态",
     "总数", "通过", "失败", "通过率", "耗时ms", "磁盘产物", "创建时间",
+]
+
+#: JSON 导出的键（与 _report_csv_row 的列同序等长；中文表头不能当机读键）
+REPORTS_JSON_KEYS = [
+    "id", "record_id", "record_exists", "report_type", "name", "status",
+    "total", "passed", "failed", "pass_rate", "duration_ms", "report_path",
+    "created_at",
 ]
 
 
@@ -179,13 +195,8 @@ async def list_reports(
     stmt = _build_reports_stmt(f).order_by(TestReport.id.desc())
     reports, total = await paginate(db, stmt, params)
 
-    # 记录还在不在，要如实告诉前端。删记录时会把它的报告行与磁盘产物一起清掉
-    # （execution.delete_record），所以正常情况下这里全是 True；但历史上删记录**没有**
-    # 清报告行（SQLite 的外键约束是关的，ondelete=CASCADE 从未触发），库里存量的
-    # 孤儿报告的 report_path 指向早被删掉的目录——点开就是 404。
-    # 只查**本页**出现的 record_id，而不是让前端拿 /execution/records 自己比对：
-    # 那种比对要求"报告那一页"与"记录那一页"恰好覆盖同一批 id，而两张表的分页
-    # 边界本就不同（报告可能多于记录、也可能少），必然出现"老但仍在"的记录被判已删。
+    # 记录还在不在要如实告诉前端：历史上删记录没清报告行（SQLite 外键约束关闭，CASCADE 从未触发），
+    # 存量孤儿报告的 report_path 指向已删目录、点开就是 404。只查本页出现的 record_id，避免两张表分页边界不同导致误判
     record_ids = {r.record_id for r in reports}
     alive: set[int] = set()
     if record_ids:
@@ -257,8 +268,7 @@ async def generate_report(
             results = json.loads(record.logs) if record.logs else []
         except Exception:  # noqa: BLE001
             results = []
-        # 时间在后端按本地时区转成字符串再进报告：报告是服务端渲染的静态 HTML，
-        # 不能像前端那样靠 JS new Date() 解析（naive 串会被当本地时间、差 8 小时）。
+        # 时间在后端按本地时区转成字符串再进报告：报告是服务端渲染的静态 HTML，不能靠 JS new Date()（naive 串会差 8 小时）
         meta = {"duration_ms": record.duration_ms, "triggered_by": record.triggered_by}
         if record.created_at:
             try:
@@ -289,11 +299,13 @@ async def generate_report(
 
 @router.get("/export")
 async def export_reports(
+    request: Request,
     f: dict = Depends(report_filters),
+    format: Annotated[str, Query(description="导出格式：csv（默认）/ json")] = "csv",
     _: User = Depends(require_permission("exec:view")),
     db: AsyncSession = Depends(get_db),
 ):
-    """把**当前筛选下的全部**报告导出成 CSV（§1.12h）。
+    """把**当前筛选下的全部**报告导出成 CSV 或 JSON（`?format=`，§1.12h）。
 
     > **必须声明在 `/{report_id}` 之前**：FastAPI 按声明顺序匹配，反过来的话
     > `/reports/export` 会被动态段吃掉（`export` 转不成 int → 422），
@@ -305,8 +317,19 @@ async def export_reports(
     名称/状态/通过率等来自 `summary` 这个 JSON 列（**是快照，可能缺键**）——
     缺键的列在 CSV 里是**空单元格**，不是 `0`：与 §1.12f 同一条纪律。
     """
+    fmt = blank_to_none(format) or "csv"
+    check_vocabulary("format", fmt, EXPORT_FORMATS)
     stmt = _build_reports_stmt(f)
     total = await db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    # 敏感的读：显式标注强制留痕（GET 默认不记）。标在 ensure_exportable 之前，
+    # 超限被 400 拒掉的尝试同样留痕（与 audit.export 同一条纪律）。
+    mark_audit(
+        request,
+        action="report.export",
+        target_type="test_report",
+        summary=f"导出测试报告 {total} 条",
+        detail={"rows": total, "filters": f, "format": fmt},
+    )
     ensure_exportable(total, what="报告")
 
     rows = (
@@ -321,12 +344,16 @@ async def export_reports(
                 select(ExecutionRecord.id).where(ExecutionRecord.id.in_(record_ids))
             )).scalars().all()
         )
+    body = (
+        _report_csv_row(r, _parse_summary(r.summary), r.record_id in alive)
+        for r in rows
+    )
+    if fmt == "json":
+        return json_response(
+            stamped_filename("reports", ext="json"), REPORTS_JSON_KEYS, body
+        )
     return csv_response(
-        stamped_filename("reports"), REPORTS_CSV_HEADER,
-        (
-            _report_csv_row(r, _parse_summary(r.summary), r.record_id in alive)
-            for r in rows
-        ),
+        stamped_filename("reports"), REPORTS_CSV_HEADER, body
     )
 
 
@@ -391,8 +418,7 @@ def _artifact_path(report: TestReport, *, allow_dir: bool = False) -> str:
             "这条记录的 report_path 不是平台写的形态，请核对数据库。"
         )
     if allow_dir:
-        # 目录型（allure）落库的可能是目录（results_dir），也可能是树里的 index.html
-        # （html_url）——两种形态历史上都写过，只判 isdir 会把后者误报成「报告没了」。
+        # 目录型（allure）落库的可能是目录（results_dir）也可能是 index.html（html_url），只判 isdir 会把后者误报成「报告没了」
         if not os.path.exists(target):
             raise NotFoundError(_missing_file_hint(report.report_type))
     elif not os.path.isfile(target):
@@ -439,6 +465,19 @@ async def download_report(
         )
 
     target = _artifact_path(r)
+    if os.path.splitext(target)[1].lower() in {".html", ".htm"}:
+        with open(target, encoding="utf-8", errors="replace") as report_file:
+            body = report_file.read()
+        inlined = inline_legacy_screenshot_urls(
+            body, settings.UPLOAD_DIR, settings.UPLOAD_PUBLIC_PREFIX
+        )
+        if inlined != body:
+            name = download_filename(r.id, r.record_id, r.report_type, "html")
+            return Response(
+                content=inlined,
+                media_type="text/html",
+                headers={"Content-Disposition": f'attachment; filename="{name}"'},
+            )
     return FileResponse(
         target,
         filename=download_filename(r.id, r.record_id, r.report_type, "html"),
@@ -563,8 +602,7 @@ async def generate_allure(
     except Exception:  # noqa: BLE001
         results = []
 
-    # 重建路径的时间基准取执行记录创建时刻（有真结果则此值被忽略）。best-effort：
-    # 拿不到就退回「当前时刻起顺序排」，相对时间轴仍是真的。
+    # 重建路径时间基准取执行记录创建时刻（有真结果则被忽略）。best-effort：拿不到就从当前时刻顺序排，相对时间轴仍真
     started_ms = None
     try:
         if record.created_at:
@@ -587,7 +625,7 @@ async def generate_allure(
     await db.flush()
     await db.refresh(report)
 
-    # 文案分三档，且据实说清数据源（规范日志重建 vs 罕见的执行期兜底）与「官方 vs 预览」——不含糊、不冒充
+    # 文案分三档，据实说清数据源（日志重建 vs 执行期兜底）与「官方 vs 预览」，不含糊不冒充
     src_note = "日志缺失·退执行期结果兜底" if allure_info.get("source") == "pytest-results" else "按执行日志重建"
     if allure_info.get("html_official"):
         message = f"Allure 官方报告已生成（{src_note}）"

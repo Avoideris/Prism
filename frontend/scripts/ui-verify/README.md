@@ -8,12 +8,12 @@
 | `_shoot_full.mjs` | 全页截图基线（UI-18 模板来源） | UI-18 |
 | `_shoot_glass.mjs` | 6 代表页 × 明暗 × glass/solid = 24 张 + 正交性验证 | UI-18、UI-15 |
 | `_shoot_p1.mjs` | P1 批次补拍（Popover/Tooltip/滚动条/状态药丸等） | UI-10、UI-18 |
-| `_shoot_landing.mjs` | 门面页人工验收图：**明暗两档各一套** = 视频 4 时刻 + 登录盒子 + 窄屏（含盒子）+ 无视频兜底，共 14 张（产 `shots_landing/`） | §6.4 v4 |
+| `_shoot_landing.mjs` | 新版产品首页截图：桌面/窄屏、明暗主题、完整首页与登录弹窗，共 8 张（产物放在 `/opt/Prism/ai/tmp/prism-homepage-shots/`） | 首页改版 |
 | `_verify_p0.mjs` | P0 批次断言（默认主题、首屏无闪色、玻璃排除清单、**枚举列中文化**） | UI-01/02/03/07、§5.42 |
 | `_verify_p1.mjs` | P1 批次断言 | UI-10/12 |
 | `_verify_contrast.mjs` | 对比度截图取样实测（172 样本：明暗 × solid/glass × 3 页；默认只测默认方案，`--schemes=all` 覆盖 8 套，产 `ui12-contrast.json`） | UI-12 |
 | `_check_glass_p2.mjs` | P2 实测：磨砂元素计数、深色玻璃、三通道降级、长表格 fps | UI-11/13/16 |
-| `_verify_landing.mjs` | 门面页（`/login`）8 节：结构文案、色号、**真实像素**对比度（明暗各一遍）、reduced-motion 静止、**只吃明暗不吃配色/材质**（两个方向都断言）、登录盒子（模态语义 + Esc/遮罩 + 焦点回归）、窄屏、明暗开关真生效 | §6.4 v4、UI-12 |
+| `_verify_landing.mjs` | 门面页（`/login`）：产品首页结构与锚点、登录弹窗/校验/键盘操作、明暗切换持久化、8 套配色变量及窄屏布局 | 首页改版 |
 | `_verify_shell_landing.mjs` | 外壳（侧栏/顶栏）对齐门面页设计语言：选中态三姿态几何、字号字重、顶栏圆角与弹层、抽屉、**命中态字色 8 套配色 × 明暗逐套量对比度** | UI-08 v3、UI-09 v3、UI-12、§5.38 |
 | `_analyze.mjs` | 截图分析辅助 | — |
 | `_shoot_artifact_preview.mjs` | Excel / XMind（新版 + 老版）产物预览真实截图（产 `shots_preview/`） | §5.30 产物库 |
@@ -52,7 +52,7 @@
 > `_verify_script_debug.mjs` 会自己造一条带密值的项目变量（用来验"只报名字不回显值"），
 > `finally` 里删掉；除此之外这两个脚本都不落任何数据——脚本模板"调试完不入库"正是它要证的事。
 
-截图产物写入 `shots_glass/`、`shots_landing/`（均已 gitignore，不入库）。
+本次首页截图输出必须指向 `/opt/Prism/ai/tmp/`；截图脚本拒绝在项目目录内生成文件。
 
 > 运行前提：前端 dev server 在 3066、后端在 **3088**（`_auth.mjs` 与各脚本里写死的就是 3088，
 > 不是 8000——探端口时按这个数探，否则会以为后端没起而多开一个实例，两个进程压同一个 SQLite）。
@@ -70,7 +70,7 @@ npm run ui:verify:contrast  # 只跑 UI-12 对比度取样（默认方案；全 
 npm run ui:verify:landing   # 只跑门面页门禁
 npm run ui:verify:shell     # 只跑外壳（侧栏/顶栏）门禁
 npm run ui:shots            # 生成玻璃主题截图矩阵
-npm run ui:shots:landing    # 生成门面页人工验收图
+UI_SHOTS_DIR=/opt/Prism/ai/tmp/prism-homepage-shots npm run ui:shots:landing  # 生成门面截图（仅写入 AI 工作区）
 npm run ui:verify:scriptdebug  # 脚本「调试」（造一条项目变量 + 一条用例，跑完各自删）
 npm run ui:verify:apientry     # 接口管理三条「新增接口」入口 + 无残留回归
 npm run ui:verify:logindiag    # 登录提示语指层（多数节靠 page.route 造，⑤ 要后端真在跑；⑦ 会等满 30 秒）

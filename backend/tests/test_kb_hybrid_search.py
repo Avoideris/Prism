@@ -83,7 +83,7 @@ async def _mk_doc_chunks(
                 seq=seq,
                 content=content,
                 embedding=emb_json,
-                embedding_model=REMOTE_TAG,
+                embedding_model="local-hash" if kb.embedding_model == "local-hash" else REMOTE_TAG,
                 embedding_dim=len(json.loads(emb_json)) if emb_json else None,
             )
         )
@@ -120,6 +120,15 @@ def test_bm25_keyword_hit_scores_above_zero():
     # 无任何共享词的文档得 0 分
     scores_none = bm25_scores("恐龙灭绝", docs)
     assert all(s == 0 for s in scores_none)
+
+
+def test_bm25_document_length_counts_repeated_terms():
+    import math
+
+    score = bm25_scores("alpha", ["alpha alpha", "alpha beta gamma delta"])[0]
+    idf = math.log(1 + (2 - 2 + 0.5) / (2 + 0.5))
+    expected = idf * (2 * (1.5 + 1)) / (2 + 1.5 * (1 - 0.75 + 0.75 * 2 / 3))
+    assert score == pytest.approx(expected)
 
 
 def test_bm25_empty_query_returns_zeros():
@@ -270,7 +279,11 @@ async def test_rerank_provider_reorders_results(db, monkeypatch):
     )
     provider = RerankProvider(base_url="https://r.example.com", api_key="k", model="bge-reranker")
 
+    import threading
+    loop_thread = threading.get_ident()
+
     def _fake_rerank(p, q, docs, top_n):
+        assert threading.get_ident() != loop_thread
         # 声称"内容乙"相关性远高于"内容甲"
         order = sorted(range(len(docs)), key=lambda i: 1 if "乙" in docs[i] else 0, reverse=True)
         return [(i, 1.0 if "乙" in docs[i] else 0.1) for i in order]
@@ -280,6 +293,32 @@ async def test_rerank_provider_reorders_results(db, monkeypatch):
     assert res.rerank_applied is True
     assert res.hits[0]["content"] == "内容乙"
     assert res.hits[0]["score"] == 1.0  # score 换成重排相关性分
+
+
+def test_rerank_rejects_invalid_indices_and_non_finite_scores(monkeypatch):
+    import httpx
+    import app.services.rerank as rerank
+
+    provider = RerankProvider(base_url="https://r.example.com", api_key="k", model="bge-reranker")
+    class Response:
+        status_code = 200
+        text = ""
+        payload = {}
+        def json(self):
+            return self.payload
+    response = Response()
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: response)
+    for results in ([{"index": True, "relevance_score": 1}],
+                    [{"index": -1, "relevance_score": 1}],
+                    [{"index": "0", "relevance_score": 1}],
+                    [{"index": 0.0, "relevance_score": 1}],
+                    [{"index": 0, "relevance_score": float("inf")}],
+                    [{"index": 2, "relevance_score": 1}],
+                    [{"index": 0, "relevance_score": 1}, {"index": 0, "relevance_score": 0.5}],
+                    [{"index": 0, "relevance_score": float("nan")}]):
+        response.payload = {"results": results}
+        with pytest.raises(RerankError, match="响应体不合规"):
+            rerank.rerank_documents(provider, "q", ["doc"], 1)
 
 
 # ==================== RAG 上下文治理 ====================

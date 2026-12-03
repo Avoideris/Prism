@@ -1,13 +1,8 @@
 """知识型技能的回复产物化：把模型回复转换成 xlsx / docx / pdf 落入 Skills 产物库。
 
-背景：技能的产物机制一直是"契约驱动"的——prism.skill.json 声明 script+artifacts，
-对话时起子进程跑脚本、收产物文件。纯知识型技能（只有 SKILL.md + references，没有
-可执行脚本）因此永远出不了产物。export 字段补上这一类：技能在 prism.skill.json 里
-声明 `"export": ["xlsx", "docx", "pdf"]`，对话收口后把最终回复文本转换成对应格式。
-
-转换是"尽力而为"：模型回复是 Markdown，这里解析标题/表格/列表/段落做结构化渲染，
-不追求排版完美，追求的是文件真实可打开、内容不丢。任何一门转换库没装都诚实报错
-（调用方把提示接进回复），不静默假装成功。
+纯知识型技能（只有 SKILL.md、无可执行脚本）靠 prism.skill.json 的 `"export"` 字段
+声明格式，对话收口后把最终回复文本转成对应格式。转换尽力而为（回复是 Markdown，解析
+标题/表格/列表/段落做结构化渲染），追求文件可打开、内容不丢。转换库没装则诚实报错、不静默。
 """
 from __future__ import annotations
 
@@ -25,11 +20,8 @@ _BULLET = re.compile(r"^\s*[-*+]\s+(.+)$")
 _ORDERED = re.compile(r"^\s*\d+[.、)]\s+(.+)$")
 # 表内与正文共用的清理：去行内代码/加粗/斜体，留下的纯文本才适合放进单元格。
 _INLINE = re.compile(r"`([^`]*)`|\*\*([^*]+)\*\*|\*([^*]+)\*")
-# markdown 表格的单元格内换行只能写 <br>：`| a<br>b |` 是唯一写法，语法上放不进真实换行。
-# 不还原成 \n 就会原样落进 xlsx/docx/pdf/xmind，用户在 Excel 里看到的是字面量 "<br>"。
-# 模型的写法五花八门：`<br>`、`<br/>`、`<br />` 之外还有 `</br>`（把 br 当闭合标签）、
-# 带属性的 `<br class="x">`、以及被转义过的 `&lt;br&gt;`。正则覆盖全部变体；
-# 转义形靠 _clean 开头的 _unescape_minimal 先还原再匹配。
+# 表格单元格内换行只能写 <br>，不还原成 \n 会原样落进产物文件。写法五花八门（<br>/<br/>/</br>/
+# 带属性/转义过的 &lt;br&gt;），正则覆盖全部变体；转义形先经 _unescape_minimal 还原再匹配。
 _BR_ALL = re.compile(
     r"<\s*(?:br|/br)\b[^<>]*/?\s*>?|</\s*br\s*>",
     re.IGNORECASE,
@@ -337,6 +329,22 @@ def to_pdf(md: str, title: str = "") -> bytes:
     return buf.getvalue()
 
 
+def _xmind_row_topics(headers: list[str], row: list[str]) -> tuple[str, list[str]]:
+    values = [(i, str(value)) for i, value in enumerate(row) if str(value).strip()]
+    if not values:
+        return "", []
+
+    first_index, first_value = values[0]
+    first_header = str(headers[first_index]).strip() if first_index < len(headers) else ""
+    title = f"{first_header}: {first_value}" if first_index and first_header else first_value
+    children = [
+        f"{str(headers[i])}: {value}"
+        for i, value in values[1:]
+        if i < len(headers)
+    ]
+    return title, children
+
+
 def to_xmind(md: str, title: str = "") -> bytes:
     """markdown → xmind（XMind 8 与 2021+ 双格式兼容的 zip 包）。
 
@@ -374,17 +382,12 @@ def to_xmind(md: str, title: str = "") -> bytes:
         if isinstance(rows, list) and rows and isinstance(rows[0], list):
             headers = rows[0]
             for row in rows[1:]:
-                cells = [str(c) for c in row if str(c).strip()]
-                if not cells:
+                row_title, row_children = _xmind_row_topics(headers, row)
+                if not row_title:
                     continue
-                node = {"title": cells[0]}
-                subs = [
-                    {"title": f"{headers[i]}: {cells[i]}"}
-                    for i in range(1, min(len(cells), len(headers)))
-                    if str(cells[i]).strip()
-                ]
-                if subs:
-                    node["children"] = {"attached": subs}
+                node = {"title": row_title}
+                if row_children:
+                    node["children"] = {"attached": [{"title": text} for text in row_children]}
                 root_children.append(node)
         else:
             root_children = rows  # type: ignore[assignment]
@@ -410,16 +413,12 @@ def to_xmind(md: str, title: str = "") -> bytes:
             headers = rows[0]
             items = []
             for row in rows[1:]:
-                cells = [str(c) for c in row if str(c).strip()]
-                if not cells:
+                row_title, row_children = _xmind_row_topics(headers, row)
+                if not row_title:
                     continue
-                subs = "".join(
-                    topic_xml(f"{headers[i]}: {cells[i]}")
-                    for i in range(1, min(len(cells), len(headers)))
-                    if str(cells[i]).strip()
-                )
+                subs = "".join(topic_xml(text) for text in row_children)
                 kids = f'<children><topics type="attached">{subs}</topics></children>' if subs else ""
-                items.append(topic_xml(cells[0], kids))
+                items.append(topic_xml(row_title, kids))
             inner = "".join(items)
         else:
             # 非表格分支的 rows 是 [{"title": ...}]（见上方"没有表格"的构造），

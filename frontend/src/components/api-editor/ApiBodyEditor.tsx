@@ -1,7 +1,7 @@
 "use client";
 
 import { Wand2 } from "lucide-react";
-import { Button } from "@/components/ui";
+import { Button, Textarea } from "@/components/ui";
 import { BuiltinsButton } from "@/components/builtins/BuiltinsButton";
 import { ApiParamsEditor } from "./ApiParamsEditor";
 import type { BodyModel, BodyType } from "./model";
@@ -74,10 +74,8 @@ export function ApiBodyEditor({
         />
       )}
       {(value.type === "json" || value.type === "raw") && (
-        <textarea
-          className={`h-40 w-full rounded-md border border-input bg-card p-2 font-mono text-small text-foreground outline-none transition-colors focus:border-ring focus:ring-2 focus:ring-ring/20 ${
-            value.type === "json" ? "" : ""
-          }`}
+        <Textarea
+          className="h-40 w-full p-2 font-mono text-small"
           value={value.content}
           onChange={(e) => onChange({ ...value, content: e.target.value })}
           spellCheck={false}

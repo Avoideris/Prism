@@ -102,6 +102,7 @@ export function PreviewModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-6" onClick={onClose}>
         <div
+          data-surface="overlay"
           className={`flex w-full flex-col rounded-lg border border-border bg-background shadow-xl ${
             isWide ? "h-[90vh] max-h-[90vh] max-w-6xl" : "max-h-[85vh] max-w-3xl"
           }`}

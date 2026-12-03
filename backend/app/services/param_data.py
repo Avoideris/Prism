@@ -1,27 +1,14 @@
 """参数化数据集（§3.7）的解析、归一化与取数——数据管理页与执行引擎的唯一实现口。
 
-数据集 = 列 + 行，正好对应 pytest 参数化的两半：
-
-    列（columns） → parametrize 的 argnames，用例里写 ``${列名}`` 引用
-    行（rows）    → parametrize 的 argvalues，一行 = 一个 pytest 测试项
-
-行还带两个**编译成 pytest mark** 的开关（见 runner/test_atp_cases.py）：
-
-    enabled=False     → pytest.mark.skip     该行不跑，但仍作为测试项出现在报告里
-    expect_fail=True  → pytest.mark.xfail    该行跑，失败不算失败（已知缺陷数据）
+数据集 = 列 + 行，对应 pytest 参数化：列 → argnames（用例里写 ``${列名}``），行 → argvalues（一行=一个测试项）。
+行带两个编译成 pytest mark 的开关：enabled=False → skip（仍作为测试项出现），expect_fail=True → xfail。
 
 存储形态（ParamDataset.columns / rows 两个 Text 列，JSON 字符串）：
-
     columns: [{"name": "username", "description": "账号"}]
-    rows:    [{"id": 1, "values": {"username": "a", "pwd": "1"},
-               "enabled": true, "expect_fail": false, "note": "正常登录"}]
+    rows:    [{"id": 1, "values": {...}, "enabled": true, "expect_fail": false, "note": "..."}]
+行 id 由 :func:`normalize` 补齐并保证唯一（用例侧 param_row_ids 靠它指向，靠下标会插行时错位）。
 
-行 ``id`` 由 :func:`normalize` 补齐并保证唯一——用例侧的「勾选要跑哪几行」
-（TestCase.param_row_ids）靠它指向，靠下标会在中间插一行时全部错位。
-
-本模块**只碰纯数据**（唯一例外是 :func:`fetch_sql_rows` 要连被测库），不依赖
-FastAPI / ORM，因此 API 层与执行引擎可以共用同一份解析，不会出现
-「页面上预览是这样、执行时却是那样」的偏移。
+本模块只碰纯数据（唯一例外是 :func:`fetch_sql_rows` 要连被测库），API 层与执行引擎共用同一份解析。
 """
 from __future__ import annotations
 
@@ -322,9 +309,7 @@ def fetch_sql_rows(
         return [], [], f"SQLAlchemy 不可用: {exc}"
 
     def _connect():
-        # 连接超时参数按方言给：sqlite3 / oracledb 根本不收 connect_timeout，硬塞会让
-        # connect 当场 TypeError。判据与清理 SQL / 数据库断言共用 dbconn.sql_connect_args
-        # 这一份，三处别各写一份方言表。
+        # 连接超时按方言给（sqlite3/oracledb 不收 connect_timeout，硬塞会 TypeError），共用 dbconn.sql_connect_args
         from app.services.dbconn import sql_connect_args
 
         engine = create_engine(url, poolclass=NullPool, connect_args=sql_connect_args(url))

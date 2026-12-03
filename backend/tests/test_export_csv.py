@@ -3,7 +3,7 @@
 `GET /audit-logs/export` 与 `GET /ai/usage/export` —— "导出给合规看"是本仓
 连续三轮（§25.5 / §27.5 / §28.5）都点着的那件事，在此之前只能一页页看。
 
-这一组钉住七件事：
+这一组钉住九件事：
 
 1. **响应形态**：`text/csv`、UTF-8 **BOM**（不带的话 Excel 打开中文全是乱码）、
    `Content-Disposition` 里的文件名是**纯 ASCII**（前端那个 `filename="?([^";]+)"?`
@@ -17,11 +17,17 @@
    （`_clean_gate_records.py` 打印"复查：还剩 0 条"就是那个教训）。
 6. **CSV 公式注入防护**：以 `= + - @` 开头的单元格加前导 `'`。
 7. **权限**：两个端点都与各自的列表端点同权限（`audit:view` / `ai:manage`）。
+8. **导出留痕**：四个导出端点都 `mark_audit` 强制审计（GET 默认不记）——
+   "谁把哪张表拉走了多少行"必须查得到。
+9. **JSON 导出**（`?format=json`）：与 CSV 同一批行、同上限、同留痕；
+   键是稳定英文名（与 CSV 表头同序等长，有守卫），`NULL` 是 `null` 不是 `"None"`；
+   `format` 域外值 400 并列出合法值。
 """
 from __future__ import annotations
 
 import csv
 import io
+import json
 
 import pytest
 import pytest_asyncio
@@ -36,7 +42,7 @@ from app.api.v1 import reports as reports_api
 from app.api.v1.ai import usage as usage_api
 from app.api.v1.auth import get_current_user_dep
 from app.core import csv_export
-from app.core.audit import ACTOR_USER, OUTCOME_SUCCESS
+from app.core.audit import ACTOR_USER, OUTCOME_SUCCESS, AuditMiddleware
 from app.core.exceptions import register_exception_handlers
 from app.database import Base, get_db
 from app.models.ai import ChatMessage, ChatSession
@@ -165,6 +171,30 @@ async def _seed_usage(db, rows: list[dict]) -> None:
         fields.update(r)
         db.add(ChatMessage(session_id=s.id, **fields))
     await db.commit()
+
+
+async def test_selected_audit_export_only_contains_requested_ids(db):
+    await _seed_audits(db, 4)
+    app = _app(db, "audit:view")
+    listed = (await _get(app, AUDIT_LIST)).json()["items"]
+    chosen = [listed[0]["id"], listed[2]["id"]]
+    for fmt in ("csv", "json"):
+        res = await _get(app, AUDIT_CSV, ids=chosen, format=fmt)
+        assert res.status_code == 200, res.text
+        exported_ids = ([int(row[0]) for row in _rows(res)[1:]] if fmt == "csv"
+                        else [row["id"] for row in res.json()])
+        assert exported_ids == chosen
+
+
+async def test_selected_audit_export_rejects_empty_and_invalid_ids(db):
+    await _seed_audits(db, 1)
+    app = _app(db, "audit:view")
+    for ids in ("", "abc", "0"):
+        res = await _get(app, AUDIT_CSV, ids=ids)
+        assert res.status_code == 422, res.text
+    denied = await _get(_app(db, None), AUDIT_CSV, ids=1)
+    assert denied.status_code == 403
+
 
 
 # ==================== 1. 响应形态 ====================
@@ -297,7 +327,7 @@ async def test_export_route_is_registered_with_the_permission(db):
     import app.main as main_module
 
     found: dict[str, list[str]] = {}
-    for r in main_module.app.routes:
+    for r in _effective_routes(main_module.app):
         if getattr(r, "path", "") not in (AUDIT_CSV, USAGE_CSV):
             continue
         perms: list[str] = []
@@ -312,7 +342,7 @@ async def test_export_route_is_registered_with_the_permission(db):
 
     assert set(found) == {AUDIT_CSV, USAGE_CSV}, f"导出路由没注册上：{sorted(found)}"
     assert found[AUDIT_CSV] == ["audit:view"]
-    assert found[USAGE_CSV] == ["ai:manage"]
+    assert found[USAGE_CSV] == ["ai:usage"]
 
 
 # ==================== 9. 执行记录 / 报告的导出（§1.12h 收尾）====================
@@ -372,7 +402,7 @@ def test_static_routes_are_declared_before_the_dynamic_ones_that_would_eat_them(
     import app.main as main_module
     from fastapi.routing import APIRoute
 
-    routes = [r for r in main_module.app.routes if isinstance(r, APIRoute)]
+    routes = [r for r in _effective_routes(main_module.app) if isinstance(getattr(r, "original_route", r), APIRoute)]
 
     def segs(p: str) -> list[str]:
         return [x for x in p.split("/") if x]
@@ -399,3 +429,155 @@ def test_static_routes_are_declared_before_the_dynamic_ones_that_would_eat_them(
                 )
 
     assert not offenders, "静态路由被动态路由吃掉：\n" + "\n".join(offenders)
+
+
+# ==================== 8. 导出留痕 ====================
+class _Recorder:
+    """假 writer：把中间件要落库的 entry 收进列表（同 test_audit.py 的夹具）。"""
+
+    def __init__(self) -> None:
+        self.entries: list[dict] = []
+
+    async def __call__(self, entry: dict) -> bool:
+        self.entries.append(entry)
+        return True
+
+
+@pytest.mark.parametrize(
+    ("url", "action", "target_type"),
+    [
+        (AUDIT_CSV, "audit.export", "audit_log"),
+        (USAGE_CSV, "ai_usage.export", "chat_usage"),
+        (RECORDS_CSV, "execution.export", "execution_record"),
+        (REPORTS_CSV, "report.export", "test_report"),
+    ],
+)
+async def test_export_is_audited(db, url, action, target_type):
+    """导出是敏感的读：GET 默认不审计，四个导出端点都显式 `mark_audit` 强制留痕。
+
+    writer 换成 recorder（不真落库）；判据是**中间件拿到了这条 entry**，
+    不是"源码里出现过 mark_audit 这行字"。
+    """
+    app = _app(db, "audit:view,ai:manage,exec:view")
+    recorder = _Recorder()
+    app.add_middleware(AuditMiddleware, writer=recorder)
+
+    res = await _get(app, url)
+    assert res.status_code == 200, res.text
+
+    marks = [e for e in recorder.entries if e["action"] == action]
+    assert len(marks) == 1, recorder.entries
+    entry = marks[0]
+    assert entry["method"] == "GET"
+    assert entry["target_type"] == target_type
+    assert entry["outcome"] == OUTCOME_SUCCESS
+    detail = json.loads(entry["detail"])
+    assert detail["rows"] == 0
+
+
+# ==================== 9. JSON 导出（format=json） ====================
+JSON_KEYS = {
+    AUDIT_CSV: (audit_api.AUDIT_CSV_HEADER, audit_api.AUDIT_JSON_KEYS),
+    USAGE_CSV: (usage_api.USAGE_CSV_HEADER, usage_api.USAGE_JSON_KEYS),
+    RECORDS_CSV: (execution_api.RECORDS_CSV_HEADER, execution_api.RECORDS_JSON_KEYS),
+    REPORTS_CSV: (reports_api.REPORTS_CSV_HEADER, reports_api.REPORTS_JSON_KEYS),
+}
+
+
+def test_json_keys_match_csv_header_length():
+    """JSON 键与 CSV 表头/行同序等长 —— 行生产者是同一份，错位了两边会静默分岔。"""
+    for url, (header, keys) in JSON_KEYS.items():
+        assert len(keys) == len(header), f"{url}: {len(keys)} 键 vs {len(header)} 列"
+
+
+@pytest.mark.parametrize(
+    ("url", "perms"),
+    [
+        (AUDIT_CSV, "audit:view"),
+        (USAGE_CSV, "ai:manage"),
+        (RECORDS_CSV, "exec:view"),
+        (REPORTS_CSV, "exec:view"),
+    ],
+)
+async def test_export_json_shape(db, url, perms):
+    """format=json：application/json + .json 附件名 + 对象数组，键是稳定英文名。"""
+    res = await _get(_app(db, perms), url, format="json")
+    assert res.status_code == 200, res.text
+    assert res.headers["content-type"].startswith("application/json")
+    disposition = res.headers["content-disposition"]
+    assert ".json" in disposition, disposition
+    assert res.json() == []  # 空结果集是空数组，不是报错
+
+
+async def test_export_json_keeps_null_and_types(db):
+    """JSON 里 `None` 是 `null`、布尔仍是布尔 —— 不过 csv_cell 那道字符串化。"""
+    await _seed_usage(
+        db,
+        [
+            {"provider": "openai", "model": "m", "total_tokens": None,
+             "usage_note": "上游未返回 usage"},
+            {"provider": "openai", "model": "m", "total_tokens": 0},
+        ],
+    )
+    res = await _get(_app(db, "ai:manage"), USAGE_CSV, format="json")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert len(body) == 2
+    by_id = {row["id"]: row for row in body}
+    nulls = [r for r in body if r["usage_note"] == "上游未返回 usage"]
+    assert len(nulls) == 1 and nulls[0]["total_tokens"] is None
+    zeros = [r for r in body if r["usage_note"] is None]
+    assert len(zeros) == 1 and zeros[0]["total_tokens"] == 0
+    # 键集合与 USAGE_JSON_KEYS 一致（多一个少一个都是分岔）
+    assert set(body[0].keys()) == set(usage_api.USAGE_JSON_KEYS)
+    assert set(by_id) == {r["id"] for r in body}
+
+
+async def test_export_json_and_csv_same_rows(db):
+    """两个格式导出的是同一批行：同筛选下 JSON 的 id 集合 == CSV 的 id 列。"""
+    await _seed_audits(db, 3)
+    app = _app(db, "audit:view")
+    csv_res = await _get(app, AUDIT_CSV)
+    json_res = await _get(app, AUDIT_CSV, format="json")
+    csv_ids = sorted(r[0] for r in _rows(csv_res)[1:])
+    json_ids = sorted(str(r["id"]) for r in json_res.json())
+    assert csv_ids == json_ids and len(json_ids) == 3
+
+
+async def test_export_format_out_of_vocabulary_400s(db):
+    """format 是取值域字段：域外 400 并列出合法值，不是静默按 CSV 导一份。"""
+    res = await _get(_app(db, "audit:view"), AUDIT_CSV, format="xml")
+    assert res.status_code == 400
+    assert "csv" in res.text and "json" in res.text
+
+
+async def test_export_json_is_audited_with_format(db):
+    """JSON 导出同样留痕，且 detail 里带 format（两种格式在审计里能分开统计）。"""
+    app = _app(db, "audit:view")
+    recorder = _Recorder()
+    app.add_middleware(AuditMiddleware, writer=recorder)
+
+    res = await _get(app, AUDIT_CSV, format="json")
+    assert res.status_code == 200, res.text
+    marks = [e for e in recorder.entries if e["action"] == "audit.export"]
+    assert len(marks) == 1
+    assert json.loads(marks[0]["detail"])["format"] == "json"
+
+def _effective_routes(router):
+    from types import SimpleNamespace
+    router = getattr(router, "router", router)
+    result = []
+    for route in router.routes:
+        if hasattr(route, "effective_route_contexts"):
+            result.extend(
+                SimpleNamespace(
+                    path=context.path_format,
+                    methods=context.methods,
+                    dependant=context.dependant,
+                    original_route=context.original_route,
+                )
+                for context in route.effective_route_contexts()
+            )
+        else:
+            result.append(route)
+    return result

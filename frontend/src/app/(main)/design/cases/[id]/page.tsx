@@ -108,6 +108,7 @@ export default function CaseDetailPage() {
   // 成功提示几秒后自动淡出，失败的留着不动——出错原因要给人时间读完。
   const [saveMsg, setSaveMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftVersion = useRef(0);
   // 按录制脚本重新生成步骤：后端直接落库，成功后就地刷新草稿，不再要求用户点保存。
   const [reparsing, setReparsing] = useState(false);
   const [reparseResult, setReparseResult] = useState<{
@@ -146,6 +147,7 @@ export default function CaseDetailPage() {
   }
 
   function patch(p: Partial<CaseDraft>) {
+    draftVersion.current += 1;
     setDraft((d) => (d ? { ...d, ...p } : d));
     setDirty(true);
     // 一动就把上一次的保存结果撤掉：留着「已保存」会让人以为这次改动也存了
@@ -177,11 +179,14 @@ export default function CaseDetailPage() {
     if (!draft) return;
     setSaving(true);
     setSaveMsg(null);
+    const submittedVersion = draftVersion.current;
     try {
       const payload = serializeCase(draft);
       await updateCase(draft.id, payload);
-      setDirty(false);
-      flashSaved();
+      if (draftVersion.current === submittedVersion) {
+        setDirty(false);
+        flashSaved();
+      }
     } catch (e) {
       setSaveMsg({ ok: false, text: apiErrorMessage(e, "保存失败，请重试") });
     } finally {

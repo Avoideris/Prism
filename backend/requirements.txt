@@ -1,7 +1,8 @@
 # Web 框架
-fastapi==0.110.0
+fastapi==0.165.0
+starlette==1.10.0
 uvicorn[standard]==0.27.1
-python-multipart==0.0.9
+python-multipart==0.0.34
 
 # 数据库
 sqlalchemy==2.0.29
@@ -13,7 +14,7 @@ aiosqlite==0.20.0
 asyncssh==2.24.0
 # MySQL 是备选形态（compose 部署 / .env 显式指回）：
 aiomysql==0.2.0
-pymysql==1.1.0
+pymysql==1.1.1
 psycopg2-binary==2.9.9
 # 人大金仓官方驱动可选；当前 Windows wheel 仍依赖 Kingbase 客户端原生 DLL，
 # 服务端没有这些 DLL 时连接器会自动回退上方 psycopg2 兼容协议。
@@ -26,7 +27,7 @@ clickhouse-connect==0.7.16
 redis==5.0.3
 
 # 数据验证 / 配置
-pydantic==2.6.4
+pydantic==2.9.2
 pydantic-settings==2.2.1
 email-validator==2.1.1
 
@@ -37,7 +38,7 @@ pyyaml==6.0.1
 # bcrypt 直接依赖（app/core/security.py 直用 bcrypt 库；passlib 已移除——
 # 它 1.7.x 与 bcrypt 5.x 的版本检测互斥，且全仓零 import）
 bcrypt==5.0.0
-python-jose[cryptography]==3.3.0
+PyJWT[crypto]==2.15.1
 
 # 测试引擎
 # 版本按实际安装环境校准（原写 pytest==8.1.1 / pytest-asyncio==0.23.6 与实装不符）
@@ -59,6 +60,9 @@ pytest-xhtml==0.6.0
 pytest-playwright==0.9.0
 pytest-metadata==3.1.1  # pytest-xhtml 依赖（环境表）
 locust==2.24.1
+# Playwright 1.42 pins greenlet 3.0.3; newer gevent releases require a newer
+# greenlet and make pip backtrack through every gevent wheel during image builds.
+gevent==24.2.1
 playwright==1.42.0
 # 注意：playwright 装包后还需下载浏览器内核才能真跑 UI 用例：
 #   python -m playwright install chromium
@@ -97,7 +101,7 @@ quickjs==1.19.4
 dmPython==2.5.38        # 达梦官方 DBAPI（Windows/Linux 按厂商平台包选择）
 
 # 知识库文档解析（探测式：未安装则 PDF/DOCX 降级为 UTF-8 文本提取）
-# pypdf>=4.0
+pypdf==7.1.1
 # python-docx>=1.1
 
 # 技能回复产物化（app/services/skill_export.py）——xlsx/docx/pdf 三条转换路径各自的库。
@@ -107,3 +111,6 @@ dmPython==2.5.38        # 达梦官方 DBAPI（Windows/Linux 按厂商平台包�
 openpyxl==3.1.5
 python-docx==1.2.0
 reportlab==5.0.1
+# Embeddable cross-DB SQL testing and standalone HTML reports
+sqlparse==0.5.3
+Jinja2==3.1.6

@@ -53,6 +53,7 @@ def _fake_request() -> Request:
 from app.config import settings
 from app.core.exceptions import BadRequestError, NotFoundError, UnauthorizedError
 from app.database import Base
+from app.models.execution import CiTrigger
 
 
 @pytest_asyncio.fixture
@@ -141,8 +142,8 @@ async def test_target_type_guarded_on_both_write_paths(session):
 async def test_disabled_trigger_refused_by_webhook(session):
     """停用之后 webhook 必须拒——这条让"没有 PUT 路由"成为真实的功能缺失。"""
     tid = await _make(session)
-    rows = (await list_triggers(project_id=1, _=None, db=session))["data"]
-    token = next(r["token"] for r in rows if r["id"] == tid)
+    trigger = await session.get(CiTrigger, tid)
+    token = trigger.token
 
     await update_trigger(
         trigger_id=tid, data=CiTriggerUpdate(enabled=False), _=None, db=session
@@ -163,6 +164,7 @@ async def test_list_returns_webhook_url_and_it_matches_mount(session):
     await _make(session)
     rows = (await list_triggers(project_id=1, _=None, db=session))["data"]
     assert rows and rows[0]["webhook_url"] == WEBHOOK_PATH
+    assert rows[0]["token"]  # 含凭据的列表路由由 exec:run 权限保护。
     # 不是写死的串：改了前缀这里跟着变
     assert WEBHOOK_PATH == f"{settings.API_V1_PREFIX}/ci/trigger"
     assert rows[0]["webhook_url"].startswith("/")

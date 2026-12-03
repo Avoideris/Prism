@@ -7,6 +7,8 @@ export interface Project {
   name: string;
   description: string | null;
   owner_id: number | null;
+  /** 归属部门；null = 未分配（公共可见）。非超管看不见别的部门的项目。 */
+  department_id: number | null;
   created_at?: string;
   env_count: number;
   case_count: number;
@@ -45,6 +47,7 @@ export interface ApiItem {
 export interface TestCaseItem {
   id: number;
   project_id: number;
+  folder_id: number | null;
   name: string;
   case_type: string;
   method: string | null;
@@ -56,6 +59,8 @@ export interface TestCaseItem {
   ui_steps: string | null;
   script_source: string | null;
   api_steps: string | null;
+  source?: "manual" | "ai" | string;
+  source_ref?: string | null;
   pre_language: string;
   pre_script: string | null;
   pre_ref_case_id: number | null;

@@ -95,7 +95,7 @@ class StubRecorder:
             viewport={"width": 1280, "height": 720},
         )
         self.sessions: dict[str, browser_recorder.Session] = {}
-        self.started: list[tuple[int, str, str]] = []
+        self.started: list[tuple[int, str, str, bool | None]] = []
         self.inputs: list[tuple[str, list[dict]]] = []
         self.frame_since: list[int] = []
         self.info_since: list[int] = []
@@ -114,10 +114,10 @@ class StubRecorder:
         ):
             monkeypatch.setattr(browser_recorder, name, func)
 
-    def _start(self, project_id: int, name: str, url: str):
+    def _start(self, project_id: int, name: str, url: str, *, headless: bool | None = None):
         if self.start_error is not None:
             raise self.start_error
-        self.started.append((project_id, name, url))
+        self.started.append((project_id, name, url, headless))
         self.sessions[self.memory.id] = self.memory
         return self.memory
 
@@ -206,9 +206,10 @@ async def test_start_registers_session_and_returns_ready_snapshot(session, user,
         "status": "ready",
         "viewport": {"width": 1280, "height": 720},
         "started_at": 123.0,
+        "headless": True,
     }
     # 前后空格必须剥掉：带空格的 URL 在 chromium 里会走一次搜索而不是导航
-    assert stub.started == [(1, "登录", "https://demo.local/login")]
+    assert stub.started == [(1, "登录", "https://demo.local/login", None)]
 
     row = await session.scalar(select(RecordingSession))
     assert (row.id, row.origin, row.status, row.project_id, row.user_id) == (
@@ -527,20 +528,18 @@ async def test_removed_endpoints_are_gone():
     """三条旧路的端点必须**不存在**：没有路由才是 404，而不是 403/405。"""
     routes = {
         (method, route.path)
-        for route in design_router.routes
+        for route in _effective_routes(design_router)
         for method in getattr(route, "methods", set())
     }
-    # 路由表里四条旧路由一个都不剩（`capabilities` 只能这样断言：GET 的
-    # `/recordings/{recording_id}` 会把 "capabilities" 当成一个 id 接住 ——
-    # 那条路本身就是「这个 id 不存在即 404」，所以对它的 HTTP 断言看不出区别）
+    # 本机可见窗口能力查询已重新作为有权限的产品路由提供，不属于旧录制入口。
     assert {path for _, path in routes} & {
-        "/design/recordings/capabilities",
         "/design/recordings/local",
         "/design/recordings/{recording_id}/upload",
         "/design/recordings/import",
     } == set()
     # 正对照：五条新路由都在（只断言「旧端点 404」的话，一个全删光的 router 也能过）
     assert routes >= {
+        ("GET", "/design/recordings/capabilities"),
         ("POST", "/design/recordings/start"),
         ("GET", "/design/recordings/{recording_id}"),
         ("GET", "/design/recordings/{recording_id}/frame"),
@@ -564,3 +563,22 @@ async def test_removed_endpoints_are_gone():
         ):
             resp = await client.request(method, path, json={})
             assert resp.status_code in {404, 405}, f"{method} {path} 被端点接住了"
+
+def _effective_routes(router):
+    from types import SimpleNamespace
+    router = getattr(router, "router", router)
+    result = []
+    for route in router.routes:
+        if hasattr(route, "effective_route_contexts"):
+            result.extend(
+                SimpleNamespace(
+                    path=context.path_format,
+                    methods=context.methods,
+                    dependant=context.dependant,
+                    original_route=context.original_route,
+                )
+                for context in route.effective_route_contexts()
+            )
+        else:
+            result.append(route)
+    return result

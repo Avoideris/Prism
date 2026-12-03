@@ -1,7 +1,8 @@
-// 从 lib/hooks.ts 拆分（2026-09-06）：测试执行：执行记录 / CI 触发 / 定时任务。
+// 测试执行：执行记录 / CI 触发 / 定时任务。
 import { mutate } from "swr";
 import api from "../api";
 import { DEFAULT_PAGE_SIZE, invalidatePaged, toQueryString, useApi, usePagedApi } from "../swr";
+import type { ExportFormat } from "./_shared";
 
 // ==================== 执行 ====================
 export interface ExecRecord {
@@ -15,9 +16,7 @@ export interface ExecRecord {
   skipped: number;
   duration_ms: number;
   triggered_by: string;
-  // HTML 报告（§3.14）。后端给的是可直接打开的 URL，前端不拼路径。
-  // kind: "xhtml" = 执行期由 pytest-xhtml 产出的真报告；"builtin" = 平台自绘兜底页
-  // （本次执行没走 pytest：workers 大于 1 / 未装 pytest / 未装插件）。
+  // HTML 报告：后端给可直接打开的 URL。kind: xhtml=pytest-xhtml 真报告 / builtin=平台自绘兜底页。
   report_html?: string | null;
   report_html_kind?: string | null;
   created_at: string | null;
@@ -25,14 +24,8 @@ export interface ExecRecord {
 
 
 /**
- * 执行记录列表（分页，§1.12d）。
- *
- * 返回的是 `PageEnvelope<ExecRecord>`，调用方自己取 `data.items`。
- * **刻意不在这里摊平成数组**：摊平会把 `total` / `pages` 丢掉，
- * 而这两个数正是"用户有没有看到全部"的唯一依据 —— 摊平之后页面只能拿
- * `items.length` 猜，恰好满页时就再也分不出"这是最后一页"还是"后面还有 800 条"。
- *
- * `page` / `pageSize` 不在这里夹取（夹取是后端 `PageParams` 的事）。
+ * 执行记录列表（分页）。返回 PageEnvelope<ExecRecord>，调用方自取 items
+ * （摊平会丢 total/pages——满页时分不出是最后一页还是后面还有很多）。page 的夹取交给后端。
  */
 export function useExecRecords(
   filters: ExecRecordFilters = {},
@@ -43,13 +36,14 @@ export function useExecRecords(
 }
 
 /**
- * 导出的 URL（§1.12h）。**不带 `page` / `page_size`** —— 导出的是"当前筛选下的全部匹配行"。
- *
- * 与 `useExecRecords` 共用同一个 `filters` 对象，所以"导出与列表筛出来的不是同一批"
- * 这类不一致不可能发生。
+ * 导出 URL。不带 page/page_size——导出的是当前筛选下的全部匹配行。
+ * 与 useExecRecords 共用 filters，保证导出与列表同源。
  */
-export function buildRecordsExportUrl(filters: ExecRecordFilters): string {
-  const q = toQueryString({ ...filters });
+export function buildRecordsExportUrl(
+  filters: ExecRecordFilters,
+  format: ExportFormat = "csv"
+): string {
+  const q = toQueryString({ ...filters, ...(format === "csv" ? {} : { format }) });
   return `/api/v1/execution/records/export${q ? `?${q}` : ""}`;
 }
 
@@ -58,23 +52,11 @@ export function invalidateExecRecords() {
   return invalidatePaged("/execution/records");
 }
 
-/* ============================================================
-   过滤（§1.12g）
-   ============================================================ */
+/* —— 过滤 —— */
 
 /**
- * 执行状态的取值域 —— **必须与后端 `core/exec_vocab.py::EXEC_STATUSES` 集合相等**。
- *
- * 后端对这三个字段做**取值域校验**（域外直接 400），所以前端抄错一个值不是
- * "少一个选项"，而是"选它就报错"。集合相等由
- * `backend/tests/test_exec_filters.py` 的跨端守卫钉着（解析本文件 + 比对 `core.exec_vocab`）。
- *
- * 为什么不像 `notify/meta` 那样从后端取：那会多一次请求、且多一个失败模式
- * （meta 挂了筛选框就是空的，用户以为"没有这个筛选项"）。取值域是**封闭**的
- * 六个/两个/三个值，用守卫钉住比运行时取更稳。
- *
- * **注意别抄成压测那一套**（`running/done/failed/stopped`）：`done` 不属执行记录，
- * 用它筛只会得到空列表。
+ * 执行状态取值域——必须与后端 core/exec_vocab.py::EXEC_STATUSES 相等（域外值后端 400）。
+ * 用跨端守卫 test_exec_filters.py 钉住。别抄成压测那套（done 不属执行记录）。
  */
 export const EXEC_STATUS_OPTIONS = [
   "pending",
@@ -92,10 +74,8 @@ export const EXEC_TARGET_TYPE_OPTIONS = ["case", "suite"] as const;
 export const EXEC_TRIGGERED_BY_OPTIONS = ["manual", "ci", "schedule"] as const;
 
 /**
- * 执行记录的过滤条件。字段名与后端查询参数**逐字一致**（下划线命名）：
- * 中间再包一层驼峰映射，就是同一份契约的第二个名字，改名时必然漏一处。
- *
- * 时间字段是**已带时区的 ISO 串**（见 `hooks/audit.ts::toIsoFromLocalInput`）。
+ * 执行记录过滤条件。字段名与后端查询参数逐字一致（下划线命名）。
+ * 时间字段是已带时区的 ISO 串（见 hooks/audit.ts::toIsoFromLocalInput）。
  */
 export interface ExecRecordFilters {
   status?: string;
@@ -160,13 +140,15 @@ export async function runTests(data: {
       notes?: string[];
     };
   };
-  await mutate("/execution/records");
+  // 列表缓存 key 带 page/page_size，裸 mutate 匹配不上，必须走 invalidatePaged
+  await invalidatePaged("/execution/records");
   return res.data;
 }
 
 export async function deleteExecRecord(id: number) {
   await api.delete(`/execution/records/${id}`);
-  await mutate("/execution/records");
+  // 列表缓存 key 带 page/page_size，裸 mutate 匹配不上（删了却"看着没删"）；走 invalidatePaged
+  await invalidatePaged("/execution/records");
 }
 
 /** 执行进度事件。四种 event 的字段是后端三个 publish 点的并集，所以除 event 外全可选。 */
@@ -194,18 +176,9 @@ export interface ExecStreamEvent {
 
 /**
  * 订阅执行记录的实时日志流。
- *
- * **为什么不用 `EventSource`**：它不能带自定义请求头，而本平台的 JWT 在
- * `localStorage.atp_token` 里、后端 `/execution/records/{id}/stream` 走的是标准
- * `Authorization: Bearer`。用 EventSource 就只能把令牌塞进 query string，那会把它写进
- * 每一层访问日志。`fetch` + `ReadableStream` 能正常带头，代价只是自己按 `\n\n` 切帧。
- *
- * **一帧可能被拆到两个 chunk**：TCP 不保证边界对齐，所以必须留缓冲区，不能对每个 chunk
- * 单独 `JSON.parse`。这类 bug 只在网络慢或响应大时才现形。
- *
- * 历史：这个订阅在 2026-08-16 曾被判定"无效"并整段删掉，因为当时唯一的执行入口
- * `POST /execution/run` 是同步的——等它返回时活已经干完，连上来只能看到一帧 done。
- * 现在配套的 `POST /execution/run-async` 会先回 record_id 再开跑，这条流才真的有内容。
+ * 用 fetch+ReadableStream 而非 EventSource：需带 JWT 请求头（EventSource 只能塞 query、会写进访问日志），
+ * 代价是自己按 \n\n 切帧、留缓冲区（一帧可能被拆到两个 chunk）。
+ * 只有配套的异步执行入口（run-async 先回 record_id 再开跑）时这条流才有内容。
  */
 export async function streamExecRecord(
   recordId: number,
@@ -252,10 +225,8 @@ export async function streamExecRecord(
 }
 
 /**
- * 开始执行但**不等结果**：立刻拿到 record_id，用它去连实时日志。
- *
- * 与 `runTests` 的分工：那个是同步的（等整场跑完才返回，CI 与"直接看结果"的路径在用），
- * 这个只负责把活派下去。两个端点在后端共用同一套执行实现，结果不会分叉。
+ * 开始执行但不等结果：立刻拿到 record_id，用它连实时日志。
+ * 与 runTests 分工：runTests 同步（等整场跑完才返回，CI 与直接看结果用）；两端点共用同一套执行实现。
  */
 export async function runTestsAsync(data: {
   name?: string;

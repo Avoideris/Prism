@@ -1,30 +1,16 @@
 """异步执行的持久化队列（§1.3）。
 
-**要解决的问题**：`POST /execution/run-async` 此前用 `asyncio.create_task` 把执行丢到
-后台。那是**单进程内存态**：
+`POST /execution/run-async` 此前用 `asyncio.create_task` 丢后台，是单进程内存态：进程重启任务连同
+记录一起卡在 `running`、无失败恢复、无顺序保证（连点几次就几场 pytest 抢 CPU）。
 
-  - 进程一重启，正在跑的任务连同"还没跑的任务"一起消失，记录永远停在 `running`——
-    前端日志面板一直转圈、站内/站外通知永远不发；
-  - 没有失败恢复：任务炸在半途（建计划失败、进程起不来、DB 瞬断）就只剩一条半死不活
-    的记录，没人重试也没人改判；
-  - 没有顺序保证：连点几次就是几场 pytest 同时开跑，互相抢 CPU 与浏览器。
+现在队列就是 `execution_records` 表本身：`status="queued"` 的行是待跑任务，`plan_args` 存重建计划的入参。
+常驻消费循环按 id 顺序认领 → 跑 → 推进终态；进程重启由 :func:`recover_stuck` 把遗留 running 行重排或判死。
 
-**现在的形态**：队列就是 `execution_records` 表本身（见该模型 docstring 的论证）。
-`status="queued"` 的行就是"待跑的任务"，`plan_args` 列存着重建计划所需的入参。进程内
-常驻消费循环按 id 顺序认领 → 跑 → 推进到终态；进程重启由 :func:`recover_stuck` 把遗留
-的 `running` 行重新排队或判死。
+不用 Celery/RQ：本平台默认零依赖、单进程 uvicorn。多实例部署时认领用条件 UPDATE
+（`WHERE id = ? AND status = 'queued'`，受影响行数为 0 说明别人抢到了），而非"先读后写"。
 
-**为什么不是 Celery / RQ**：本平台默认零依赖（SQLite、`REDIS_URL` 默认空，见
-`config.py` 的注释），后端是单进程 uvicorn。引入外部 broker 会把"装完依赖就能
-`python -m app.main`"这条底线破掉。代价是多实例部署时每个进程都会起一份消费循环——
-所以认领必须用**条件 UPDATE**（`WHERE id = ? AND status = 'queued'`，受影响行数为 0
-说明别人抢到了），而不是"先读后写"。这与 `services/scheduler.py` 模块注释里预告的写法
-是同一招，不是分布式锁。
-
-**重试只覆盖基础设施失败**：:func:`requeue_or_fail` 的调用点在"这次执行没能正常收尾"
-的 except 分支里，即建计划失败、进程异常、DB 错误这类。pytest 正常跑完、只是用例断言
-挂了，走的是 `exec_engine.finalize` 的终态回写（`status=failed`），**不进这里**——断言
-失败重跑一遍只会得到同样的红，还多烧一遍资源、多发一轮通知。
+重试只覆盖基础设施失败（:func:`requeue_or_fail` 在"没能正常收尾"的 except 分支）：pytest 正常跑完但断言挂了
+走 `exec_engine.finalize` 的终态回写、不进这里（断言失败重跑只会得到同样的红）。
 """
 from __future__ import annotations
 
@@ -275,12 +261,8 @@ async def run_job(record_id: int) -> None:
     """
     from app.database import async_session_maker
 
-    # 执行链路追踪（§1.12a）：把整场执行绑到 `exec-<记录 id>` 这个 trace 上。
-    # 用**记录 id 而不是随机值**是刻意的 —— 重试、进程重启后仍是同一个 trace，
-    # 所以 `grep trace_id=exec-7` 一次就能把这条记录从认领到终态的全过程捞出来
-    # （随机 id 只能覆盖"本次尝试"，恰恰丢掉最需要看的重试前后关系）。
-    # 绑在这里而不是认领处：run_execution 及其下游（runner / 子进程 / 收尾）
-    # 打的所有日志都自动带上它，不需要一层层传参。
+    # 执行链路追踪（§1.12a）：绑到 `exec-<记录 id>`。用记录 id 而非随机值，重试/重启后仍是同一 trace，
+    # `grep trace_id=exec-7` 一次捞全过程。绑在这里而非认领处，下游日志自动带上它、不用传参。
     trace_token = bind_trace(f"exec-{record_id}")
     try:
         await _run_job_inner(record_id)
@@ -320,10 +302,7 @@ async def _run_job_inner(record_id: int) -> None:
             if status == "error":
                 # 重试用尽：补一帧 done 收尾，否则总线永远等不到终止帧
                 _emit_terminal(record_id, status="error", error=f"{type(exc).__name__}: {exc}")
-            # 结构化事件取代了原来那句 `print("[warn] async execution ...")`（§1.12a）：
-            # 事件名稳定、字段机器可读，可以直接写告警规则。原来那行走 stdout
-            # （logs/backend.log），现在走结构化日志的 stderr（logs/backend.error.log）
-            # —— 执行失败本来就该在那份文件里。
+            # 结构化事件（§1.12a）：事件名稳定、字段机器可读，走 stderr（logs/backend.error.log）
             log_event(
                 logger,
                 logging.WARNING,

@@ -73,7 +73,7 @@ async def _stale_generation_reason(
 
 @router.get("/sessions")
 async def list_sessions(
-    current: User = Depends(require_permission("ai:manage")), db: AsyncSession = Depends(get_db)
+    current: User = Depends(require_permission("ai:chat", aliases=("ai:manage",))), db: AsyncSession = Depends(get_db)
 ):
     """当前用户的会话列表（含消息数）。"""
     result = await db.execute(
@@ -101,17 +101,12 @@ async def list_sessions(
         if (
             generation_status == "processing"
             and s.generation_started_at
-            # 本进程确实有后台 run 在跑 → 无论跑了多久都不许改判。生成搬到后台之后
-            # "超过 10 分钟"不再等于"卡住了"：一次长技能 + 长回答真的能跑那么久，
-            # 看门狗在这种情况下改判 failed 是在给一个正常进行中的生成盖假章。
+            # 本进程有后台 run 在跑 → 无论多久都不许改判：长技能 + 长回答真能跑很久，看门狗改判 failed 会给正常生成盖假章
             and s.id not in live_ids
         ):
             started_at = s.generation_started_at
             elapsed = datetime.now(timezone.utc) - started_at
-            # 阈值取 10 分钟而非 2 分钟：正常中断/失败/客户端断连现在都会由
-            # _stream_chat 与启动清扫立即写终态，看门狗只用来兜"进程被硬杀、
-            # 连 lifespan 收尾都没跑"这一种残留。阈值太短会把长回答误判成失败
-            # （流式的 read 超时是块间空闲 60s，不限制整段生成时长）。
+            # 阈值取 10 分钟：正常中断/失败/断连都由 _stream_chat 与启动清扫立即写终态，看门狗只兜"进程被硬杀、连 lifespan 收尾都没跑"这一种残留
             if elapsed > timedelta(minutes=10):
                 generation_status = "failed"
                 generation_error = await _stale_generation_reason(db, s, elapsed)
@@ -132,9 +127,7 @@ async def list_sessions(
                     if s.generation_started_at
                     else None
                 ),
-                # 本进程内**此刻**有没有后台生成在跑。前端据此决定要不要挂 SSE 补齐输出，
-                # 与 generation_status 不是一回事：进程重启后状态位可能还写着 processing，
-                # 但那条 run 已经随进程没了（live=False，启动清扫会把状态改判）。
+                # 本进程此刻有没有后台生成在跑，前端据此决定要不要挂 SSE 补齐输出。与 generation_status 不同：进程重启后状态位可能还写着 processing，但那条 run 已随进程没了
                 "live": s.id in live_ids,
             }
         )
@@ -151,7 +144,7 @@ class SessionIn(BaseModel):
 @router.post("/sessions")
 async def create_session(
     data: SessionIn,
-    current: User = Depends(require_permission("ai:manage")),
+    current: User = Depends(require_permission("ai:chat", aliases=("ai:manage",))),
     db: AsyncSession = Depends(get_db),
 ):
     """新建会话。"""
@@ -177,15 +170,14 @@ async def create_session(
 @router.delete("/sessions/{session_id}")
 async def delete_session(
     session_id: int,
-    current: User = Depends(require_permission("ai:manage")),
+    current: User = Depends(require_permission("ai:chat", aliases=("ai:manage",))),
     db: AsyncSession = Depends(get_db),
 ):
     """删除会话（级联删除消息，但产物解耦保留：置空 session_id）。"""
     s = await _get_owned_session(db, session_id, current.id)
     if chat_runs.live_run(session_id) is not None:
         raise ConflictError("会话正在生成中，请先停止生成，等待状态收口后再删除")
-    # 产物归 Skills，不随会话删除：把产物上的 session_id 置空，
-    # 即使外键 SET NULL 未生效（如 SQLite 未开 FK）也保证产物留存。
+    # 产物归 Skills、不随会话删除：把产物上的 session_id 置空，即使外键 SET NULL 未生效也保证产物留存
     await db.execute(
         sa_update(SkillArtifact.__table__)
         .where(SkillArtifact.__table__.c.session_id == session_id)
@@ -198,7 +190,7 @@ async def delete_session(
 @router.post("/sessions/{session_id}/reset-generation")
 async def reset_generation(
     session_id: int,
-    current: User = Depends(require_permission("ai:manage")),
+    current: User = Depends(require_permission("ai:chat", aliases=("ai:manage",))),
     db: AsyncSession = Depends(get_db),
 ):
     """手动解除会话的「处理中」状态（前端「终止并重置」按钮）。
@@ -231,8 +223,7 @@ async def reset_generation(
         # UTCDateTime 保证出库即带时区，直接减不会 TypeError
         elapsed = datetime.now(timezone.utc) - s.generation_started_at
     if cancelled:
-        # 真取消了后台任务：终态由 _stream_chat 的 CancelledError 分支写（它才知道
-        # 已经生成了多少字、要不要保留半截回复）。这里绝不能抢着写，否则两边互相覆盖。
+        # 真取消了后台任务：终态由 _stream_chat 的 CancelledError 分支写（它才知道生成了多少字、要不要保留半截），这里绝不能抢着写
         return {
             "code": 200,
             "message": "已终止正在运行的生成",
@@ -264,7 +255,7 @@ async def reset_generation(
 async def attach_session_stream(
     session_id: int,
     from_index: Annotated[int, Query(alias="from", ge=0)] = 0,
-    current: User = Depends(require_permission("ai:manage")),
+    current: User = Depends(require_permission("ai:chat", aliases=("ai:manage",))),
     db: AsyncSession = Depends(get_db),
 ):
     """重新挂上某会话的后台生成流（切回页面 / 刷新后补齐已产出的内容）。
@@ -285,7 +276,7 @@ async def attach_session_stream(
 @router.post("/sessions/{session_id}/stop")
 async def stop_session_generation(
     session_id: int,
-    current: User = Depends(require_permission("ai:manage")),
+    current: User = Depends(require_permission("ai:chat", aliases=("ai:manage",))),
     db: AsyncSession = Depends(get_db),
 ):
     """停止某会话正在跑的后台生成。
@@ -302,8 +293,7 @@ async def stop_session_generation(
             "message": "已停止生成（已产出的内容会保留）",
             "data": {"id": session_id, "stopped": True, "run_id": run.run_id},
         }
-    # 没有活跃 run。若状态位还挂着 processing，说明那条 run 已随进程重启消失，
-    # 顺手解除——不解除的话用户按了停止却什么都没变，只能等看门狗。
+    # 没有活跃 run：若状态位还挂 processing，说明那条 run 已随进程重启消失，顺手解除（否则用户按了停止却什么都没变）
     if (session.generation_status or "idle") == "processing":
         _set_generation_state(
             session,
@@ -327,7 +317,7 @@ async def stop_session_generation(
 @router.get("/sessions/{session_id}/messages")
 async def list_messages(
     session_id: int,
-    current: User = Depends(require_permission("ai:manage")),
+    current: User = Depends(require_permission("ai:chat", aliases=("ai:manage",))),
     db: AsyncSession = Depends(get_db),
 ):
     """会话消息列表。"""
@@ -356,9 +346,7 @@ async def list_messages(
                     else []
                 ),
                 "meta": meta_obj,
-                # 这一轮真答话的模型与耗时（只有 assistant 消息有值）。
-                # model 为 null 表示那一轮没有任何模型连上——前端要照实显示
-                #「无模型收口」，不能拿会话绑定的配置名顶上去。
+                # 这一轮真答话的模型与耗时（只有 assistant 消息有值）。model 为 null 表示那轮无模型连上，前端照实显示「无模型收口」
                 "model": m.model,
                 "provider": m.provider,
                 "duration_ms": m.duration_ms,

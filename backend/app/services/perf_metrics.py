@@ -1,18 +1,44 @@
 """性能测试被测端指标采集。
 
-基线 §3.15 要求查看「服务器 CPU」等指标。服务器 CPU 需在被测端采集
-（如 node_exporter），平台自身无法测，历史实现恒返回 None 属「占位而非真数据」。
-
-此处提供「可配置采集端点」的真实采集：PerfPlan.metrics_url 指向一个返回
-JSON 形如 `{"cpu": <0~100>, ...}` 的接口（可由 node_exporter + 简易网关提供），
-本模块在压测结束后拉取一次，解析成功则填入 `cpu_used`，否则保持 None 并如实标注。
+服务器 CPU 须在被测端采集（如 node_exporter），平台自身测不到。此处提供可配置采集端点：
+PerfPlan.metrics_url 指向返回 `{"cpu": <0~100>, ...}` 的接口，压测结束后拉取一次，
+解析成功填入 `cpu_used`，否则保持 None 并如实标注。
 """
 from __future__ import annotations
 
+import socket
 import time
+from ipaddress import ip_address
 from typing import Any
 
 import httpx
+
+
+def _blocked_metrics_address(host: str) -> bool:
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return False
+    address = getattr(address, "ipv4_mapped", None) or address
+    return address.is_link_local or str(address) in {"100.100.100.200", "fd00:ec2::254", "fd20:ce::254"}
+
+
+def validate_metrics_url(value: str | None) -> httpx.URL | None:
+    if not value or not value.strip():
+        return None
+    value = value.strip()
+    if len(value) > 512 or any(ord(char) <= 32 or ord(char) == 127 or char == "\\" for char in value):
+        raise ValueError("指标 URL 格式无效")
+    try:
+        url = httpx.URL(value)
+    except httpx.InvalidURL as exc:
+        raise ValueError("指标 URL 格式无效") from exc
+    host = url.raw_host.decode("ascii").lower().rstrip(".")
+    if url.scheme not in {"http", "https"} or not host or url.userinfo or "%" in host:
+        raise ValueError("指标 URL 必须是无内嵌凭据的 HTTP(S) 地址")
+    if host in {"metadata", "metadata.google.internal", "instance-data", "instance-data.ec2.internal"} or _blocked_metrics_address(host):
+        raise ValueError("指标 URL 不允许访问元数据或链路本地地址")
+    return url
 
 
 def collect_cpu(metrics_url: str | None, *, timeout: float = 3.0) -> float | None:
@@ -20,10 +46,23 @@ def collect_cpu(metrics_url: str | None, *, timeout: float = 3.0) -> float | Non
 
     :return: 0~100 的 CPU 使用率；接口未配置 / 不可达 / 字段缺失时返回 None。
     """
-    if not metrics_url:
-        return None
     try:
-        resp = httpx.get(metrics_url, timeout=timeout)
+        url = validate_metrics_url(metrics_url)
+        if url is None:
+            return None
+        host = url.raw_host.decode("ascii")
+        addresses = socket.getaddrinfo(host, url.port, type=socket.SOCK_STREAM)
+        if not addresses or any(_blocked_metrics_address(info[4][0]) for info in addresses):
+            return None
+        pinned_url = url.copy_with(host=addresses[0][4][0])
+        request = httpx.Request(
+            "GET",
+            pinned_url,
+            headers={"Host": url.netloc.decode("ascii")},
+            extensions={"sni_hostname": host},
+        )
+        with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+            resp = client.send(request)
         resp.raise_for_status()
         data: Any = resp.json()
     except Exception:  # noqa: BLE001

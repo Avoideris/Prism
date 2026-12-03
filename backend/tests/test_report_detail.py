@@ -159,12 +159,12 @@ def test_ui_detail_renders_action_columns():
         assert token in html, f"UI 明细里缺了 {token!r}"
 
 
-def test_builtin_mode_inlines_screenshot_url(tmp_path):
+def test_builtin_mode_inlines_screenshot_data(tmp_path):
     shot = tmp_path / "a.png"
     shot.write_bytes(_PNG)
     html = rd.render_case_detail(_ui_res(str(shot)), mode="builtin")
-    assert "<img src='/uploads/ui-screenshots/a.png'" in html, "兜底页该直接用 URL 缩略图"
-    assert "base64" not in html, "兜底页不该内嵌 base64（平台自己服务这页，白撑体积）"
+    assert "<img class='atpd-shot' src='data:image/png;base64," in html
+    assert "/uploads/ui-screenshots/a.png" not in html
 
 
 def test_pytest_mode_points_at_media_area(tmp_path):
@@ -191,7 +191,7 @@ def test_resolve_screenshots_survives_missing_file(tmp_path):
     assert "不在磁盘" in shots[0]["skip_reason"]
 
 
-def test_oversize_screenshot_degrades_to_link(tmp_path, monkeypatch):
+def test_oversize_screenshot_never_falls_back_to_public_link(tmp_path, monkeypatch):
     monkeypatch.setattr(rd, "MAX_IMAGE_BYTES", 1)
     shot = tmp_path / "a.png"
     shot.write_bytes(_PNG)
@@ -199,10 +199,35 @@ def test_oversize_screenshot_degrades_to_link(tmp_path, monkeypatch):
 
     shots = rd.resolve_screenshots(res)
     assert shots[0]["b64"] is None and "上限" in shots[0]["skip_reason"]
-    # 退化成链接，且**在片段里**写明为什么 —— 用户不该面对一个无声消失的截图
     html = rd.render_case_detail(res, mode="pytest", shots=shots)
     assert "未内嵌" in html
-    assert "/uploads/ui-screenshots/a.png" in html
+    assert "/uploads/ui-screenshots/a.png" not in html
+
+
+def test_legacy_screenshot_urls_are_inlined_within_budget(tmp_path):
+    shot_dir = tmp_path / "uploads" / "ui-screenshots"
+    shot_dir.mkdir(parents=True)
+    (shot_dir / "legacy.png").write_bytes(_PNG)
+    html = "<img src='/uploads/ui-screenshots/legacy.png'>"
+
+    result = rd.inline_legacy_screenshot_urls(html, str(tmp_path / "uploads"))
+
+    assert "data:image/png;base64," + base64.b64encode(_PNG).decode("ascii") in result
+    assert "/uploads/ui-screenshots/" not in result
+
+
+def test_legacy_screenshot_urls_are_removed_when_over_budget(tmp_path, monkeypatch):
+    shot_dir = tmp_path / "uploads" / "ui-screenshots"
+    shot_dir.mkdir(parents=True)
+    (shot_dir / "legacy.png").write_bytes(_PNG)
+    monkeypatch.setattr(rd, "MAX_REPORT_IMAGE_BYTES", 1)
+
+    result = rd.inline_legacy_screenshot_urls(
+        "<img src='/uploads/ui-screenshots/legacy.png'>", str(tmp_path / "uploads")
+    )
+
+    assert "data:image/png;base64," in result
+    assert "/uploads/ui-screenshots/" not in result
 
 
 def test_case_image_budget_stops_inlining(tmp_path, monkeypatch):

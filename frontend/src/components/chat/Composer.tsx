@@ -20,8 +20,11 @@ import {
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui";
-import type { ChatFileRef, KnowledgeBaseItem, SkillItem } from "@/lib/hooks";
+import { SkillPickerDialog } from "@/components/SkillPickerDialog";
+import type { ChatFileRef, KnowledgeBaseItem, McpAvailableItem, SkillItem } from "@/lib/hooks";
 import type { UiContextMode } from "@/lib/chatTurnMeta";
+import { usePromptHistory } from "./usePromptHistory";
+import { McpPicker } from "./McpPicker";
 
 export type ContextMode = UiContextMode;
 
@@ -53,6 +56,12 @@ export interface ComposerProps {
   onOpenPickModal: () => void;
   /** 会话消息（取 chips 摘要用） */
   messages: Array<{ id: number; content: string }> | undefined;
+  /** 当前会话内的用户输入历史（按时间正序）。 */
+  promptHistory: string[];
+  historyScope: number | "new";
+  mcpServers: McpAvailableItem[] | undefined;
+  selectedMcpServers: number[];
+  setSelectedMcpServers: (ids: number[]) => void;
 }
 
 export function Composer({
@@ -78,24 +87,29 @@ export function Composer({
   setPickedIds,
   onOpenPickModal,
   messages,
+  promptHistory,
+  historyScope,
+  mcpServers,
+  selectedMcpServers,
+  setSelectedMcpServers,
 }: ComposerProps) {
-  // 三个下拉的开关状态与 refs：输入区私有，外点关闭/Escape 的 effect 也在这里
+  // 输入区选择器状态，Skills 使用独立弹框以容纳搜索和长列表。
   const [skillsOpen, setSkillsOpen] = useState(false);
-  const [hoveredSkillId, setHoveredSkillId] = useState<number | null>(null);
   const [kbsOpen, setKbsOpen] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
-  const skillsPickerRef = useRef<HTMLDivElement>(null);
   const kbsPickerRef = useRef<HTMLDivElement>(null);
   const contextPickerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const { leaveHistory, onHistoryKeyDown } = usePromptHistory(
+    promptHistory,
+    historyScope,
+    setInput
+  );
 
   useEffect(() => {
     function handlePointerDown(e: PointerEvent) {
       const target = e.target as Node | null;
       if (!target) return;
-      if (skillsPickerRef.current && !skillsPickerRef.current.contains(target)) {
-        setSkillsOpen(false);
-      }
       if (kbsPickerRef.current && !kbsPickerRef.current.contains(target)) {
         setKbsOpen(false);
       }
@@ -105,7 +119,6 @@ export function Composer({
     }
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key !== "Escape") return;
-      setSkillsOpen(false);
       setKbsOpen(false);
       setContextOpen(false);
     }
@@ -117,15 +130,8 @@ export function Composer({
     };
   }, []);
 
-  useEffect(() => {
-    if (!skillsOpen) setHoveredSkillId(null);
-  }, [skillsOpen]);
-
-  const hoveredSkill = hoveredSkillId != null ? (skills ?? []).find((s) => s.id === hoveredSkillId) : undefined;
-  const hoveredDesc = hoveredSkill?.description?.trim() || "";
-
   return (
-    <div className="border-t border-border p-4">
+    <div className="border-t border-border bg-card px-4 py-3 sm:px-5">
       {/* 已选的历史回复 chips（自选结合模式）：x 即删，全删回仅本次 */}
       {contextMode === "pick" && pickedIds.length > 0 && (
         <div className="mb-2 flex flex-wrap items-center gap-1.5">
@@ -188,68 +194,18 @@ export function Composer({
           {uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Paperclip className="h-3.5 w-3.5" />}
           附件
         </Button>
-        {/* 引用 skills：下拉多选 */}
-        <div ref={skillsPickerRef} className="relative">
-          <button
-            type="button"
-            aria-expanded={skillsOpen}
-            onClick={() => {
-              setSkillsOpen((open) => !open);
-              setKbsOpen(false);
-              setContextOpen(false);
-            }}
-            className="flex h-7 items-center gap-1 rounded px-2 text-caption text-muted-foreground transition-colors hover:bg-muted/60"
-          >
-            <Sparkles className="h-3.5 w-3.5" /> 技能{refSkills.length ? ` (${refSkills.length})` : ""}
-          </button>
-          {skillsOpen && (
-            <div className="absolute bottom-full z-20 mb-1">
-              <div className="max-h-60 w-56 overflow-y-auto rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg">
-                {(skills ?? []).length === 0 ? (
-                  <div className="px-2 py-1.5 text-caption text-faint-foreground">暂无已安装技能</div>
-                ) : (
-                  (skills ?? []).map((s) => {
-                    const checked = refSkills.includes(s.name);
-                    return (
-                      <label
-                        key={s.id}
-                        className="flex cursor-pointer items-center gap-2 rounded px-2 py-1 hover:bg-muted/60"
-                        onMouseEnter={() => setHoveredSkillId(s.id)}
-                        onMouseLeave={() =>
-                          setHoveredSkillId((id) => (id === s.id ? null : id))
-                        }
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() =>
-                            setRefSkills((prev) =>
-                              checked ? prev.filter((x) => x !== s.name) : [...prev, s.name]
-                            )
-                          }
-                          className="accent-foreground"
-                        />
-                        <span className="truncate text-small text-foreground">{s.name}</span>
-                      </label>
-                    );
-                  })
-                )}
-              </div>
-              {hoveredSkill ? (
-                <div
-                  role="tooltip"
-                  data-surface="overlay"
-                  className="pointer-events-none absolute left-full top-0 z-30 ml-2 w-64 rounded-md border border-border bg-popover px-3 py-2 text-small text-popover-foreground shadow-lg"
-                >
-                  <p className="font-medium text-foreground">{hoveredSkill.name}</p>
-                  {hoveredDesc ? (
-                    <p className="mt-1 whitespace-pre-wrap text-caption text-muted-foreground">{hoveredDesc}</p>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-          )}
-        </div>
+        <button type="button" aria-haspopup="dialog" aria-expanded={skillsOpen} onClick={() => {
+          setSkillsOpen(true);
+          setKbsOpen(false);
+          setContextOpen(false);
+        }} className="flex h-7 items-center gap-1 rounded px-2 text-caption text-muted-foreground transition-colors hover:bg-muted/60">
+          <Sparkles className="h-3.5 w-3.5" /> Skills{refSkills.length ? ` · ${refSkills.length}` : ""}
+        </button>
+        <McpPicker
+          servers={mcpServers}
+          selected={selectedMcpServers}
+          onChange={setSelectedMcpServers}
+        />
         {/* 结合历史：仅本次 / 自选 */}
         <div ref={contextPickerRef} className="relative">
           <button
@@ -272,7 +228,7 @@ export function Composer({
               : `已选 ${pickedIds.length} 条`}
           </button>
           {contextOpen && (
-            <div className="absolute bottom-full z-20 mb-1 w-56 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg">
+            <div data-surface="overlay" className="absolute bottom-full z-20 mb-1 w-56 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg">
               <button
                 type="button"
                 onClick={() => {
@@ -316,7 +272,7 @@ export function Composer({
             <BookOpen className="h-3.5 w-3.5" /> 知识库{refKbs.length ? ` (${refKbs.length})` : ""}
           </button>
           {kbsOpen && (
-            <div className="absolute bottom-full z-20 mb-1 max-h-60 w-56 overflow-y-auto rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg">
+            <div data-surface="overlay" className="absolute bottom-full z-20 mb-1 max-h-60 w-56 overflow-y-auto rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg">
               {(kbs ?? []).length === 0 ? (
                 <div className="px-2 py-1.5 text-caption text-faint-foreground">暂无知识库</div>
               ) : (
@@ -363,15 +319,20 @@ export function Composer({
       <div className="flex items-end gap-2 rounded-lg border border-input bg-muted/40 p-2 transition-colors focus-within:border-ring focus-within:bg-card focus-within:ring-2 focus-within:ring-ring/20">
         <textarea
           value={input}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => {
+            leaveHistory(e.target.value);
+            setInput(e.target.value);
+          }}
           onKeyDown={(e) => {
+            onHistoryKeyDown(e);
+            if (e.defaultPrevented) return;
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
               onSend();
             }
           }}
           rows={1}
-          placeholder="输入消息,Enter 发送,Shift+Enter 换行（可为空，仅发附件）"
+          placeholder="输入消息…"
           className="max-h-32 flex-1 resize-none bg-transparent px-2 py-1.5 text-body outline-none placeholder:text-faint-foreground"
         />
         {sending ? (
@@ -395,6 +356,8 @@ export function Composer({
           </Button>
         )}
       </div>
+      <SkillPickerDialog open={skillsOpen} onClose={() => setSkillsOpen(false)} skills={skills}
+        selected={refSkills} onChange={setRefSkills} />
     </div>
   );
 }

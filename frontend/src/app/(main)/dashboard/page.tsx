@@ -111,9 +111,23 @@ export default function DashboardPage() {
               ]}
             />
           </div>
+          <div
+            className="flex flex-wrap items-center gap-x-4 gap-y-2 text-caption text-muted-foreground"
+            role="group"
+            aria-label="执行趋势图例"
+          >
+            <span className="inline-flex items-center gap-2">
+              <span aria-hidden="true" className="h-0 w-4 border-t-2 border-primary" />
+              执行量（次）
+            </span>
+            <span className="inline-flex items-center gap-2">
+              <span aria-hidden="true" className="h-0 w-4 border-t-2 border-success" />
+              通过率（%）
+            </span>
+          </div>
           <div className="h-[280px] w-full">
             <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={trendData} margin={{ top: 4, right: 8, left: -16, bottom: 0 }}>
+              <LineChart data={trendData} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
                 <CartesianGrid stroke="hsl(var(--border))" strokeDasharray="0" vertical={false} />
                 <XAxis
                   dataKey="date"
@@ -123,6 +137,19 @@ export default function DashboardPage() {
                   axisLine={false}
                 />
                 <YAxis
+                  yAxisId="execution"
+                  width={38}
+                  stroke="hsl(var(--muted-foreground))"
+                  fontSize={12}
+                  tickLine={false}
+                  axisLine={false}
+                />
+                <YAxis
+                  yAxisId="rate"
+                  orientation="right"
+                  width={42}
+                  domain={[0, 100]}
+                  tickFormatter={(value: number) => `${value}%`}
                   stroke="hsl(var(--muted-foreground))"
                   fontSize={12}
                   tickLine={false}
@@ -139,6 +166,7 @@ export default function DashboardPage() {
                   labelStyle={{ color: "hsl(var(--muted-foreground))" }}
                 />
                 <Line
+                  yAxisId="execution"
                   type="monotone"
                   dataKey="执行量"
                   stroke="hsl(var(--primary))"
@@ -147,9 +175,10 @@ export default function DashboardPage() {
                   activeDot={{ r: 3 }}
                 />
                 <Line
+                  yAxisId="rate"
                   type="monotone"
                   dataKey="通过率"
-                  stroke="hsl(var(--accent))"
+                  stroke="hsl(var(--success))"
                   strokeWidth={1.5}
                   dot={false}
                   activeDot={{ r: 3 }}

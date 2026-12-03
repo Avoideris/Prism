@@ -1,15 +1,10 @@
 """录制动作 → pytest 脚本文本（纯函数：不碰浏览器、不碰网络、不碰数据库）。
 
-**为什么脚本在后端生成，而不是录制进程边操作边生成**：
+脚本在后端生成而非录制进程边操作边生成：脚本要被 `codegen_parser` 反向解析（同一套契约、往返测试钉死）；
+动作是事实、脚本是派生物，录制进程中途崩了也能用已收到的动作出脚本。
 
-1. 生成出来的脚本要被 `codegen_parser` 反向解析成步骤与元素 —— 那是同一套契约，
-   放在一起才对得上，也才能用往返测试钉死（见 `tests/test_recorder_script.py`）；
-2. 动作是**事实**，脚本是**派生物**。录制进程中途崩了，用已收到的动作照样出脚本。
-
-动作词表与 `codegen_parser` 的解析能力严格同域：本模块只生成它能认出来的写法，
-多一个写法就是「录了但步骤里看不见」。真实跑不到的写法（例如没有触发点击可归属的
-新标签页跳转）不静默丢掉 —— 脚本里留一行注释说明，同时由 `unsupported_notes()`
-回一条 warning 给用户看。
+动作词表与 `codegen_parser` 的解析能力严格同域（多一个写法就是"录了但步骤里看不见"）。
+跑不到的写法不静默丢：脚本里留注释，`unsupported_notes()` 回一条 warning。
 """
 from __future__ import annotations
 
@@ -33,15 +28,19 @@ _CALL_METHODS: dict[str, tuple[str, bool]] = {
 
 # 不是方法调用的动作：`goto` 走 page.goto；`switch_page` 靠新标签页包装产生步骤；
 # `set_checked` 在 check/uncheck 之间选一个（两者在解析侧都落到 set_checked）。
-_NOT_CALL_ACTIONS = frozenset({"goto", "switch_page", "set_checked"})
+# `scroll` 两形态：带元素走 `locator.scroll_into_view_if_needed()`、不带元素走 `page.mouse.wheel()`。
+_NOT_CALL_ACTIONS = frozenset({"goto", "switch_page", "set_checked", "scroll"})
 
 # 勾选类动作的目标状态：bridge 必须明说是勾上还是取消，缺了就报错 ——
 # 靠猜（缺省当作「勾上」）在 checkbox 上正好有一半概率生成一条反向的步骤。
 _TOGGLE_TRUE = frozenset({"true", "1", "on", "yes", "checked"})
 _TOGGLE_FALSE = frozenset({"false", "0", "off", "no", "unchecked"})
 
-SUPPORTED_ACTIONS = frozenset({*_NOT_CALL_ACTIONS, *_CALL_METHODS})
+# 可以不带定位器的动作：`scroll` 不带元素时是整页滚轮（`page.mouse.wheel`）。
+# 其余 `_NOT_CALL_ACTIONS`（goto/switch_page）本就没有定位器概念。
+_OPTIONAL_LOCATOR = frozenset({"scroll"})
 
+SUPPORTED_ACTIONS = frozenset({*_NOT_CALL_ACTIONS, *_CALL_METHODS})
 _SCRIPT_HEADER = "from playwright.sync_api import Page, expect"
 
 
@@ -71,6 +70,28 @@ def _toggle_value(raw: Any) -> str:
     if text in _TOGGLE_FALSE:
         return "false"
     raise LocatorError(f"勾选动作缺少目标状态（收到 {raw!r}）")
+
+
+def _scroll_deltas(raw: Any) -> tuple[int, int]:
+    """滚动增量 `"dx,dy"` → (dx, dy) 像素。解析不了就回 (0, 0)（不滚，不抛）。
+
+    不抛是刻意的：滚动的像素数不是「对不对」的问题，脏值当作没滚一格比让整条
+    录制结果因为一个坏数字作废更合用；真正要钉死的是动作本身被记下来。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return (0, 0)
+    parts = text.split(",")
+
+    def _one(token: str) -> int:
+        try:
+            return int(float(token.strip()))
+        except (TypeError, ValueError):
+            return 0
+
+    dx = _one(parts[0]) if parts else 0
+    dy = _one(parts[1]) if len(parts) > 1 else 0
+    return (dx, dy)
 
 
 def action_from_payload(payload: Mapping[str, Any]) -> Action:
@@ -193,7 +214,15 @@ def render_script(name: str, actions: Sequence[Action]) -> str:
             # 没有触发点击可归属：脚本里只能留注释（见 unsupported_notes 给用户的说明）
             body.append("# 打开了新标签页，但找不到触发它的那步点击：以下步骤仍按原页面书写")
             continue
-
+        if action.action == "scroll":
+            # 两形态：带元素滚到元素可见（scroll_into_view_if_needed），不带元素是整页滚轮。
+            # value 形如 "dx,dy"（像素），缺省当作不滚（0,0）—— 解析侧按同一口径读回。
+            if action.locator is not None:
+                body.append(f"{page_var}.{action.locator.call}.scroll_into_view_if_needed()")
+            else:
+                dx, dy = _scroll_deltas(action.value)
+                body.append(f"{page_var}.mouse.wheel({dx}, {dy})")
+            continue
         line = _call_line(action, page_var)
         if not action.popup_after:
             body.append(line)

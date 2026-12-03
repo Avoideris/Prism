@@ -9,6 +9,8 @@
  */
 
 export type ColorSchemeKey =
+  | "daidai"
+  | "prism"
   | "art-design"
   | "antd-pro"
   | "indigo"
@@ -63,6 +65,66 @@ const darkFgL = "222 30% 16%";
 const lightFgD = "222 40% 94%";
 
 export const SCHEMES: ColorScheme[] = [
+  {
+    key: "daidai",
+    name: "呆呆",
+    swatch: { light: "215.2 100.0% 55.9%", dark: "213.7 100.0% 65.1%" },
+    defaultMaterial: "solid",
+    tokens: {
+      light: {
+        "background": "210.0 20.0% 98.0%",
+        "foreground": "240.0 3.3% 11.8%",
+        "card": "0.0 0.0% 100.0%",
+        "card-foreground": "240.0 3.3% 11.8%",
+        "popover": "0.0 0.0% 100.0%",
+        "popover-foreground": "240.0 3.3% 11.8%",
+        "elevated": "0.0 0.0% 100.0%",
+        "elevated-foreground": "240.0 3.3% 11.8%",
+        "muted": "210.0 20.0% 94.1%",
+        "muted-foreground": "240.0 4.8% 28.4%",
+        "faint-foreground": "240.0 4.6% 38.2%",
+        "primary": "215.1 80.0% 51.0%",
+        "primary-foreground": "0.0 0.0% 100.0%",
+        "vermilion": "28.7 100.0% 56.1%",
+        "vermilion-foreground": "240.0 3.3% 11.8%",
+        "accent": "210.0 25.0% 93.0%",
+        "accent-foreground": "240.0 3.3% 11.8%",
+        "destructive": "357.9 59.3% 53.7%",
+        "destructive-foreground": "0.0 0.0% 100.0%",
+        "success": "147.1 72.9% 30.4%",
+        "warning": "142.1 70.6% 45.3%",
+        "border": "214.0 20.0% 84.0%",
+        "input": "216.0 12.0% 55.0%",
+        "ring": "215.2 100.0% 55.9%",
+      },
+      dark: {
+        "background": "240.0 6.1% 9.6%",
+        "foreground": "46.7 31.0% 94.3%",
+        "card": "240.0 5.6% 14.1%",
+        "card-foreground": "46.7 31.0% 94.3%",
+        "popover": "240.0 6.2% 15.9%",
+        "popover-foreground": "46.7 31.0% 94.3%",
+        "elevated": "240.0 6.2% 15.9%",
+        "elevated-foreground": "46.7 31.0% 94.3%",
+        "muted": "240.0 6.4% 21.4%",
+        "muted-foreground": "46.2 10.7% 76.3%",
+        "faint-foreground": "46.2 7.0% 63.7%",
+        "primary": "213.7 100.0% 65.1%",
+        "primary-foreground": "240.0 5.6% 7.1%",
+        "vermilion": "29.2 100.0% 64.5%",
+        "vermilion-foreground": "240.0 5.6% 7.1%",
+        "accent": "240.0 6.4% 21.4%",
+        "accent-foreground": "46.7 31.0% 94.3%",
+        "destructive": "358.4 100.0% 71.0%",
+        "destructive-foreground": "240.0 5.6% 7.1%",
+        "success": "146.7 60.0% 52.9%",
+        "warning": "142.1 70.6% 55.0%",
+        "border": "45.0 25.8% 87.8%",
+        "input": "46.2 10.7% 76.3%",
+        "ring": "213.7 100.0% 65.1%",
+      },
+    },
+  },
   {
     key: "art-design",
     name: "Art Design",
@@ -551,17 +613,77 @@ export const SCHEMES: ColorScheme[] = [
       },
     },
   },
+  {
+    key: "prism",
+    name: "Prism",
+    swatch: { light: "261.8 61.6% 51.0%", dark: "255.0 100.0% 82.0%" },
+    defaultMaterial: "solid",
+    tokens: {
+      light: {
+        "background": "217.5 40.0% 96.1%",
+        "foreground": "218.2 41.8% 15.5%",
+        "card": "0.0 0.0% 100.0%",
+        "card-foreground": "218.2 41.8% 15.5%",
+        "popover": "0.0 0.0% 100.0%",
+        "popover-foreground": "218.2 41.8% 15.5%",
+        "elevated": "0.0 0.0% 100.0%",
+        "elevated-foreground": "218.2 41.8% 15.5%",
+        "muted": "218.2 33.3% 93.5%",
+        "muted-foreground": "215.5 23.9% 36.1%",
+        "faint-foreground": "215.5 20.0% 43.1%",
+        "primary": "261.8 61.6% 51.0%",
+        "primary-foreground": "0.0 0.0% 100.0%",
+        "vermilion": "349.7 58.8% 39.0%",
+        "vermilion-foreground": "0.0 0.0% 100.0%",
+        "accent": "260.0 100.0% 95.3%",
+        "accent-foreground": "262.9 62.4% 39.6%",
+        "destructive": "349.7 58.8% 39.0%",
+        "destructive-foreground": "0.0 0.0% 100.0%",
+        "success": "158.2 62.6% 24.1%",
+        "warning": "39.6 90.3% 24.3%",
+        "border": "214.7 30.2% 87.6%",
+        "input": "215.7 15.6% 53.5%",
+        "ring": "261.8 61.6% 51.0%",
+      },
+      dark: {
+        "background": "220.9 39.3% 11.0%",
+        "foreground": "216.9 48.1% 94.7%",
+        "card": "217.8 34.2% 15.5%",
+        "card-foreground": "216.9 48.1% 94.7%",
+        "popover": "216.4 32.7% 19.8%",
+        "popover-foreground": "216.9 48.1% 94.7%",
+        "elevated": "216.4 32.7% 19.8%",
+        "elevated-foreground": "216.9 48.1% 94.7%",
+        "muted": "217.8 39.1% 13.5%",
+        "muted-foreground": "214.5 29.7% 78.2%",
+        "faint-foreground": "214.7 26.4% 71.8%",
+        "primary": "255.0 100.0% 82.0%",
+        "primary-foreground": "260.0 52.5% 15.7%",
+        "vermilion": "352.4 100.0% 87.6%",
+        "vermilion-foreground": "336.4 30.8% 21.0%",
+        "accent": "257.3 37.2% 23.7%",
+        "accent-foreground": "257.3 100.0% 89.8%",
+        "destructive": "352.4 100.0% 87.6%",
+        "destructive-foreground": "336.4 30.8% 21.0%",
+        "success": "152.6 66.9% 76.3%",
+        "warning": "38.0 100.0% 75.9%",
+        "border": "214.5 27.4% 28.6%",
+        "input": "215.7 15.6% 53.5%",
+        "ring": "254.4 100.0% 85.3%",
+      },
+    },
+  },
 ];
 
-/** 默认配色：Art Design（art-design）—— 结构化深色侧栏 + 鲜亮蓝 + 实色成型卡片，
- *  强对标 Art Design Pro 模板观感。art-design 声明 defaultMaterial:"solid"（实色密度感）。
+/** 默认配色：Prism（prism）—— 结构化深色侧栏 + 鲜亮蓝 + 实色成型卡片，
+ *  强对标 Art Design Pro 模板观感。Prism 声明 defaultMaterial:"solid"（实色密度感）。
  *  老用户(localStorage 已存 color-scheme/material 持久值)不受影响，读取时优先持久值。
  *  深色侧栏不在此配色里实现——侧栏深色是跨所有配色的结构视觉，见 globals.css 的 [data-shell-deep] 规则。 */
-export const DEFAULT_SCHEME: ColorSchemeKey = "art-design";
+export const DEFAULT_SCHEME: ColorSchemeKey = "daidai";
 
 /** 色板未声明 defaultMaterial 时的缺省回落材质。
  *  保持 solid：切到 AntD 风等未声明材质的色板应回到实色平面；
- *  新用户首访的实色材质来自 DEFAULT_SCHEME=art-design 的 defaultMaterial。 */
+ *  新用户首访的实色材质来自 DEFAULT_SCHEME=prism 的 defaultMaterial。 */
 export const DEFAULT_MATERIAL: Material = "solid";
 
 export function getScheme(key: ColorSchemeKey): ColorScheme {

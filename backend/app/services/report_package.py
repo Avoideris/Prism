@@ -1,32 +1,20 @@
 """报告下载 / 离线打包（§3.14 报告生命周期的最后一段）。
 
-**为什么单独一支服务**：`reports.py` 之前只把报告的**可访问 URL** 交给前端，人只能"打开"，
-不能"拿走"。而报告的真实用途是存档与转发（贴群里、附在缺陷单上、留给下一次对照），
-"打开"覆盖不了这一段——机器一关、库一清，那个 URL 就什么都不是了。
-
-四种报告的产物形态**根本不同**，所以下载分成两个动作，不合并成一个"万能下载"：
+`reports.py` 只交出可访问 URL（只能"打开"），而报告的真实用途是存档与转发。四种报告产物形态不同，
+下载分两个动作：
 
 | 报告类型 | 磁盘形态 | `/download` | `/package` |
 |---|---|---|---|
-| ``json``        | 无产物（摘要在库里） | 现导出摘要 JSON | 只有摘要 + 说明 |
-| ``xhtml``       | 单文件 `report.html`（`--self-contained-html`，截图是 data: URI） | 原文件 | 原文件 + 摘要 |
-| ``builtin``     | 单文件 `report.html`（平台自绘兜底页，截图是 `/uploads/...` 真 URL） | 原文件 | 原文件 + **截图本地化** |
-| ``native_html`` | 单文件 `native.html`（同上） | 原文件 | 原文件 + **截图本地化** |
-| ``allure``      | 一整个目录（`index.html` + `app.js` + `data/` + `widgets/`） | **拒绝**（见下） | 整棵目录树 |
+| ``json``        | 无产物 | 现导出摘要 JSON | 摘要 + 说明 |
+| ``xhtml``       | 单文件 report.html（self-contained，截图 data: URI） | 原文件 | 原文件 + 摘要 |
+| ``builtin``     | 单文件 report.html（截图 /uploads URL） | 原文件 | 原文件 + 截图本地化 |
+| ``native_html`` | 单文件 native.html（同上） | 原文件 | 原文件 + 截图本地化 |
+| ``allure``      | 一整个目录 | 拒绝（见下） | 整棵目录树 |
 
-**allure 为什么不给单文件下载**：官方报告的 `index.html` 只是个壳，数据全在同目录的
-`data/` 与 `widgets/` 里。单独下一个 `index.html` 下来是一张永远转圈的空白页——那比
-"不能下载"更坏（人以为拿到了报告）。所以这一支只走打包，且错误话术要点名去打包。
-
-**截图为什么要本地化**：`builtin` / `native_html` 两支的截图走 `/uploads/...` 相对 URL
-（见 `report_detail._shot_cell` 的 `mode="builtin"` 分支），那是**平台在跑**才解析得开的地址。
-把这份 HTML 单独发给别人，图全是破的。所以打包时把 HTML 里引到的截图一并收进
-``assets/uploads/``，并就地改写引用——解压出来双击就能看见图，不依赖平台还活着。
-反过来 `xhtml` 是 `--self-contained-html` 的单文件（截图已经是 data: URI），一个字节都不用动。
-
-**不改写就找不到的那部分要如实说**：截图文件已经从磁盘上删掉（或引用越界被拒）时，
-**保留原样的 `/uploads/...` 链接**并在打包备注里报数——改成一个同样打不开的相对路径，
-等于把"图没了"伪装成"路径写错了"，下一步动作完全不同（前者要重跑，后者要修代码）。
+allure 不给单文件下载：数据全在同目录的 `data/`/`widgets/`，单下 index.html 是永远转圈的空白页。
+截图本地化：builtin/native_html 的截图走 /uploads 相对 URL（平台在跑才解析得开），打包时把引到的截图
+收进 `assets/uploads/` 并就地改写引用；xhtml 已是 data: URI、不用动。
+截图文件已删/引用越界时保留原样 /uploads 链接并在备注报数（改成打不开的相对路径会把"图没了"伪装成"路径写错"）。
 """
 from __future__ import annotations
 
@@ -165,7 +153,11 @@ def _human_size(n: int) -> str:
 
 
 def _localize_assets(
-    html: str, zf: zipfile.ZipFile, added: set[str], notes: dict[str, int]
+    html: str,
+    zf: zipfile.ZipFile,
+    added: set[str],
+    notes: dict[str, int],
+    package_size: list[int],
 ) -> str:
     """把 HTML 里的 `/uploads/...` 引用收进包内 ``assets/uploads/``并就地改写。
 
@@ -195,10 +187,19 @@ def _localize_assets(
                 notes["missing"] += 1
                 return m.group(0)
             try:
+                asset_size = os.path.getsize(src)
+            except OSError:
+                notes["missing"] += 1
+                return m.group(0)
+            if package_size[0] + asset_size > MAX_PACKAGE_BYTES:
+                notes["skipped"] += 1
+                return m.group(0)
+            try:
                 zf.write(src, arc)
             except OSError:
                 notes["missing"] += 1
                 return m.group(0)
+            package_size[0] += asset_size
             added.add(arc)
             notes["copied"] += 1
         return f"{m.group('attr')}{m.group('eq')}{m.group('q')}{arc}{m.group('q')}"
@@ -303,6 +304,7 @@ def build_report_zip(
         )
 
     notes = {"copied": 0, "missing": 0, "skipped": 0}
+    package_size = [size]
     added: set[str] = set()
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -314,7 +316,8 @@ def build_report_zip(
                 except OSError:
                     # 报告文件读不动就跳过这一条，不要让整包失败（其余文件仍有价值）
                     continue
-                zf.writestr(arc, _localize_assets(html, zf, added, notes))
+                localized = _localize_assets(html, zf, added, notes, package_size)
+                zf.writestr(arc, localized)
             else:
                 try:
                     zf.write(full, arc)

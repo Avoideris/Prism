@@ -53,6 +53,7 @@ from app.models.testdesign import (
     Api,
     ApiFixture,
     ApiModule,
+    CaseFolder,
     Element,
     ElementPage,
     Suite,
@@ -82,6 +83,7 @@ _TABLES: tuple[tuple[str, object], ...] = (
     ("suite_items", SuiteItem),
     ("suites", Suite),
     ("test_cases", TestCase),
+    ("case_folders", CaseFolder),
     ("elements", Element),
     ("element_pages", ElementPage),
     ("api_fixtures", ApiFixture),
@@ -191,7 +193,10 @@ async def _seed(db, name: str, *, shots: list[str] | None = None) -> dict[str, i
     db.add_all([api, element, script, var, notify, ci])
     await db.flush()
 
-    case = TestCase(project_id=pid, name="登录成功", api_id=api.id, param_dataset_id=dataset.id)
+    folder = CaseFolder(project_id=pid, name="首页")
+    db.add(folder)
+    await db.flush()
+    case = TestCase(project_id=pid, folder_id=folder.id, name="登录成功", api_id=api.id, param_dataset_id=dataset.id)
     suite = Suite(project_id=pid, name="回归套件")
     plan = PerfPlan(project_id=pid, name="登录压测")
     # 接口夹具同时引用 apis 与 db_connections：这两条引用是它必须排在两张父表之前的原因

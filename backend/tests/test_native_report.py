@@ -207,12 +207,8 @@ def test_reuses_the_case_detail_renderer(tmp_path, monkeypatch):
     assert "//button[@id=" in html and "元素不可见" in html and "等待超时" in html
 
 
-def test_embeds_screenshots_by_url_not_data_uri(tmp_path, monkeypatch):
-    """builtin 模式截图走 /uploads 真 URL（<a target=_blank> 直接能开），不内联 data:。
-
-    这正是「不塞截图查看器」的前提：查看器解决的是 data: 顶层导航被拦，本支没这个坑，
-    塞进来就是死代码。
-    """
+def test_embeds_screenshots_as_data_uri(tmp_path, monkeypatch):
+    """builtin报告自包含截图，不依赖匿名静态上传路径。"""
     monkeypatch.chdir(tmp_path)
     shot = tmp_path / "shot.png"
     shot.write_bytes(_PNG)
@@ -220,11 +216,34 @@ def test_embeds_screenshots_by_url_not_data_uri(tmp_path, monkeypatch):
     html = open(native_report_path(11), encoding="utf-8").read()
 
     assert "class='atpd-shot'" in html, "截图没渲染成缩略图"
-    assert "<img src='/uploads/ui-screenshots/shot.png'" in html, "截图不是走 /uploads URL"
-    assert "data:image/png;base64," not in html, "本支不该把截图内联成 data: URI"
+    assert "<img class='atpd-shot' src='data:image/png;base64," in html
+    assert "/uploads/ui-screenshots/shot.png" not in html
     # 查看器脚本一次都不该出现（塞了就是死代码）
     assert native_report.__dict__.get("shot_viewer_snippet") is None
     assert 'data-atpd="shot-viewer"' not in html
+
+
+def test_native_report_enforces_report_wide_screenshot_budget(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(native_report, "MAX_REPORT_IMAGE_BYTES", len(_PNG))
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(_PNG)
+    case = {
+        "name": "UI用例",
+        "case_type": "ui",
+        "status": "failed",
+        "steps": [{"name": "step", "status": "failed", "artifacts": [
+            {"type": "screenshot", "name": "shot.png", "path": str(shot),
+             "url": "/uploads/ui-screenshots/shot.png"}
+        ]}],
+    }
+
+    build_native_report(12, "预算测试", [case, case])
+    html = open(native_report_path(12), encoding="utf-8").read()
+
+    assert html.count("data:image/png;base64,") == 1
+    assert "整份报告的截图内嵌预算已用尽" in html
+    assert "/uploads/ui-screenshots/shot.png" not in html
 
 
 def test_masks_sensitive_headers(tmp_path, monkeypatch):

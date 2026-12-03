@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { Trash2, Plus, Code2, Table2, Wand2 } from "lucide-react";
-import { Button, Input } from "@/components/ui";
+import { Button, Input, Textarea } from "@/components/ui";
 import { BuiltinsButton } from "@/components/builtins/BuiltinsButton";
 import type { KVRow } from "./model";
 
@@ -205,8 +205,8 @@ export function DualView({
       {view === "table" ? (
         <ApiParamsEditor label={label} value={rows} onChange={onChange} />
       ) : (
-        <textarea
-          className="h-40 w-full rounded-md border border-input bg-card p-2 font-mono text-small text-foreground outline-none transition-colors focus:border-ring focus:ring-2 focus:ring-ring/20"
+        <Textarea
+          className="h-40 w-full p-2 font-mono text-small"
           value={jsonText}
           onChange={(e) => setJsonText(e.target.value)}
           spellCheck={false}

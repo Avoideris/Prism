@@ -1,0 +1,7 @@
+# Keep slider recognition enabled on subsequent backend image rebuilds.
+services:
+  backend:
+    build:
+      args:
+        WITH_OCR: "true"
+        PIP_INDEX_URL: https://pypi.org/simple

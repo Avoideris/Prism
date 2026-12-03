@@ -91,12 +91,16 @@ export function RecorderScreen({
   recordingId,
   live,
   onLost,
+  fit = false,
 }: {
   recordingId: string;
   /** 浏览器是否还活着（status 为 starting/ready）。false 时停掉取帧与输入转发。 */
   live: boolean;
   /** 会话没了（后端重启、已被停掉）时回调一次：上层就此收工并提示重开。 */
   onLost: (message: string) => void;
+  /** 铺满模式：画布按 16:9 等比放大填满父容器（四周留黑边），用于全屏录制页。
+   *  关（默认）时画布按原生像素显示、超出就滚动。 */
+  fit?: boolean;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   /** 承载键盘与 IME 的那一层。**必须可编辑**：没有 contenteditable 就不会有组字事件，
@@ -358,9 +362,16 @@ export function RecorderScreen({
     if (text) push({ type: "text", text }, true);
   };
 
-  return (
-    <div className="relative overflow-hidden rounded-md border border-border bg-muted/40">
-      <canvas ref={canvasRef} className="block w-full cursor-none" />
+  // 两种版式共用同一块「画布 + 覆盖输入层 + 合成指针 + 关闭遮罩」，只有外框不同：
+  //  · fit=false：画布按原生像素 1:1，超出就滚动（弹窗/窄栏用）。
+  //  · fit=true ：外层 flex 居中铺黑底，内框按 16:9 等比放大填满父容器、四周留黑边；
+  //    画布与覆盖层都 inset-0 贴合内框，指针换算用的 canvas rect 恰好等于内框，点哪打哪不偏。
+  const inner = (
+    <>
+      <canvas
+        ref={canvasRef}
+        className={fit ? "absolute inset-0 h-full w-full cursor-none" : "block cursor-none"}
+      />
       {/* 键盘、指针与 IME 的落点。这一层覆盖整块画面，所以指针事件在这里而不是 canvas 上
           （canvas 只负责显示画面）。**必须可编辑**：没有 contenteditable 就不会有组字事件，
           中日韩输入法根本进不来 —— 本地内容恒空（见 clearSurface），字只往远端走。 */}
@@ -399,6 +410,22 @@ export function RecorderScreen({
           录制浏览器已关闭
         </div>
       ) : null}
+    </>
+  );
+
+  if (fit) {
+    return (
+      <div className="flex h-full w-full items-center justify-center overflow-hidden bg-black">
+        <div className="relative aspect-video max-h-full w-full max-w-full">{inner}</div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative max-h-[calc(100vh-11rem)] max-w-full overflow-auto rounded-md border border-border bg-muted/40">
+      {/* 画布按录制视口的原生像素（1280×720）1:1 显示，不再被 CSS 拉伸/缩小 ——
+          列宽不够时本容器自己出现滚动条，保证按钮/控件是「实际大小」、不会小到找不到。 */}
+      {inner}
     </div>
   );
 }

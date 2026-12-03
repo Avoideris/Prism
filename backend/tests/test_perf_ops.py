@@ -246,29 +246,53 @@ async def test_perf_summary_skips_running_rows(maker, seed, fake_engine, monkeyp
     assert rows[0]["tps"] == 50.0
 
 
-async def test_export_zip_shape(maker, seed, fake_engine, monkeypatch):
+@pytest.mark.parametrize("trigger", ["manual", "schedule", "ci"])
+async def test_export_zip_shape(maker, seed, fake_engine, monkeypatch, trigger):
     """原始数据导出：zip 内必须有 metrics.json，timeline/per_api 有数据时出 CSV。"""
     import io
     import zipfile
 
-    from app.api.v1.perf import export_result
+    from types import SimpleNamespace
+    from app.api.v1.perf import RunPerfIn, export_result, run_perf
 
     monkeypatch.setattr("app.database.async_session_maker", maker)
     async with maker() as db:
-        out = await perf_runs.run_perf_group_sync(db, seed)
-        rid = out["result_id"]
-        db2 = db  # 同会话继续
+        group = await db.get(PerfThreadGroup, seed)
+        plan = await db.get(PerfPlan, group.plan_id)
+        group.users = 5
+        monkeypatch.setattr(perf_runs.settings, "PERF_MAX_USERS", 1)
+        await db.commit()
+        if trigger == "manual":
+            original_start = perf_runs.start_run
+            runs = []
+
+            def capture_run(*args, **kwargs):
+                run = original_start(*args, **kwargs)
+                runs.append(run)
+                return run
+
+            monkeypatch.setattr(perf_runs, "start_run", capture_run)
+            started = await run_perf(RunPerfIn(group_id=seed), current=SimpleNamespace(id=1), db=db)
+            rid = started["data"]["result_id"]
+            await runs[0].task
+        else:
+            rid = (await perf_runs.run_perf_group_sync(db, seed, triggered_by=trigger))["result_id"]
+        plan.name = "edited plan"
+        group.name = "edited group"
+        group.users = 20
+        await db.commit()
+    async with maker() as db:
         resp = await export_result(rid, db=db)
     assert resp.media_type == "application/zip"
-    import zipfile as zfmod
-    import io as iomod
 
-    with zfmod.ZipFile(iomod.BytesIO(resp.body)) as z:
+    with zipfile.ZipFile(io.BytesIO(resp.body)) as z:
         names = set(z.namelist())
         assert "metrics.json" in names
         assert "config.json" in names, "压测配置快照必须在导出包里（复现场景不翻库）"
         cfg = json.loads(z.read("config.json"))
         assert cfg["group"] == "组A" and cfg["users"] == 1
+        assert cfg["plan"] == "计划A" and cfg["duration_sec"] == 1
+        assert cfg["config_source"] == "run_snapshot"
         assert "sla" in cfg
         assert "timeline.csv" in names or "per_api.csv" in names or names == {"metrics.json", "config.json"}
         m = json.loads(z.read("metrics.json"))

@@ -144,9 +144,10 @@ class _RecordingBackend:
         self.calls = 0
         self._ranked = ranked or []
 
-    async def rank(self, db, kb_id, q_vec, chunks=None):
+    async def rank(self, db, kb_id, q_vec, chunks=None, embedding_model=None):
         self.calls += 1
         self.seen_chunks = chunks
+        self.seen_embedding_model = embedding_model
         return vi.RankOutcome(ranked=list(self._ranked), chunks=list(chunks or []))
 
 
@@ -174,6 +175,44 @@ async def test_rank_kb_dispatches_to_the_registered_backend(db, fake_backend):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_numpy", [True, False])
+async def test_rank_filters_same_dimension_vectors_from_another_model(db, monkeypatch, use_numpy):
+    if not use_numpy:
+        monkeypatch.setattr(vi, "_np", None)
+    kb = await _mk_kb_with_chunks(db, [0, 1])
+    rows = await vi.fetch_chunks(db, kb.id)
+    rows[1].embedding_model = "remote:other:model"
+    await db.flush()
+
+    out = await vi.rank_kb(db, kb.id, _vec(0), rows, embedding_model="local-hash")
+
+    assert out.stale == 1
+    assert [chunk.id for _, chunk in out.ranked] == [rows[0].id]
+    assert out.stale_sources == {"remote:other:model"}
+
+
+@pytest.mark.asyncio
+async def test_vector_cache_invalidates_when_vector_content_changes_without_length_change(db):
+    import json
+
+    kb = await _mk_kb_with_chunks(db, [0, 1])
+    rows = await vi.fetch_chunks(db, kb.id)
+    q = [1.0] + [0.0] * (DIM - 1)
+    rows[0].embedding = json.dumps([0.0, 1.0] + [0.0] * (DIM - 2))
+    rows[1].embedding = json.dumps([0.0, 0.0, 1.0] + [0.0] * (DIM - 3))
+    await db.flush()
+    before = await vi.rank_kb(db, kb.id, q, rows)
+    assert before.ranked[0][0] == 0.0
+
+    rows[1].embedding = json.dumps(q)
+    await db.flush()
+    after = await vi.rank_kb(db, kb.id, q, rows)
+
+    assert after.ranked[0][1].id == rows[1].id
+    assert after.ranked[0][0] == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
 async def test_search_kb_honours_a_swapped_backend(db, fake_backend):
     """**可切换**的硬证据：换掉后端，`search_kb` 的结果跟着变，而 `search_kb` 一行没改。"""
     kb = await _mk_kb_with_chunks(db, [0, 1, 2])
@@ -182,6 +221,7 @@ async def test_search_kb_honours_a_swapped_backend(db, fake_backend):
     fake_backend._ranked = [(9.9, rows[2])]
 
     res = await search_kb(db, kb.id, "任意", mode="semantic", top_k=1)
+    assert fake_backend.seen_embedding_model == "local-hash"
     assert [h["chunk_id"] for h in res.hits] == [rows[2].id]
     assert res.hits[0]["semantic_score"] == 9.9
 

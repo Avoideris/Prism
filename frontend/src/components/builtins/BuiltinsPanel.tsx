@@ -7,30 +7,12 @@ import { useBuiltins, useVariables, type BuiltinFn } from "@/lib/hooks";
 import { cn } from "@/lib/utils";
 
 /**
- * 内置函数与项目变量的速查面板（§5.32 / §5.34）。
+ * 内置函数与项目变量的速查面板。清单全部来自后端 GET /design/builtins，前端不维护副本。
+ * 「本项目变量」组来自 useVariables，让人在同一屏看清 ${可用的名字} 有哪些。
  *
- * 清单全部来自后端 `GET /design/builtins`，前端不维护副本：抄一份必然漂成假话
- * （本仓在登录页文案上栽过一次——刻着三条平台其实没有的用法）。
- * 「本项目变量」那一组来自 `useVariables`，让人在同一屏看清 `${可用的名字}` 有哪些。
- *
- * 布局：**头部固定、只有清单滚动**。这面板装在弹窗里，早先整块一起滚，
- * 于是搜索框会滚出视野、开屏还被两段说明挤到只剩两条函数可见。
- * 说明压成一行一句的要点条；清单在宽屏下两列，18 个函数一眼扫得完。
- *
- * `fill`（装在弹窗里时置位）决定清单的高度**从哪来**，这是「最后一条显示不全」那条的修法：
- * 清单原先一律 `max-h-[min(58vh,26rem)]`——凭空猜的高度，不知道自己上面还压着 153px 说明条
- * 与 32px 搜索框，也不知道弹窗自己还要扣掉标题栏与留白。视口矮到 ~710px 以下（125% 缩放
- * 的 1080 屏就是这个数）时面板就比弹窗正文高，清单的**下边缘落到可视区外面**，在清单里
- * 再怎么滚也差半截；`overscroll-contain` 又不把滚轮传给外层，于是那半截是**到不了**的，
- * 不是"再滚一下就好"。
- *
- * 修法是让清单吃"剩下的空间"而不是猜一个数：`fill` 下清单 `flex-1`，面板整体靠 flex-shrink
- * 收到弹窗正文的实际高度（`Modal fill` 把正文改成纵向 flex 才收得到，见那边的注释——
- * 子元素写 `h-full` 在这里是不生效的）。`max-h-[26rem]` 留着两个作用：高视口下观感与原先
- * 一模一样（面板天然高度仍是 625px，弹窗不会自己长满整屏），以及它同时**限住了清单参与
- * 弹窗高度计算时的贡献值**——去掉它，弹窗会按清单的完整内容高（830px）去要空间。
- * 常驻页签那份（测试数据 → 内置函数）没有弹窗给它定高，继续用 `max-h` 收着。
- * 门禁：`scripts/ui-verify/_verify_builtins_panel.mjs`（三种姿态量正文溢出与末条三行）。
+ * 布局：头部固定、只有清单滚动。fill（装在弹窗里时置位）让清单吃剩余空间（flex-1）而非猜高度，
+ * 修「矮视口下最后一条显示不全」；max-h-[26rem] 保高视口观感并限住清单对弹窗高度的贡献。
+ * 门禁：scripts/ui-verify/_verify_builtins_panel.mjs。
  */
 export function BuiltinsPanel({
   projectId,
@@ -42,10 +24,7 @@ export function BuiltinsPanel({
   fill?: boolean;
   /**
    * 给出「插入」入口：调用方拿到写法串自己往光标处插。
-   *
-   * 不传就只有复制按钮——面板还挂在四处只读速查的地方（接口 Headers/Params/Body、
-   * 元素定位表达式），那些地方没有"往哪插"的概念。**插入不替掉复制**：复制是跨字段、
-   * 跨页面搬写法的唯一手段。
+   * 不传就只有复制按钮（只读速查处没有"往哪插"的概念）。插入不替掉复制。
    */
   onPick?: (usage: string) => void;
 }) {
@@ -104,7 +83,7 @@ export function BuiltinsPanel({
 
       <SearchInput
         grow
-        // shrink-0：矮视口下面板整体被收缩时，别把 32px 的搜索框压成 24px（实测会）
+        // shrink-0：矮视口下别把搜索框压小
         className="shrink-0"
         placeholder="搜函数名、说明或变量名"
         value={keyword}
@@ -197,8 +176,7 @@ function C({ children }: { children: React.ReactNode }) {
 }
 
 /**
- * 一个分组。标题吸顶（`sticky`）：滚到「随机」那一组时还看得见自己在哪一组里。
- * 用不透明的 `bg-muted` 而不是半透明——底下滚过去的是同色卡片，透出来就成了糊的。
+ * 一个分组。标题吸顶（sticky）；用不透明 bg-muted，半透明会透出滚过的同色卡片糊掉。
  */
 function Group({
   title,
@@ -269,8 +247,7 @@ function Row({
           {example !== "" && <span className="truncate">→ {example}</span>}
         </div>
       </div>
-      {/* 插入排在复制之前：有插入入口时它才是主动作。两个都常驻，
-          不做"有 onPick 就换掉复制"——复制是跨字段搬写法的唯一手段。 */}
+      {/* 插入排在复制之前：有插入入口时它才是主动作。两个都常驻（复制是跨字段搬写法的唯一手段）。 */}
       {onPick && (
         <button
           type="button"

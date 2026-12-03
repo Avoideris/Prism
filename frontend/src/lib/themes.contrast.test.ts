@@ -104,8 +104,8 @@ describe("UI-12 调色板对比度契约", () => {
     expect(bad, `以下配对低于 ${MIN_RATIO}:1：\n${bad.join("\n")}`).toEqual([]);
   });
 
-  it("默认方案是 art-design（门禁与本节契约的取样对象一致）", () => {
-    expect(DEFAULT_SCHEME).toBe("art-design");
+  it("默认方案是 Daidai（门禁与本节契约的取样对象一致）", () => {
+    expect(DEFAULT_SCHEME).toBe("daidai");
   });
 });
 

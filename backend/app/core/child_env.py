@@ -1,28 +1,18 @@
 """子进程环境构造：把凭据挡在用户代码之外。
 
-为什么需要这一层：后端有六个子进程启动点，其中四个跑的是**用户自己提供的代码**
-（前置脚本、导入的技能、UI 用例、压测脚本）。它们此前一律拿到父进程环境的完整
-拷贝，里面有 ``SECRET_KEY`` —— 而这个值同时是 JWT 签名密钥和 ``core/crypto`` 的
-Fernet 派生源（见 ``config.py:11``）。拿到它等于既能伪造任意超管令牌，又能解开库里
-所有已加密的 LLM API Key 与被测库口令。``DATABASE_URL`` 同理，它本身就带着库口令。
+后端有六个子进程启动点，四个跑用户提供的代码（前置脚本、导入的技能、UI 用例、压测脚本），
+它们此前拿到父进程环境的完整拷贝，里面有 SECRET_KEY（JWT 签名 + Fernet 派生源）与 DATABASE_URL，
+拿到就能伪造超管令牌、解开库里所有加密的 Key/口令。
 
-不能指望沙箱兜住这件事：``runner/precondition.py`` 的模块 docstring 自己写着
-「这个沙箱的定位是防误伤 + 不污染主进程 + 超时可控，不是防恶意脚本」，
-``set_var.__globals__["__builtins__"]`` 那条逃逸路径是作者记录在案的。所以正确的
-做法是让子进程环境里**根本没有可偷的东西**，而不是拦住读取它的语法。
-
-**删黑名单，不留白名单。** ``services/browser_recorder.py:174`` 记着踩过的坑：
-只往子进程传少量变量会把 ``PATH`` / ``SystemRoot`` 一并抹掉，Windows 上子进程直接
-起不来。「保留未知但必要的系统变量」和「敏感项一定不在」这两个要求的唯一交集就是
-从完整拷贝里精确删。代价是新增敏感变量时要记得加进来，所以判定同时用精确名单和
-名字模式两道，并由 ``tests/test_child_env_guard.py`` 守住调用点不被绕过。
+不能指望沙箱兜住（precondition.py 的沙箱只防误伤、不防恶意脚本），正确做法是让子进程环境里
+根本没有可偷的东西。删黑名单、不留白名单：只传少量变量会把 PATH/SystemRoot 抹掉、Windows 子进程起不来。
+故从完整拷贝里精确删，判定用精确名单 + 名字模式两道，由 tests/test_child_env_guard.py 守住调用点。
 """
 from __future__ import annotations
 
 import os
 
-# 精确名单：本项目真实存在的敏感键（backend/.env.example + docker-compose.yml 的
-# backend environment 段）。模式匹配兜不住的都在这里。
+# 精确名单：模式匹配兜不住的敏感键（.env.example + docker-compose backend 段）。
 _DENY_EXACT = frozenset(
     {
         "SECRET_KEY",
@@ -33,14 +23,12 @@ _DENY_EXACT = frozenset(
         "REDIS_URL",
         "ADMIN_INIT_PASSWORD",
         "OPENAI_API_KEY",
-        # 单给 BASE_URL 偷不到东西，但它会暴露内网 LLM 网关地址，
-        # 而且没有任何技能需要它（skills 只拿 PYTHONPATH，见 skill_runtime.py:409）。
+        # BASE_URL 偷不到东西但会暴露内网 LLM 网关地址，且没有技能需要它。
         "OPENAI_BASE_URL",
     }
 )
 
-# 名字模式：兜住今后新增的凭据类变量，以及 compose / CI 注入的那些。
-# 注意只匹配后缀而不是"包含"：CREDENTIAL_STORE_PATH 这类无害路径不该被误删。
+# 名字模式：兜住新增的凭据类变量。只匹配后缀而非"包含"，免误删 CREDENTIAL_STORE_PATH 这类无害路径。
 _DENY_SUFFIX = (
     "_KEY",
     "_TOKEN",
@@ -51,8 +39,7 @@ _DENY_SUFFIX = (
     "_CREDENTIALS",
 )
 
-# 数据库服务容器约定的凭据前缀。不含 DM_ / KINGBASE_：那两个是达梦与人大金仓
-# 客户端库的安装路径（DM_HOME 之类），删了 UI 用例连不上被测库，而它们不是凭据。
+# 数据库容器约定的凭据前缀。不含 DM_/KINGBASE_（那是达梦/人大金仓客户端安装路径，非凭据）。
 _DENY_PREFIX = ("MYSQL_", "POSTGRES_", "PGPASSWORD")
 
 
@@ -73,13 +60,9 @@ def build_child_env(
 ) -> dict[str, str]:
     """构造子进程环境。
 
-    :param inherit_system: ``False``（默认，跑用户代码）剔除全部敏感项；
-        ``True`` 完整继承，只给跑**可信二进制**的调用点用——目前是 allure CLI
-        与 playwright codegen。这两个进程执行的是我们自己拼的命令行，不是用户
-        代码，而它们对环境的要求又格外杂（JAVA_HOME、浏览器驱动路径、图形会话），
-        逐项甄别的收益远小于弄坏它们的风险。
-    :param extra: 在过滤之后叠加，调用点写死的少量变量走这里。它**不**过敏感
-        判定：调用点是我们自己的代码，需要显式加什么就加什么。
+    :param inherit_system: False（默认，跑用户代码）剔除全部敏感项；True 完整继承，
+        只给跑可信二进制的调用点（allure CLI、playwright codegen，环境要求杂且非用户代码）。
+    :param extra: 过滤之后叠加，不过敏感判定（调用点是我们自己的代码）。
     """
     env = dict(os.environ)
     if not inherit_system:

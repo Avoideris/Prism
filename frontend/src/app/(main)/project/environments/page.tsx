@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { useBulkSelection, BulkToolbar, BulkCheckbox } from "@/components/ui/BulkActions";
 import { Plus, Server, Trash2, Pencil, Loader2 } from "lucide-react";
 import { PageHeader, Button, Card, Field, Modal, Input, Select, EmptyState } from "@/components/ui";
 import {
@@ -11,6 +12,8 @@ import {
   deleteEnvironment,
   type Environment,
 } from "@/lib/hooks";
+import { error as toastError } from "@/lib/toast";
+import { NoProjectGuide } from "@/components/project/NoProjectGuide";
 
 /** 环境管理：选择项目 + 环境名称 + base_url —— 对接后端真实 API。 */
 export default function EnvironmentsPage() {
@@ -18,6 +21,7 @@ export default function EnvironmentsPage() {
   const [projectId, setProjectId] = useState<number | null>(null);
   const activePid = projectId ?? projects?.[0]?.id ?? null;
   const { data: envs, isLoading } = useEnvironments(activePid);
+  const bulk = useBulkSelection<Environment>(activePid && !isLoading ? envs ?? [] : [], `project-environments:${activePid}`);
 
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<Environment | null>(null);
@@ -50,7 +54,7 @@ export default function EnvironmentsPage() {
     if (!form.base_url.trim()) errs.base_url = "请输入 Base URL";
     setFormErrors(errs);
     if (Object.keys(errs).length > 0 || !activePid) {
-      if (!activePid) alert("请先选择一个项目");
+      if (!activePid) toastError("请先选择一个项目");
       return;
     }
     setSaving(true);
@@ -71,7 +75,7 @@ export default function EnvironmentsPage() {
       setOpen(false);
       setForm({ name: "", base_url: "", headers: "" });
     } catch (e) {
-      alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
+      toastError("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
       setSaving(false);
     }
@@ -83,7 +87,7 @@ export default function EnvironmentsPage() {
     try {
       await deleteEnvironment(activePid, env.id);
     } catch {
-      alert("删除失败");
+      toastError("删除失败");
     }
   }
 
@@ -96,6 +100,7 @@ export default function EnvironmentsPage() {
         actions={
           <>
             <Select
+              aria-label="选择项目"
               value={String(activePid ?? "")}
               onChange={(e) => setProjectId(Number(e.target.value))}
             >
@@ -113,7 +118,18 @@ export default function EnvironmentsPage() {
         }
       />
 
-      {isLoading ? (
+      <BulkToolbar selection={bulk} actions={[{
+        label: "批量删除", danger: true,
+        confirm: (rows) => `确定删除所选 ${rows.length} 个环境？此操作无法撤销。`,
+        run: async (row) => {
+          if (!activePid) throw new Error("请先选择项目");
+          await deleteEnvironment(activePid, row.id);
+        },
+      }]} />
+
+      {projects && projects.length === 0 ? (
+        <NoProjectGuide feature="环境管理" />
+      ) : isLoading ? (
         <div className="flex items-center justify-center py-20 text-muted-foreground">
           <Loader2 className="mr-2 h-5 w-5 animate-spin" />
           加载中…
@@ -133,6 +149,7 @@ export default function EnvironmentsPage() {
             <table className="w-full text-body">
               <thead>
                 <tr className="border-b border-border text-left text-caption font-medium uppercase tracking-wide text-muted-foreground">
+                  <th className="w-12 px-4 py-3"><BulkCheckbox checked={bulk.all} onChange={bulk.toggleAll} label="选择当前可见环境" disabled={bulk.busy} /></th>
                   <th className="px-4 py-3">环境名称</th>
                   <th className="px-4 py-3">Base URL</th>
                   <th className="px-4 py-3">默认 Headers</th>
@@ -145,6 +162,7 @@ export default function EnvironmentsPage() {
                     key={e.id}
                     className="border-b border-border/60 transition-colors last:border-0 hover:bg-muted/40"
                   >
+                    <td className="px-4 py-3"><BulkCheckbox checked={bulk.selected.has(e.id)} onChange={() => bulk.toggle(e.id)} label={"选择" + e.name} disabled={bulk.busy} /></td>
                     <td className="px-4 py-3">
                       <span className="flex items-center gap-2.5 font-medium text-foreground">
                         <Server className="h-4 w-4 text-muted-foreground" />

@@ -1,0 +1,47 @@
+/* ============================================================
+   Prism 报告定制样式（追加在 pytest-xhtml 默认样式之后）
+   修复：Test Results 卡片标题栏(.card-header) 与 表头(#results-table-head)
+   视觉尺寸不一致 —— 表头 padding 13px/字号 12px/颜色 ink-500，
+   比标题栏(16px/17px)明显小一圈。这里把表头向标题栏靠拢。
+   ============================================================ */
+
+/* 表头行：padding 对齐 .card-header，字号 12→13px，颜色加深 */
+#results-table th {
+  padding: 16px 24px;
+  font-size: 13px;
+  color: var(--ink-700);
+  background: #f8fafc;
+}
+
+/* ============================================================
+   修复：展开用例详情后 .extraHTML（内含固定宽度的 .atpd-st 明细表，
+   table-layout:fixed + 固定像素 colgroup，总宽约 1313px）把外层
+   table-layout:auto 的 #results-table 撑开，导致 .extraHTML 右边界
+   超出 .card.flex-fill 发生横向溢出（并被超长不可断 URL 加剧）。
+   方案：外层结果表改固定布局不被撑开；明细表占满可用宽度而非固定像素；
+   长文本强制换行。
+   ============================================================ */
+
+/* 外层结果表改为固定布局，宽度受容器约束，不再被内部子表格撑开 */
+#results-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+/* 详情区所有节点允许收缩，消除 min-content 撑宽 */
+.extraHTML,
+.extraHTML * {
+  min-width: 0;
+}
+
+/* 明细表占满 .extraHTML 可用宽度，而不是固定 1313px */
+.extraHTML .atpd-st {
+  width: 100%;
+}
+
+/* 单元格内长 URL / 长 token 强制换行，避免溢出 */
+.extraHTML .atpd-st td,
+.extraHTML .atpd-st th {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}

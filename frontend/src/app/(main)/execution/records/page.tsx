@@ -1,5 +1,7 @@
 "use client";
 
+import { useBulkSelection, BulkToolbar } from "@/components/ui/BulkActions";
+
 import { useEffect, useRef, useState } from "react";
 import { Play, Trash2, Loader2, CheckCircle2, XCircle, MinusCircle, Eye, ZoomIn, FileText, FileWarning, Download } from "lucide-react";
 import {
@@ -14,9 +16,7 @@ import {
   Pagination,
   StatusBadge,
   EmptyState,
-  // 状态中文文案的**唯一来源**（`StatusBadge` 那张表，§1.12g 提到模块级并导出）：
-  // 筛选框与列表用同一份，别在页面里再写一张表 —— 两份会各自漏键，
-  // 症状是列表显示「排队中」而筛选框显示 `queued`。
+  // 状态中文文案唯一来源（StatusBadge 那张表）：筛选框与列表共用，别再写第二张。
   statusLabel,
   type Column,
 } from "@/components/ui";
@@ -26,15 +26,16 @@ import {
   activeExecFilterCount,
   buildRecordsExportUrl,
   downloadCsv,
+  type ExportFormat,
   EXEC_STATUS_OPTIONS,
   EXEC_TARGET_TYPE_OPTIONS,
   EXEC_TRIGGERED_BY_OPTIONS,
   type ExecRecordFilters,
-  // 本地时间 → 带时区 ISO：`hooks/audit.ts` 里那份，**别再写第二份**
-  // （不转换就是 8 小时时差，且症状是"查出来空一片"）。
+  // 本地时间 → 带时区 ISO：用 hooks/audit.ts 那份，别再写第二份（否则 8 小时时差、查出空）。
   toIsoFromLocalInput,
   invalidateExecRecords,
   useProjects,
+  useUrlFilters,
   useCases,
   useEnvironments,
   useDefaultEnv,
@@ -48,7 +49,11 @@ import {
   type SuiteItem,
 } from "@/lib/hooks";
 import { useDeepLinkParam } from "@/lib/deepLink";
+import { NoProjectGuide } from "@/components/project/NoProjectGuide";
 import { formatDateTime, triggerLabel } from "@/lib/utils";
+import { error as toastError, apiError } from "@/lib/toast";
+import { fetchAuthenticatedScreenshot } from "@/lib/authenticatedScreenshot";
+import { fetchAuthenticatedReport, prepareReportSrcDoc } from "@/lib/authenticatedReport";
 
 interface StepResult {
   name: string;
@@ -68,71 +73,84 @@ interface CaseResult {
   duration_ms: number;
   steps: StepResult[];
   error?: string;
-  // 参数化行的 xfail 记账（§3.7）：标了「预期失败」的行实际失败时按 skipped 记，
-  // error 里写的是解释而非故障；实际通过时用 param_note 提示标记该撤了（XPASS）。
+  // 参数化 xfail 记账（§3.7）：预期失败的行实际失败按 skipped 记，实际通过用 param_note 提示撤标记。
   param_xfail?: boolean;
   param_xpass?: boolean;
   param_note?: string;
-  // 用例级前置被跳过（§5.52）：未知语言 / 未装 quickjs。用例状态仍是 passed，
-  // 不透出这句的话，界面上就是「脚本写在那儿、用例绿了、脚本一行没跑」。
+  // 用例级前置被跳过（§5.52，未知语言/未装 quickjs）：用例仍 passed，不透出就是"脚本没跑却绿了"。
   pre_skipped?: string;
 }
 
-function resolveArtifactUrl(url: string): string {
-  try {
-    // URL 构造器会把历史截图中的中文文件名正确转成 percent-encoding，
-    // 同时保留 /uploads 的 Next 代理路径。
-    return new URL(url, window.location.origin).toString();
-  } catch {
-    return url;
-  }
+function AuthenticatedScreenshot({ sourceUrl, alt, className }: {
+  sourceUrl: string;
+  alt: string;
+  className?: string;
+}) {
+  const [src, setSrc] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let objectUrl: string | null = null;
+    setSrc(null);
+    setFailed(false);
+    fetchAuthenticatedScreenshot(sourceUrl)
+      .then((blob) => {
+        objectUrl = URL.createObjectURL(blob);
+        if (active) setSrc(objectUrl);
+        else URL.revokeObjectURL(objectUrl);
+      })
+      .catch(() => { if (active) setFailed(true); });
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [sourceUrl]);
+
+  if (!src) return <span className={className}>{failed ? "截图加载失败" : "加载截图…"}</span>;
+  return <img src={src} alt={alt} className={className} />;
 }
 export default function ExecutionRecordsPage() {
-  // 分页（§1.12d）。`execution_records` 只增不减，此前固定只回最近 50 条
-  // 且界面上没有任何提示 —— 用户看到 50 行就认为库里有 50 条。
+  // 分页（§1.12d）。execution_records 只增不减，此前固定回最近 50 条且无提示。
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
 
-  // 过滤（§1.12g）。草稿（表单里的值）与已生效的条件分开：文本项即时生效会在打字
-  // 过程中连发请求（"登录" 两个字两次查询），草稿态 + 一次提交更可预测。
-  const [draft, setDraft] = useState({
-    status: "",
-    target_type: "",
-    triggered_by: "",
-    name: "",
-    startLocal: "",
-    endLocal: "",
-  });
-  const [filters, setFilters] = useState<ExecRecordFilters>({});
+  // 过滤（§1.12g）。草稿与已生效条件分开（文本项即时生效会连发请求）；useUrlFilters 把草稿同步进 URL。
+  const { draft, setDraft, filters, apply: applyDraft, reset: resetDraft } =
+    useUrlFilters({
+      emptyDraft: {
+        status: "",
+        target_type: "",
+        triggered_by: "",
+        name: "",
+        startLocal: "",
+        endLocal: "",
+      },
+      emptyFilters: {},
+      toFilters: (d): ExecRecordFilters => ({
+        status: d.status,
+        target_type: d.target_type,
+        triggered_by: d.triggered_by,
+        name: d.name,
+        // 空输入框 → undefined（整个条件不出现），不是空串。
+        // `datetime-local` 给的是不带偏移量的本地串，后端按 UTC 解释 —— 不转换就是 8 小时时差。
+        start: toIsoFromLocalInput(d.startLocal),
+        end: toIsoFromLocalInput(d.endLocal),
+      }),
+    });
 
   const { data: pageData, isLoading } = useExecRecords(filters, page, pageSize);
   const records = pageData?.items;
+  const bulk = useBulkSelection<ExecRecord>(isLoading ? [] : records ?? [], `execution-records:${JSON.stringify(filters)}:${page}:${pageSize}`);
 
   function applyFilters() {
-    setFilters({
-      status: draft.status,
-      target_type: draft.target_type,
-      triggered_by: draft.triggered_by,
-      name: draft.name,
-      // 空输入框 → undefined（整个条件不出现），不是空串。
-      // `datetime-local` 给的是不带偏移量的本地串，后端按 UTC 解释 —— 不转换就是 8 小时时差。
-      start: toIsoFromLocalInput(draft.startLocal),
-      end: toIsoFromLocalInput(draft.endLocal),
-    });
+    applyDraft();
     // 换了筛选条件必须回第 1 页：停在第 5 页会看到一片空白并以为"没有记录"。
     setPage(1);
   }
 
   function resetFilters() {
-    setDraft({
-      status: "",
-      target_type: "",
-      triggered_by: "",
-      name: "",
-      startLocal: "",
-      endLocal: "",
-    });
-    setFilters({});
+    resetDraft();
     setPage(1);
   }
 
@@ -142,20 +160,18 @@ export default function ExecutionRecordsPage() {
   const [exporting, setExporting] = useState(false);
   const [exportErr, setExportErr] = useState("");
 
-  async function exportCsv() {
+  async function exportFile(format: ExportFormat) {
     setExportErr("");
     setExporting(true);
     try {
-      await downloadCsv(buildRecordsExportUrl(filters), "exec-records.csv");
+      await downloadCsv(buildRecordsExportUrl(filters, format), `exec-records.${format}`);
     } catch (e) {
       setExportErr(e instanceof Error ? e.message : "导出失败");
     } finally {
       setExporting(false);
     }
   }
-  // 越界自动回退：在末页删掉最后几条后，`page` 会指向一个空页。
-  // 后端**刻意**不报 404（翻到最后一页后又删了几条，报错比空列表更让人困惑），
-  // 所以这里按它给的 `pages` 把页码拉回来，而不是把空页当成"没有数据"。
+  // 越界自动回退：末页删剩后 page 会指向空页；后端刻意不报 404，按它给的 pages 拉回页码。
   useEffect(() => {
     if (!pageData) return;
     if (pageData.pages > 0 && page > pageData.pages) setPage(pageData.pages);
@@ -174,8 +190,7 @@ export default function ExecutionRecordsPage() {
   const [selectedSuite, setSelectedSuite] = useState<number | null>(null);
   // 选用例时的二级类型过滤：接口用例 / UI 用例（需求 §3.13 分类选择器）
   const [caseFilter, setCaseFilter] = useState<"api" | "ui">("api");
-  // 环境默认选第一个（口径与用例套件、性能计划共用一个 hook）：默认「不指定」时没有
-  // base_url，接口资产的相对路径拼不出完整地址，人第一次执行必然红在一句 missing protocol 上。
+  // 环境默认选第一个（与套件/性能计划共用 hook）：默认「不指定」没有 base_url，相对路径拼不出地址。
   const [envId, setEnvId] = useDefaultEnv(activeProject, envs);
   const [runName, setRunName] = useState("");
   const [workers, setWorkers] = useState(1);
@@ -203,6 +218,8 @@ export default function ExecutionRecordsPage() {
 
   const [resultOpen, setResultOpen] = useState(false);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
+  const [reportPreview, setReportPreview] = useState<{ html: string; url: string; title: string } | null>(null);
+  const [reportPreviewLoading, setReportPreviewLoading] = useState(false);
   const [lastResult, setLastResult] = useState<{
     status: string;
     total: number;
@@ -275,8 +292,7 @@ export default function ExecutionRecordsPage() {
     if (runMode === "suite" ? !selectedSuite : selectedCases.length === 0) return;
     setRunning(true);
     try {
-      // 走异步端点：先拿 record_id 再连流。同步的 runTests 要等整场跑完才返回，
-      // 那时连上来只剩一帧 done —— 这正是实时日志此前被判定"无效"的原因。
+      // 走异步端点：先拿 record_id 再连流。同步 runTests 要等整场跑完，连上来只剩一帧 done。
       const started = await runTestsAsync({
         name: runName || undefined,
         case_ids: runMode === "case" ? selectedCases : undefined,
@@ -314,16 +330,25 @@ export default function ExecutionRecordsPage() {
           );
         })
         .finally(() => {
-          // 无论是正常收尾还是流断了，记录列表都该刷新到最新状态。
-          // 必须走 `invalidateExecRecords` 而不是裸 `mutate("/execution/records")`：
-          // 分页之后缓存 key 是 `/execution/records?page=1&page_size=20`，
-          // 裸路径匹配不上任何一条缓存 —— 会变成"看着刷新了其实没有"，且不报错。
+          // 收尾/断流都刷新列表。必须走 invalidateExecRecords：分页 key 带 ?query，裸 mutate 匹配不上。
           void invalidateExecRecords();
         });
     } catch (e) {
-      alert("执行失败：" + (e instanceof Error ? e.message : "未知错误"));
+      toastError("执行失败：" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
       setRunning(false);
+    }
+  }
+
+  async function openReportPreview(url: string, title: string) {
+    setReportPreviewLoading(true);
+    try {
+      const html = await fetchAuthenticatedReport(url);
+      setReportPreview({ html, url, title });
+    } catch (error) {
+      toastError("读取报告失败：" + (error instanceof Error ? error.message : "未知错误"));
+    } finally {
+      setReportPreviewLoading(false);
     }
   }
 
@@ -333,7 +358,18 @@ export default function ExecutionRecordsPage() {
       setLastResult(detail as unknown as typeof lastResult);
       setResultOpen(true);
     } catch (error) {
-      alert("读取执行结果失败：" + (error instanceof Error ? error.message : "未知错误"));
+      toastError("读取执行结果失败：" + (error instanceof Error ? error.message : "未知错误"));
+    }
+  }
+
+  async function handleDelete(record: ExecRecord) {
+    if (!confirm(`删除执行记录「${record.name}」？报告与截图会一并清除，且不可恢复。`)) return;
+    try {
+      await deleteExecRecord(record.id);
+      // 删的可能是本页最后一条：留在空页会一直显示"暂无数据"，回退一页。
+      if (pageData && pageData.items.length === 1 && page > 1) setPage(page - 1);
+    } catch (e) {
+      apiError(e, "删除失败");
     }
   }
 
@@ -405,20 +441,18 @@ export default function ExecutionRecordsPage() {
       width: "150px",
       render: (r) => (
         <div className="flex items-center gap-1">
-          {/* HTML 报告（§3.14）。只在真有文件时才出现：pytest-xhtml 是执行期插件，
-              本轮之前的老记录压根没有报告，画个死链比不画更糟。
-              builtin 的图标换成 FileWarning，一眼能区分「平台自绘」和「pytest 真报告」。 */}
+          {/* HTML 报告（§3.14）。只在真有文件时出现（老记录没有报告，画死链更糟）。builtin 用 FileWarning 图标区分「平台自绘」与「pytest 真报告」。 */}
           {r.report_html && (
-            <a
-              href={r.report_html}
-              target="_blank"
-              rel="noreferrer"
+            <button
+              type="button"
+              onClick={() => void openReportPreview(r.report_html!, r.report_html_kind === "builtin" ? "平台自绘报告" : "pytest-xhtml 报告")}
+              disabled={reportPreviewLoading}
               title={
                 r.report_html_kind === "builtin"
                   ? "平台自绘报告（本次执行未走 pytest，非 pytest-xhtml 产物）"
                   : "打开 pytest-xhtml 报告"
               }
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
               aria-label={r.report_html_kind === "builtin" ? "打开平台自绘报告" : "打开 pytest-xhtml 报告"}
             >
               {r.report_html_kind === "builtin" ? (
@@ -426,12 +460,12 @@ export default function ExecutionRecordsPage() {
               ) : (
                 <FileText className="h-3.5 w-3.5" />
               )}
-            </a>
+            </button>
           )}
           <Button size="sm" variant="ghost" title="查看结果" onClick={() => openResult(r.id)}>
             <Eye className="h-3.5 w-3.5 text-muted-foreground" />
           </Button>
-          <Button size="sm" variant="ghost" onClick={() => deleteExecRecord(r.id)}>
+          <Button size="sm" variant="ghost" title="删除" onClick={() => handleDelete(r)}>
             <Trash2 className="h-3.5 w-3.5 text-destructive" />
           </Button>
         </div>
@@ -452,6 +486,10 @@ export default function ExecutionRecordsPage() {
         }
       />
 
+      {projects && projects.length === 0 ? (
+        <NoProjectGuide feature="执行记录" />
+      ) : (
+      <>
       {/* 过滤（§1.12g）。分页解决了"看不到全部"，但"找某条特定记录"仍要靠翻页 ——
           这张表只增不减，翻页找一条几周前的执行是不现实的。
           取值域用 `Select` 而不是自由输入：后端会**校验**它们（域外直接 400），
@@ -509,8 +547,11 @@ export default function ExecutionRecordsPage() {
           >
             重置
           </Button>
-          <Button variant="default" onClick={exportCsv} disabled={exporting}>
+          <Button variant="default" onClick={() => exportFile("csv")} disabled={exporting}>
             <Download className="h-4 w-4" /> {exporting ? "导出中…" : "导出 CSV"}
+          </Button>
+          <Button variant="default" onClick={() => exportFile("json")} disabled={exporting}>
+            <Download className="h-4 w-4" /> 导出 JSON
           </Button>
           {appliedCount > 0 && (
             <span className="text-caption text-muted-foreground">
@@ -527,15 +568,19 @@ export default function ExecutionRecordsPage() {
         </div>
       )}
 
+      <BulkToolbar selection={bulk} actions={[{
+        label: "批量删除", danger: true,
+        eligible: (row) => !["pending", "queued", "running"].includes(row.status),
+        confirm: (rows) => `确定删除当前页所选 ${rows.length} 条执行记录？关联报告与截图会一并清除，排队中及运行中的记录不参与删除，且不可恢复。`,
+        run: (row) => deleteExecRecord(row.id),
+      }]} />
+
       {isLoading ? (
         <Card className="p-10 text-center text-small text-muted-foreground">加载中…</Card>
       ) : (pageData?.total ?? 0) === 0 ? (
-        // 判据是**全量**条数而不是本页条数：分页之后"本页为空"与"库里没有"
-        // 是两件事 —— 在第 2 页删光了当前页时，说"还没有执行记录"是假话
-        // （第 1 页还满满一屏），而用户会据此以为数据丢了。
+        // 判据用全量条数而非本页条数：分页后"本页为空"≠"库里没有"（末页删光时说"还没有记录"是假话）。
         <EmptyState
-          // 有筛选条件时**不能**说"还没有执行记录"：那会让用户以为库是空的，
-          // 而真相是他的条件没匹配上（§1.12b 在审计页踩过同一个误读）。
+          // 有筛选条件时不能说"还没有执行记录"：真相是条件没匹配上，别让用户以为库空了。
           title={
             appliedCount > 0
               ? `没有匹配的执行记录（已应用 ${appliedCount} 个筛选条件）`
@@ -555,7 +600,7 @@ export default function ExecutionRecordsPage() {
         />
       ) : (
         <>
-          <Table columns={columns} data={records ?? []} />
+          <Table columns={columns} data={records ?? []} selection={bulk} />
           <Pagination
             page={pageData?.page ?? page}
             pageSize={pageData?.page_size ?? pageSize}
@@ -563,8 +608,7 @@ export default function ExecutionRecordsPage() {
             pages={pageData?.pages ?? 0}
             onPageChange={setPage}
             onPageSizeChange={(n) => {
-              // 改每页条数必须回到第 1 页：留在第 5 页而每页从 20 变 100，
-              // 用户会看到一段与刚才完全无关的数据，还以为是同一批。
+              // 改每页条数必须回第 1 页：留在第 5 页换页大小会显示无关数据。
               setPageSize(n);
               setPage(1);
             }}
@@ -925,11 +969,12 @@ export default function ExecutionRecordsPage() {
                 workers=1 且装了插件时产出，其余路径是平台自绘，字段与样式都不一样。 */}
             {lastResult.report_html && (
               <div className="flex flex-wrap items-center gap-2.5 rounded-lg border border-border bg-muted/30 p-3 text-small">
-                <a
-                  href={lastResult.report_html}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1 text-foreground transition-colors hover:bg-muted/50"
+                <button
+                  type="button"
+                  onClick={() => void openReportPreview(lastResult.report_html!, lastResult.report_html_kind === "builtin" ? "平台自绘报告" : "pytest-xhtml 报告")}
+                  disabled={reportPreviewLoading}
+                  data-ui-control="segmented"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1 text-foreground transition-colors hover:bg-muted/50 disabled:opacity-50"
                 >
                   {lastResult.report_html_kind === "builtin" ? (
                     <FileWarning className="h-3.5 w-3.5 text-warning" />
@@ -937,7 +982,7 @@ export default function ExecutionRecordsPage() {
                     <FileText className="h-3.5 w-3.5" />
                   )}
                   打开 HTML 报告
-                </a>
+                </button>
                 <span className="text-muted-foreground">
                   {lastResult.report_html_kind === "builtin"
                     ? "平台自绘（本次执行未走 pytest，非 pytest-xhtml 产物）"
@@ -953,8 +998,7 @@ export default function ExecutionRecordsPage() {
                     {r.status === "passed" ? (
                       <CheckCircle2 className="h-4 w-4 text-success" />
                     ) : r.status === "skipped" ? (
-                      // 跳过不是失败：行未启用、预期失败、绑定了空数据集都会走到这里，
-                      // 再画个红叉会让人以为用例炸了。
+                      // 跳过不是失败：行未启用/预期失败/空数据集都会走到这里，画红叉会让人误以为炸了。
                       <MinusCircle className="h-4 w-4 text-muted-foreground" />
                     ) : (
                       <XCircle className="h-4 w-4 text-destructive" />
@@ -1001,12 +1045,7 @@ export default function ExecutionRecordsPage() {
                       {typeof s.duration_ms === "number" && s.duration_ms > 0 && (
                         <span className="ml-1.5 text-muted-foreground/60">{s.duration_ms}ms</span>
                       )}
-                      {/* 定位器与入参：步骤名只能告诉你「点了登录按钮」，但排查时真正要看的是
-                          **用的哪个表达式**、**填进去的什么值**——xpath 写错与变量没取到值这两类
-                          毛病只能从这两行看出来。后端一直在落库（pytest_driver 的 locator/value），
-                          只是之前前端没渲染，于是成了一份取不出来的日志。
-                          只在展开的日志区里显示，成功步骤也显示：「上次能跑通的定位器长什么样」
-                          本身就是对照组。 */}
+                      {/* 定位器与入参：排查时真正要看的是用的哪个表达式、填进去什么值（xpath 写错 / 变量没取到值只能从这两行看出）。成功步骤也显示，作对照。 */}
                       {(s.locator || s.value) && (
                         <span className="mt-0.5 block pl-4 font-mono text-[11px] leading-relaxed text-muted-foreground/70">
                           {s.locator && <span className="block break-all">定位器: {s.locator}</span>}
@@ -1024,13 +1063,13 @@ export default function ExecutionRecordsPage() {
                         <button
                           key={artifact.url}
                           type="button"
-                          onClick={() => setPreviewImage(resolveArtifactUrl(artifact.url))}
+                          onClick={() => setPreviewImage(artifact.url)}
                           className="group relative ml-6 mt-2 block h-20 w-32 overflow-hidden rounded-md border border-border bg-muted focus:outline-none focus:ring-2 focus:ring-ring"
                           aria-label="放大执行截图"
                           title="点击放大"
                         >
-                          <img
-                            src={resolveArtifactUrl(artifact.url)}
+                          <AuthenticatedScreenshot
+                            sourceUrl={artifact.url}
                             alt="执行截图缩略图"
                             className="h-full w-full object-cover transition-transform group-hover:scale-105"
                           />
@@ -1057,14 +1096,33 @@ export default function ExecutionRecordsPage() {
       >
         {previewImage ? (
           <div className="flex max-h-[72vh] items-center justify-center overflow-auto rounded-lg bg-black/90 p-3">
-            <img
-              src={previewImage}
+            <AuthenticatedScreenshot
+              sourceUrl={previewImage}
               alt="放大的执行截图"
               className="max-h-[68vh] max-w-full object-contain"
             />
           </div>
         ) : null}
       </Modal>
+
+      <Modal
+        open={!!reportPreview}
+        onClose={() => setReportPreview(null)}
+        title={reportPreview?.title ?? "HTML报告预览"}
+        width="max-w-7xl"
+        footer={<Button onClick={() => setReportPreview(null)}>关闭</Button>}
+      >
+        {reportPreview && (
+          <iframe
+            title={reportPreview.title}
+            srcDoc={prepareReportSrcDoc(reportPreview.html, reportPreview.url)}
+            sandbox="allow-scripts"
+            className="h-[75vh] w-full border border-border bg-white"
+          />
+        )}
+      </Modal>
+      </>
+      )}
 
     </div>
   );

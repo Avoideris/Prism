@@ -1,14 +1,8 @@
 """LLM 凭证的存储与边界。
 
-数据库里由**旧版本**写入的行可能还是明文 Key。因此读取一律向后兼容（`decrypt`
-解不开就原样返回），而**每一次写入**都经本系统的 Fernet 加密。
-
-边界三件事，别绕开：
-
-- :func:`read_api_key` —— 出网前取用（唯一解密点）。
-- :func:`store_api_key` —— 落库前加密（新建 / 更新 / cc-switch 导入都必须走它）。
-- :func:`migrate_plaintext_keys` —— **存量明文迁移**（§1.4）。旧行能被读取，所以
-  看起来"没问题"，直到有人 dump 一次库。
+旧版本写入的行可能仍是明文 Key，故读取一律向后兼容（decrypt 解不开就原样返回），每次写入都经 Fernet 加密。
+边界三件事：:func:`read_api_key`（出网前取用，唯一解密点）、:func:`store_api_key`（落库前加密）、
+:func:`migrate_plaintext_keys`（存量明文迁移，§1.4）。
 """
 from __future__ import annotations
 

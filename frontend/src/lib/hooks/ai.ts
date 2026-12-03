@@ -1,218 +1,8 @@
-// 从 lib/hooks.ts 拆分（2026-09-06）：AI 对话（含 SSE 流式机制）。
+// AI 对话（含 SSE 流式机制）。
 import { mutate } from "swr";
 import api from "../api";
 import { useApi } from "../swr";
-
-// ==================== AI ====================
-export interface LLMConfigItem {
-  id: number;
-  name: string;
-  provider: string;
-  model: string;
-  base_url: string | null;
-  user_agent: string | null;
-  enabled: boolean;
-  is_default: boolean;
-  /** 故障转移优先级：数字小的先试。列表已按此升序返回。 */
-  priority: number;
-  has_key: boolean;
-  /** 来源：null/"manual" 为页面手工新增，"cc-switch" 为从 cc-switch 导入。 */
-  source?: string | null;
-  /** 单轮生成上限。null/未返回 = 未配置（Anthropic 仍发 2048，OpenAI 兼容不传）。 */
-  max_tokens?: number | null;
-}
-
-export function useLLMConfigs() {
-  return useApi<LLMConfigItem[]>("/ai/llm-configs");
-}
-
-/** 供应商预设：后端 LLM_PROVIDER_PRESETS 的投影，新增供应商前端无需改代码。 */
-export interface LLMProviderPreset {
-  value: string;
-  label: string;
-  protocol: string;
-  base_url: string;
-  model_example: string;
-  requires_key: boolean;
-  // §3.1 反查供应商用：后端预设里的认证字段/api 格式标识
-  auth_header?: string;
-  api_format?: string;
-}
-
-export function useLLMProviders() {
-  return useApi<LLMProviderPreset[]>("/ai/llm-providers");
-}
-
-/** 按用户输入（base_url/api_key/认证字段/api 格式）反查供应商预设。§3.1 新能力。
- *  匹配不到后端返回 OpenAI 兼容通用形态兜底。返回的 matched 含 matched_by 命中依据。
- */
-export async function matchLLMProvider(input: {
-  base_url?: string;
-  api_key?: string;
-  auth_header?: string;
-  api_format?: string;
-}): Promise<LLMProviderPreset & { matched_by?: string }> {
-  const res = (await api.post("/ai/llm-providers/match", input)) as {
-    code: number;
-    data: LLMProviderPreset & { matched_by?: string };
-  };
-  return res.data;
-}
-
-export async function createLLMConfig(data: {
-  name: string;
-  provider: string;
-  model: string;
-  api_key?: string;
-  base_url: string;
-  user_agent?: string;
-  enabled?: boolean;
-  is_default?: boolean;
-  priority?: number;
-  max_tokens?: number | null;
-}) {
-  await api.post("/ai/llm-configs", data);
-  await mutate("/ai/llm-configs");
-}
-
-/** §3.4 更新大模型配置。api_key 传空后端保留原值；is_default 互斥（后端清其它默认）。 */
-export async function updateLLMConfig(
-  id: number,
-  data: {
-    name: string;
-    provider: string;
-    model: string;
-    api_key?: string;
-    base_url: string;
-    user_agent?: string;
-    enabled?: boolean;
-    is_default?: boolean;
-    priority?: number;
-    max_tokens?: number | null;
-  }
-) {
-  await api.put(`/ai/llm-configs/${id}`, data);
-  await mutate("/ai/llm-configs");
-}
-
-/** 一次写完整个故障转移顺序（后端按 10 步长重排 priority）。
- *  整单提交而非逐条 PUT：中途失败不会留下两个配置同优先级的半成品状态。 */
-export async function reorderLLMConfigs(ids: number[]) {
-  await api.post("/ai/llm-configs/reorder", { ids });
-  await mutate("/ai/llm-configs");
-}
-
-/** 一键切换默认模型（大模型配置页「设为默认」，无需带全量字段）。 */
-export async function setDefaultLLMConfig(id: number) {
-  const res = (await api.post(`/ai/llm-configs/${id}/set-default`, {})) as {
-    code: number;
-    message: string;
-    data: LLMConfigItem;
-  };
-  await mutate("/ai/llm-configs");
-  return res;
-}
-
-export interface LLMRemoteProbeInput {
-  config_id?: number;
-  provider: string;
-  base_url: string;
-  api_key?: string;
-  user_agent?: string;
-}
-
-export async function discoverLLMModels(data: LLMRemoteProbeInput): Promise<{
-  models: string[];
-  endpoint: string;
-  /** 非空 = 按当前「认证字段」发的头被拒、换另一种才通，文案里写明该改成哪种。 */
-  auth_hint?: string;
-}> {
-  const res = (await api.post("/ai/llm-configs/discover-models", data)) as {
-    code: number;
-    data: { models: string[]; endpoint: string; auth_hint?: string };
-  };
-  return res.data;
-}
-
-export async function deleteLLMConfig(id: number) {
-  await api.delete(`/ai/llm-configs/${id}`);
-  await mutate("/ai/llm-configs");
-}
-
-// ---------- cc-switch 导入（§3.1）----------
-/** 一条待导入的 cc-switch 供应商。key_masked 是**唯一**的 Key 呈现方式，后端不回明文。 */
-export interface CCSwitchItem {
-  ref: string;
-  app_type: string;
-  name: string;
-  provider: string;
-  model: string;
-  base_url: string;
-  key_masked: string;
-  user_agent: string | null;
-  priority: number;
-  in_failover_queue: boolean;
-  /** new 可导入 / exists 库里已有 / needs_review 缺字段或协议不支持 */
-  status: "new" | "exists" | "needs_review";
-  existing_id: number | null;
-  reason: string;
-}
-
-/** cc-switch 自带的本地反代（它自己记账、自己做故障转移），可作为 Prism 的调用底座。 */
-export interface CCSwitchProxy {
-  available: boolean;
-  base_url?: string;
-  /** 主开关；与 app_enabled 是两个开关，两个都开才真的在监听。 */
-  enabled?: boolean;
-  app_enabled?: boolean;
-  auto_failover?: boolean;
-  running?: boolean;
-  reason: string;
-}
-
-export interface CCSwitchPreview {
-  dry_run: boolean;
-  source: string;
-  app_types?: string[];
-  items: CCSwitchItem[];
-  counts: {
-    total: number;
-    new: number;
-    exists: number;
-    needs_review: number;
-    imported: number;
-    updated: number;
-  };
-  proxy: CCSwitchProxy;
-  /** 被 app_types 收窄掉的条目计数（codex/gemini 等）。不显示出来就等于静默丢数据。 */
-  skipped_app_types?: Record<string, number>;
-  created_ids?: number[];
-  proxy_config?: (LLMConfigItem & { proxy_running: boolean; hint: string }) | null;
-}
-
-/** 预览/执行 cc-switch 导入。
- *
- *  两段式且默认 dry_run：落库会把 cc-switch 里的 API Key **明文复制**进 Prism 库，
- *  是一次不可逆的凭据扩散，必须先让用户看清导的是哪几条再确认。
- */
-export async function importCCSwitch(input: {
-  source?: "db" | "json";
-  path?: string;
-  content?: string;
-  app_types?: string[];
-  dry_run?: boolean;
-  selected?: string[];
-  include_proxy?: boolean;
-  on_conflict?: "skip" | "update";
-}): Promise<{ message: string; data: CCSwitchPreview }> {
-  const res = (await api.post("/ai/llm-configs/import/cc-switch", input)) as {
-    code: number;
-    message: string;
-    data: CCSwitchPreview;
-  };
-  if (input.dry_run === false) await mutate("/ai/llm-configs");
-  return { message: res.message, data: res.data };
-}
+export * from "./aiConfig";
 
 export interface ChatSessionItem {
   id: number;
@@ -225,9 +15,8 @@ export interface ChatSessionItem {
   generation_error?: string | null;
   generation_started_at?: string | null;
   /**
-   * 后端此刻真有一条在跑的生成任务（`app/services/chat_runs.py` 的注册表）。
-   * 与 `generation_status === "processing"` 不同：状态位可能是上个进程留下的孤儿，
-   * 只有 `live` 为真时重新挂流才拿得到内容。
+   * 后端此刻真有一条在跑的生成任务。与 processing 不同：状态位可能是上个进程留下的孤儿，
+   * 只有 live 为真时重新挂流才拿得到内容。
    */
   live?: boolean;
 }
@@ -266,6 +55,7 @@ export interface ChatMsg {
     files?: { name: string; url: string; content_type?: string; size?: number }[];
     kb?: number[];
     skills?: string[];
+    mcp?: number[];
     /** assistant 消息：本轮知识库引用来源（[n] 与正文里的标注对应） */
     citations?: {
       kb_id: number;
@@ -279,10 +69,7 @@ export interface ChatMsg {
     }[];
   } | null;
   created_at: string | null;
-  /**
-   * 这条回复实际由哪个模型产出。**null 表示一个配置都没连上**，正文是本地降级文案——
-   * 此时绝不能拿"试过的那个模型名"来填（后端 `_reply_stats` 同一条铁律）。
-   */
+  /** 这条回复实际由哪个模型产出。null 表示一个配置都没连上（正文是降级文案，不能填试过的模型名）。 */
   model?: string | null;
   provider?: string | null;
   /** 这一轮生成花了多久（毫秒）。没连上模型也照记：那是"卡了多久"唯一有用的数字。 */
@@ -323,9 +110,7 @@ export async function uploadChatFile(file: File): Promise<ChatFileRef> {
   return res.data;
 }
 
-/* 非流式 `sendChat`（POST /ai/chat）已于第十五轮删除：AI 对话页只用 sendChatStream，
-   这份客户端零调用挂了多轮。后端 /ai/chat 端点保留（脚本/外部调用仍可用），
-   前端要再用就照端点重写，别把死代码当"能力已就绪"的证据。 */
+/* 非流式 sendChat 已删除：前端只用 sendChatStream；后端 /ai/chat 端点仍保留供脚本/外部调用。 */
 
 /** 流式生成的收尾诊断（后端 `data: {"diag": ...}` 帧）：实际用了哪个供应商、试了几个。 */
 export interface ChatStreamDiag {
@@ -346,16 +131,20 @@ export interface ChatStreamDiag {
    */
   export_skill_id?: number | null;
   /**
-   * 这一轮找到的可用模型候选数。
-   * `0` = 真的一条可用配置都没有（没启用，或启用了但没填 Key）；
-   * `null` = 压根没走到模型调用那一步。两者不能混着说成"没有已启用的配置"。
+   * 这一轮找到的可用模型候选数。0 = 一条可用配置都没有；null = 没走到模型调用那一步。
    */
   candidate_count: number | null;
+  mcp_servers?: string[];
+  mcp_calls?: Array<{
+    server: string;
+    tool: string;
+    status: "completed" | "failed";
+    duration_ms: number;
+  }>;
 }
 
 /**
- * SSE 帧处理回调。发起生成（POST /ai/chat）与重新挂流（GET .../stream）走同一套：
- * 两边帧格式逐字节相同（后端两条路径都是同一个 run 的订阅者），解析只能有一份。
+ * SSE 帧处理回调。发起生成与重新挂流共用一套：两边帧格式相同，解析只有一份。
  */
 export interface ChatStreamHandlers {
   onMeta?: (m: { session_id: number; model: string | null }) => void;
@@ -454,17 +243,9 @@ function runSse(
 
 /**
  * 流式对话（SSE）。返回 AbortController。
+ * abort 只是退订：生成跑在后端后台 run 里，断连不中断生成（真停调 stopChatGeneration）。
  *
- * **abort 只是退订**：第二十轮起生成跑在后端的后台 run 里，断开连接不再中断生成
- * （要真停请调 `stopChatGeneration`）。切回页面用 `attachChatStream` 把已产出的内容补齐。
- *
- * 后端 SSE 帧格式：
- *   data: {"session_id":..,"model":..}      首帧元信息
- *   data: {"txt":"..."}                     增量 token
- *   data: {"error":"..."}                   错误
- *   data: {"stopped":true,"reason":".."}    被停止
- *   data: {"diag":{...}}                    收尾诊断（供应商尝试记录）
- *   data: [DONE]                            结束
+ * 后端 SSE 帧：session_id/model 首帧、txt 增量、error 错误、stopped 被停止、diag 收尾诊断、[DONE] 结束。
  */
 export function sendChatStream(
   data: {
@@ -483,6 +264,8 @@ export function sendChatStream(
     context_mode?: "auto" | "none" | "pick";
     /** context_mode="pick" 时要结合的历史消息 id（助手回复即可，配对提问后端自动带上） */
     context_message_ids?: number[];
+    /** 本轮允许模型调用的 MCP 服务。 */
+    mcp_server_ids?: number[];
   },
   handlers: ChatStreamHandlers
 ): AbortController {

@@ -12,6 +12,7 @@ import {
   Variable,
   X,
 } from "lucide-react";
+import { error as toastError } from "@/lib/toast";
 import { Button, ContextMenu, Input, Select, useContextMenu } from "@/components/ui";
 import type { ContextMenuItem } from "@/components/ui";
 import { useEnvironments, useDefaultEnv, debugApi, type ApiDebugResult } from "@/lib/hooks";
@@ -118,7 +119,7 @@ export function ApiDebugTab({
 
   async function handleRun() {
     if (!path.trim()) {
-      alert("请填写接口路径");
+      toastError("请填写接口路径");
       return;
     }
     setRunning(true);

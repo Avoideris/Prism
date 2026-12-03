@@ -667,12 +667,29 @@ def test_debug_endpoint_gates_before_sending():
 
 
 def test_ui_step_loop_gates_and_skips_the_screenshot():
-    """UI 步骤循环要调闸门；占位符失败不截图（截图继承步骤超时，重页面十几秒一张）。"""
+    """未解析变量在输入前失败，且不为这个未发生的操作保存截图。"""
     from app.runner import ui_runner
 
-    src = inspect.getsource(ui_runner)
-    assert "step_placeholder_error(s, el, variables)" in src, "步骤循环没调闸门"
-    assert "if not isinstance(exc, _PlaceholderError):" in src, "占位符失败还在截图"
+    if not ui_runner.playwright_available():
+        pytest.skip("未安装 playwright")
+    try:
+        with ui_runner._playwright_driver() as p:
+            browser = p.chromium.launch(headless=True)
+            browser.close()
+    except Exception:
+        pytest.skip("未安装 chromium 内核")
+
+    result = ui_runner.run_ui_case({
+        "id": 1, "name": "unresolved", "url": "",
+        "ui_steps": [
+            {"action": "goto", "value": "data:text/html,<input id='password'>"},
+            {"action": "fill", "selector_type": "css", "selector": "#password", "value": "${missing}"},
+        ],
+    }, {}, variables={})
+    assert result.steps[0].status == "passed"
+    assert result.steps[1].status == "failed"
+    assert "missing" in (result.steps[1].error or "")
+    assert result.steps[1].artifacts == []
 
 
 def test_recorded_script_rendering_stays_ungated():

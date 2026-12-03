@@ -1,4 +1,5 @@
 "use client";
+import { useBulkSelection, BulkToolbar, BulkCheckbox } from "@/components/ui/BulkActions";
 
 import { useEffect, useMemo, useState } from "react";
 import { FileCode2, Plus, Trash2, FolderTree, Pencil } from "lucide-react";
@@ -8,6 +9,7 @@ import {
   Column,
   ContextMenu,
   EmptyState,
+  Field,
   Input,
   Modal,
   PageHeader,
@@ -31,6 +33,7 @@ import {
   useProjects,
 } from "@/lib/hooks";
 import { apiErrorMessage } from "@/lib/api";
+import { NoProjectGuide } from "@/components/project/NoProjectGuide";
 
 /**
  * 定位方式。value 必须与后端 runner/ui_runner.py::_build_locator 的分支逐字对应，
@@ -71,12 +74,21 @@ export default function ElementsPage() {
   const [pageName, setPageName] = useState("");
   const [form, setForm] = useState({
     name: "",
+    element_kind: "element",
     locator_type: "xpath",
     locator_value: "",
     description: "",
+    api_url_pattern: "",
+    api_method: "",
   });
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState("");
+  const [pageNameErr, setPageNameErr] = useState("");
+  const [elErrs, setElErrs] = useState<{
+    name?: string;
+    locator_value?: string;
+    api_url_pattern?: string;
+  }>({});
 
   // 就地编辑：非空表示改名/编辑，空表示新建
   const [editPage, setEditPage] = useState<ElementPageItem | null>(null);
@@ -98,9 +110,13 @@ export default function ElementsPage() {
     );
   }, [elements, keyword]);
 
+  const bulk = useBulkSelection(filtered, JSON.stringify([activeProject, activePage, keyword]));
+  const pageBulk = useBulkSelection(pages ?? [], JSON.stringify([activeProject]));
+
   /** 打开页面弹窗：传 page 为改名，不传为新建 */
   function openPageModal(page?: ElementPageItem) {
     setErr("");
+    setPageNameErr("");
     setEditPage(page ?? null);
     setPageName(page?.name ?? "");
     setPageModal(true);
@@ -109,18 +125,26 @@ export default function ElementsPage() {
   /** 打开元素弹窗：传 el 为编辑，不传为新建 */
   function openElModal(el?: ElementItem) {
     setErr("");
+    setElErrs({});
     setEditEl(el ?? null);
     setForm({
       name: el?.name ?? "",
+      element_kind: el?.element_kind ?? "element",
       locator_type: el?.locator_type ?? "xpath",
       locator_value: el?.locator_value ?? "",
       description: el?.description ?? "",
+      api_url_pattern: el?.api_match?.url_pattern ?? "",
+      api_method: el?.api_match?.method ?? "",
     });
     setElModal(true);
   }
 
   async function handleSavePage() {
-    if (!activeProject || !pageName.trim()) return;
+    if (!activeProject) return;
+    if (!pageName.trim()) {
+      setPageNameErr("请输入页面名称");
+      return;
+    }
     setSaving(true);
     setErr("");
     try {
@@ -147,30 +171,63 @@ export default function ElementsPage() {
   }
 
   async function handleSaveElement() {
-    if (!activePage || !form.name.trim() || !form.locator_value.trim()) return;
+    if (!activePage) return;
+    const isApi = form.element_kind === "api";
+    const e: { name?: string; locator_value?: string; api_url_pattern?: string } = {};
+    if (!form.name.trim()) e.name = "请输入元素名称";
+    if (isApi) {
+      // 接口类型：匹配 URL 必填；定位表达式不校验
+      if (!form.api_url_pattern.trim()) e.api_url_pattern = "请输入接口 URL 匹配";
+    } else {
+      if (!form.locator_value.trim()) e.locator_value = "请输入定位表达式";
+    }
+    setElErrs(e);
+    if (Object.keys(e).length) return;
     setSaving(true);
     setErr("");
-    try {
-      const payload = {
-        name: form.name.trim(),
-        locator_type: form.locator_type,
-        locator_value: form.locator_value.trim(),
-        description: form.description.trim() || undefined,
-      };
-      if (editEl) {
-        // 编辑时显式传 null，否则清空说明会被 JSON 丢弃、旧值残留
-        await updateElement(activePage, editEl.id, {
-          name: form.name.trim(),
+
+    // 接口类型只存匹配条件（api_match）；提取规则改到用例步骤里配，这里不再存。
+    const apiFields = isApi
+      ? {
+          element_kind: "api",
+          locator_type: form.locator_type,
+          locator_value: "",
+          api_match: { url_pattern: form.api_url_pattern.trim(), method: form.api_method },
+          api_extractors: null,
+        }
+      : {
+          element_kind: "element",
           locator_type: form.locator_type,
           locator_value: form.locator_value.trim(),
+          api_match: null,
+          api_extractors: null,
+        };
+    try {
+      if (editEl) {
+        await updateElement(activePage, editEl.id, {
+          name: form.name.trim(),
           description: form.description.trim() || null,
+          ...apiFields,
         });
       } else {
-        await createElement({ page_id: activePage, ...payload });
+        await createElement({
+          page_id: activePage,
+          name: form.name.trim(),
+          description: form.description.trim() || undefined,
+          ...apiFields,
+        });
       }
       setElModal(false);
       setEditEl(null);
-      setForm({ name: "", locator_type: "xpath", locator_value: "", description: "" });
+      setForm({
+        name: "",
+        element_kind: "element",
+        locator_type: "xpath",
+        locator_value: "",
+        description: "",
+        api_url_pattern: "",
+        api_method: "",
+      });
     } catch (e) {
       setErr(apiErrorMessage(e, (editEl ? "保存失败" : "创建失败")));
     } finally {
@@ -193,21 +250,26 @@ export default function ElementsPage() {
     },
     {
       key: "locator_type",
-      title: "定位方式",
-      width: "12%",
-      render: (r) => (
-        /* 定位方式 = 参数化 tag,indigo(accent)在此正当存活 */
-        <span className="inline-flex rounded border border-border bg-accent/10 px-2 py-0.5 text-small font-medium text-accent">
-          {r.locator_type}
-        </span>
-      ),
+      title: "类型/定位",
+      width: "16%",
+      render: (r) =>
+        r.element_kind === "api" ? (
+          <span className="inline-flex rounded border border-success/30 bg-success/10 px-2 py-0.5 text-small font-medium text-success">
+            接口 {r.api_match?.method || "任意"}
+          </span>
+        ) : (
+          /* 定位方式 = 参数化 tag,indigo(accent)在此正当存活 */
+          <span className="inline-flex rounded border border-border bg-accent/10 px-2 py-0.5 text-small font-medium text-accent">
+            {r.locator_type}
+          </span>
+        ),
     },
     {
       key: "locator_value",
-      title: "定位表达式",
+      title: "定位表达式 / 接口匹配",
       render: (r) => (
         <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-small text-muted-foreground">
-          {r.locator_value}
+          {r.element_kind === "api" ? r.api_match?.url_pattern || "—" : r.locator_value}
         </code>
       ),
     },
@@ -271,9 +333,14 @@ export default function ElementsPage() {
         }
       />
 
+      {projects && projects.length === 0 ? (
+        <NoProjectGuide feature="元素管理" />
+      ) : (
+      <>
       <div className="mb-2 flex items-center gap-3 text-small">
         <span className="text-muted-foreground">项目</span>
         <Select
+          aria-label="选择项目"
           value={String(activeProject ?? "")}
           onChange={(e) => setProjectId(Number(e.target.value))}
         >
@@ -305,7 +372,7 @@ export default function ElementsPage() {
           </Select>
 
           {/* lg+ 树 */}
-          <Card className="hidden overflow-hidden lg:block">
+          <Card className="overflow-hidden">
             <div className="flex items-center gap-2 border-b border-border bg-muted/40 px-4 py-2.5">
               <FolderTree className="h-4 w-4 text-faint-foreground" />
               <span className="text-small font-medium text-foreground">页面</span>
@@ -313,6 +380,10 @@ export default function ElementsPage() {
                 {pages?.length ?? 0}
               </span>
             </div>
+            <BulkToolbar selection={pageBulk} actions={[{ label: "删除页面", danger: true, confirm: "删除所选页面及其所有元素？此操作不可撤销。", run: async (p) => {
+              if (!activeProject) throw new Error("请先选择项目");
+              await deleteElementPage(activeProject, p.id); if (activePage === p.id) setPageId(null);
+            } }]} />
             <div
               role="tree"
               aria-label="页面树"
@@ -376,6 +447,7 @@ export default function ElementsPage() {
                       ])(ev);
                     }}
                   >
+                    <span onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}><BulkCheckbox checked={pageBulk.selected.has(p.id)} onChange={() => pageBulk.toggle(p.id)} label={"选择" + p.name} disabled={pageBulk.busy} /></span>
                     <FileCode2 className="h-4 w-4 shrink-0 text-faint-foreground" />
                     <span className="flex-1 truncate">{p.name}</span>
                     <span className="tnum text-caption text-faint-foreground">{p.element_count}</span>
@@ -398,6 +470,10 @@ export default function ElementsPage() {
 
         {/* 右侧元素列表 */}
         <div>
+          <BulkToolbar selection={bulk} actions={[{ label: "批量删除", danger: true, confirm: "删除所选元素？引用限制由服务端校验。", run: (r) => {
+            if (!activePage) return Promise.reject(new Error("请先选择页面"));
+            return deleteElement(activePage, r.id);
+          } }]} />
           {isLoading ? (
             <div className="py-16 text-center text-body text-muted-foreground">加载中…</div>
           ) : !activePage ? (
@@ -408,6 +484,7 @@ export default function ElementsPage() {
             />
           ) : (
             <Table
+              selection={bulk}
               columns={columns}
               data={filtered}
               onRowContextMenu={(r, ev) =>
@@ -430,6 +507,8 @@ export default function ElementsPage() {
           )}
         </div>
       </div>
+      </>
+      )}
 
       {/* 新建 / 重命名页面弹窗 */}
       <Modal
@@ -452,14 +531,19 @@ export default function ElementsPage() {
             {err}
           </div>
         )}
-        <label className="mb-1.5 block text-small text-muted-foreground">页面名称</label>
-        <Input
-          className="w-full"
-          value={pageName}
-          onChange={(e) => setPageName(e.target.value)}
-          placeholder="如:登录页、商品详情页"
-          autoFocus
-        />
+        <Field label="页面名称" required error={pageNameErr}>
+          <Input
+            className="w-full"
+            value={pageName}
+            error={!!pageNameErr}
+            onChange={(e) => {
+              setPageName(e.target.value);
+              if (pageNameErr) setPageNameErr("");
+            }}
+            placeholder="如:登录页、商品详情页"
+            autoFocus
+          />
+        </Field>
       </Modal>
 
       {/* 新建 / 编辑元素弹窗 */}
@@ -472,7 +556,16 @@ export default function ElementsPage() {
             <Button variant="default" onClick={() => setElModal(false)}>
               取消
             </Button>
-            <Button onClick={handleSaveElement} disabled={saving || !form.name.trim() || !form.locator_value.trim()}>
+            <Button
+              onClick={handleSaveElement}
+              disabled={
+                saving ||
+                !form.name.trim() ||
+                (form.element_kind === "element"
+                  ? !form.locator_value.trim()
+                  : !form.api_url_pattern.trim())
+              }
+            >
               {saving ? "保存中…" : editEl ? "保存" : "创建"}
             </Button>
           </>
@@ -484,15 +577,34 @@ export default function ElementsPage() {
           </div>
         )}
         <div className="space-y-4">
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">元素名称</label>
+          <Field label="元素名称" required error={elErrs.name}>
             <Input
               className="w-full"
               value={form.name}
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              error={!!elErrs.name}
+              onChange={(e) => {
+                setForm({ ...form, name: e.target.value });
+                if (elErrs.name) setElErrs((p) => ({ ...p, name: undefined }));
+              }}
               placeholder="如:用户名输入框"
             />
+          </Field>
+          <div>
+            <label className="mb-1.5 block text-small text-muted-foreground">类型</label>
+            <Select
+              className="w-full"
+              value={form.element_kind}
+              onChange={(e) => {
+                setForm({ ...form, element_kind: e.target.value });
+                setElErrs({});
+              }}
+            >
+              <option value="element">元素（页面定位器）</option>
+              <option value="api">接口（抓取返回数据）</option>
+            </Select>
           </div>
+          {form.element_kind === "element" ? (
+            <>
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">定位方式</label>
             <Select
@@ -509,13 +621,19 @@ export default function ElementsPage() {
           </div>
           <div>
             <div className="mb-1.5 flex items-center justify-between">
-              <label className="block text-small text-muted-foreground">定位表达式</label>
+              <label className="flex items-center gap-1 text-small text-muted-foreground">
+                定位表达式<span className="text-destructive">*</span>
+              </label>
               <BuiltinsButton projectId={activeProject} label="变量/函数" />
             </div>
             <Input
               className="w-full font-mono text-small"
               value={form.locator_value}
-              onChange={(e) => setForm({ ...form, locator_value: e.target.value })}
+              error={!!elErrs.locator_value}
+              onChange={(e) => {
+                setForm({ ...form, locator_value: e.target.value });
+                if (elErrs.locator_value) setElErrs((p) => ({ ...p, locator_value: undefined }));
+              }}
               placeholder={
                 form.locator_type === "xpath"
                   ? '//input[@id="username"]'
@@ -524,6 +642,11 @@ export default function ElementsPage() {
                   : "定位值"
               }
             />
+            {elErrs.locator_value && (
+              <p role="alert" className="mt-1 text-caption text-destructive">
+                {elErrs.locator_value}
+              </p>
+            )}
             <p className="mt-1.5 text-caption text-faint-foreground">
               可以写 <code className="font-mono">{"${字段名}"}</code> 引用项目变量、
               <code className="font-mono">{"${$函数名}"}</code> 调用内置函数，执行时在服务端替换。
@@ -531,6 +654,45 @@ export default function ElementsPage() {
               名字写错时该步骤直接判失败，不会拿字面量去找元素。
             </p>
           </div>
+            </>
+          ) : (
+            <div data-surface="panel" className="space-y-4 rounded-lg border border-border p-4">
+              <p className="text-caption text-faint-foreground">
+                接口类型：执行时抓取页面发出的匹配请求。提取返回字段的规则在用例「抓取接口」步骤里配。
+              </p>
+              <Field label="接口 URL 匹配" required error={elErrs.api_url_pattern}>
+                <Input
+                  className="w-full font-mono text-small"
+                  value={form.api_url_pattern}
+                  error={!!elErrs.api_url_pattern}
+                  onChange={(e) => {
+                    setForm({ ...form, api_url_pattern: e.target.value });
+                    if (elErrs.api_url_pattern)
+                      setElErrs((p) => ({ ...p, api_url_pattern: undefined }));
+                  }}
+                  placeholder="如：**/api/v1/search* 或 /api/v1/search（子串）"
+                />
+              </Field>
+              <div>
+                <label className="mb-1.5 block text-small text-muted-foreground">请求方法</label>
+                <Select
+                  className="w-full"
+                  value={form.api_method}
+                  onChange={(e) => setForm({ ...form, api_method: e.target.value })}
+                >
+                  <option value="">任意方法</option>
+                  <option value="GET">GET</option>
+                  <option value="POST">POST</option>
+                  <option value="PUT">PUT</option>
+                  <option value="DELETE">DELETE</option>
+                  <option value="PATCH">PATCH</option>
+                </Select>
+              </div>
+              <p className="rounded-md border border-border bg-muted/30 px-3 py-2 text-caption text-faint-foreground">
+                这里只配「抓哪个接口」。要抽哪些返回字段，到用例的「抓取接口」步骤里配提取规则。
+              </p>
+            </div>
+          )}
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">说明(可选)</label>
             <Input

@@ -1,19 +1,9 @@
-/** markdown 块解析：与后端 `app/services/skill_export.py` 的 `parse_blocks` 同口径。
+/** markdown 块解析：与后端 app/services/skill_export.py 的 parse_blocks 同口径。
+ * 同一段回复走「对话渲染」与「导出」两条路，判定分歧会让屏上表格导出后变成竖线文本；
+ * 五条正则与 _clean 是从 skill_export.py 逐字符移植的。
  *
- * 为什么必须同口径：同一段回复，一条路走「对话正文渲染」，另一条路走「导出成
- * xlsx/docx/pdf/xmind」。两边对「什么算一张表格」的判断只要有一点分歧，用户就会
- * 看到「屏幕上是表格、导出后变成一行竖线文本」（或反过来），而且无从判断谁对。
- * 所以这里的五条正则与 `_clean` 是从 skill_export.py 逐字符移植的，不是另写一份。
- *
- * 本模块**只负责解析**，不产出任何 HTML/JSX——渲染在 chat 页面里做，
- * 这样解析可以在 node 环境下单测（vitest 配置只收 `src/**\/*.test.ts`）。
- *
- * 与后端的两处有意差异（都不改变判定口径）：
- * 1. 表格块用独立的 `rows` 字段而非把 `text` 重载成二维数组——TS 的可辨识联合
- *    能表达这件事，Python 的 dataclass 不能，没必要把弱类型照抄过来。
- * 2. 每个块带 `start`/`end` 源行号。渲染器要靠它把「非表格部分」按原始行逐字节
- *    还原：正文里的空行、未被识别的 markdown 标记都必须原样保留，
- *    否则普通聊天回复会因为过了一遍 `_clean` 而丢空行、掉 ** 标记。
+ * 本模块只解析、不产出 HTML/JSX（便于 node 环境单测）。与后端两处有意差异（不改判定口径）：
+ * 表格块用独立 rows 字段；每个块带 start/end 源行号，供渲染器按原始行还原非表格部分。
  */
 
 // —— 以下五条正则与 skill_export.py:21-27 逐字符一致，改动必须两边同步 ——
@@ -26,9 +16,7 @@ const ORDERED = /^\s*\d+[.、)]\s+(.+)$/;
 /** 表内与正文共用的清理：去行内代码/加粗/斜体。 */
 const INLINE = /`([^`]*)`|\*\*([^*]+)\*\*|\*([^*]+)\*/g;
 
-/** <br> 的全部写法变体：</br>（模型把 br 当闭合标签）、带属性 <br class="x">、
- *  以及转义形 &lt;br&gt;（cleanInline / parseInline 都先 unescape 再匹配）。
- *  与后端 skill_export._BR_ALL 同口径，改动必须两边同步。 */
+/** <br> 的各种写法变体（</br>、带属性、转义形 &lt;br&gt;）。与后端 skill_export._BR_ALL 同口径。 */
 const BR_VARIANTS = /<\s*(?:br|\/br)\b[^<>]*\/?\s*>?|<\/\s*br\s*>/gi;
 /** 常见 HTML 实体（模型偶尔输出转义后的文本）。 */
 const ENTITY = /&(lt|gt|amp|quot|#39|#x27);/gi;
@@ -68,10 +56,7 @@ export interface TableBlock extends Span {
 export type Block = TextBlock | TableBlock;
 
 /** 去行内标记（`code`、**粗**、*斜*），并把 <br> 还原成真实换行。
- *
- * `<br>` 先于行内标记替换：它承载的是结构（换行），INLINE 处理的只是修饰。
- * 三个捕获组用 `||` 依次兜底，与 Python 的 `g1 or g2 or g3 or ""` 等价——
- * 空的行内代码（``）在两边都落到最后的 ""。
+ * <br> 先于行内标记替换（它承载换行结构）；三个捕获组用 || 依次兜底，与后端等价。
  */
 export function cleanInline(text: string): string {
   return text
@@ -88,10 +73,8 @@ export interface InlineSeg {
   kind?: "code" | "bold" | "italic";
 }
 
-/** 把一行文本拆成带样式的行内片段（富渲染用，替代"剥掉标记"的 cleanInline）。
- *
- * 处理顺序与后端 _clean 同口径：实体还原 → <br> 变体 → \n → 行内标记解析。
- * \n 原样保留在 text 里，渲染层用 whitespace-pre-wrap 呈现换行。
+/** 把一行拆成带样式的行内片段（富渲染用）。
+ * 顺序与后端 _clean 同口径：实体还原 → <br> 变体 → \n → 行内标记；\n 原样留在 text 里。
  */
 export function parseInline(text: string): InlineSeg[] {
   const restored = text
@@ -119,10 +102,7 @@ export function splitLines(md: string): string[] {
 }
 
 /** 把 markdown 切成标题/表格/列表/段落的扁平块序列。
- *
- * 只切模型高频产出的四种结构，其余（代码块、引用）整块按段落兜底。
- * 注意：调用方拿到的 `para` **已经过 `cleanInline`**，行首尾空白与
- * ** 标记都没了——想要原文请用 `start`/`end` 回原始行取。
+ * 只切模型高频产出的四种结构，其余整块按段落兜底。para 已过 cleanInline，想要原文用 start/end 回取。
  */
 export function parseBlocks(md: string): Block[] {
   const blocks: Block[] = [];
@@ -197,10 +177,7 @@ export type Segment =
   | { table: true; rows: string[][] };
 
 /** 把正文切成「原样文本」与「表格」交替的片段。
- *
- * 渲染器只把表格换成 <table>，其余部分按**原始行**拼回去、一个字符不动。
- * 这是「纯文本回退逐像素不变」的实现方式：不去渲染 para/heading/bullet，
- * 就不会因为 cleanInline 掉了 ** 标记、或因为空行不产出块而压掉段间距。
+ * 渲染器只把表格换成 <table>，其余按原始行拼回、一字不动（纯文本回退逐像素不变）。
  */
 export function splitByTable(md: string): Segment[] {
   const lines = splitLines(md);

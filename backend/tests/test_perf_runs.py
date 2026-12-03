@@ -218,6 +218,56 @@ async def test_engine_failure_lands_failed_terminal(maker, no_notify, monkeypatc
             assert row.error, "failed 行必须有原因"
 
 
+async def test_cpu_sampler_start_failure_lands_failed_terminal(maker, no_notify, monkeypatch):
+    monkeypatch.setattr("app.database.async_session_maker", maker)
+
+    def _raise(*_args):
+        raise RuntimeError("thread start failed")
+
+    monkeypatch.setattr(perf_runs, "_start_cpu_sampler", _raise)
+    rid = await _make_running_row(maker)
+    run = perf_runs.start_run(
+        rid, plan_id=1, group_id=1, plan_name="P", group_name="G",
+        exec_targets=[], exec_users=1, exec_duration=1, exec_spawn_rate=1,
+        ssh={"host": "test"},
+    )
+    await asyncio.wait_for(run.task, timeout=5)
+
+    async with maker() as db:
+        row = await db.get(PerfResult, rid)
+        assert row.status == "failed"
+        assert "thread start failed" in row.error
+    assert json.loads(run.frames[-1][5:].strip())["type"] == "failed"
+    assert no_notify[0]["status"] == "failed"
+
+
+async def test_engine_timeout_requests_cooperative_stop(maker, no_notify, monkeypatch):
+    monkeypatch.setattr("app.database.async_session_maker", maker)
+    monkeypatch.setattr(perf_runs, "_engine_timeout", lambda _run: 0.2)
+    started = threading.Event()
+    finished = threading.Event()
+
+    def _blocking_engine(run):
+        started.set()
+        run.stop_requested.wait(2)
+        finished.set()
+        return {"total": 0}
+
+    monkeypatch.setattr(perf_runs, "_run_engine", _blocking_engine)
+    rid = await _make_running_row(maker)
+    run = perf_runs.start_run(
+        rid, plan_id=1, group_id=1, plan_name="P", group_name="G",
+        exec_targets=[], exec_users=1, exec_duration=1, exec_spawn_rate=1,
+    )
+    await asyncio.wait_for(run.task, timeout=5)
+
+    assert started.is_set()
+    assert run.stop_requested.is_set()
+    assert finished.wait(1), "引擎应观察停止标志并退出"
+    assert run.status == "failed"
+    assert no_notify[0]["status"] == "failed"
+
+
 async def test_subscribe_unknown_result_is_idle():
     frames = [f async for f in perf_runs.subscribe(987654321)]
     assert len(frames) == 1

@@ -1,27 +1,15 @@
 """操作审计（§1.12b · PRD `OBS-01`）。
 
-改动前全仓**没有审计表**（36 张表里一张都没有）、没有写入钩子、没有查询接口：
-"谁在什么时候改了权限 / 轮换了 CI token / 登录失败了"在库里查不到。这张表补上它。
+记录"谁改了权限 / 轮换了 CI token / 登录失败"。写入一律经 app/core/audit.py 的
+AuditMiddleware / write_audit（独立会话、脱敏、响亮失败），别在别处直接 db.add(AuditLog(...))。
 
-写入一律经 `app/core/audit.py` 的 `AuditMiddleware` / `write_audit`，
-**不要在别处直接 `db.add(AuditLog(...))`** —— 独立会话、脱敏、响亮失败这三条纪律
-都在那个模块里，绕过去就等于把"审计丢数据没人知道"请回来。
+append-only 流水账，一条操作一行，不更新、不级联删除：
+- actor_id / target_id 不加外键：删用户不该抹掉他做过什么。
+- actor_name 存当时的名字快照，用户改名/删号后仍读得懂。
+- 只有 created_at，没有 updated_at。
 
-## 为什么是 append-only 流水账
-
-一条操作一行，**不更新、不级联删除**。因此：
-
-  - **actor_id / target_id 刻意不加外键**：删掉一个用户不该把"他当初做过什么"
-    一起抹掉 —— 那正是审计要保住的东西（照 `notifications.source_id` 的先例）。
-  - `actor_name` 另存一份**当时的**名字快照：用户改名或删号之后，
-    `actor_id` 还是那个稳定的主键，而 `actor_name` 让这条记录仍读得懂。
-  - 只有 `created_at`，没有 `updated_at`（`TimestampMixin` 那一列在这里永远是噪声）。
-
-## outcome 是派生列
-
-`outcome` 由 `status_code` 推出来（`core/audit.outcome_of`），存下来只是为了
-让"有没有人在越权试探"变成一句 `WHERE outcome = 'denied'`，而不是让运维记住
-401/403 的枚举。派生关系由 `tests/test_audit.py` 钉住，不构成第二份事实来源。
+outcome 是派生列：由 status_code 推出（core/audit.outcome_of），存下来让越权试探变成
+一句 WHERE outcome = 'denied'。派生关系由 tests/test_audit.py 钉住。
 """
 from datetime import datetime
 
@@ -43,8 +31,7 @@ class AuditLog(IDMixin, Base):
     # ── 关联 ────────────────────────────────────────────────────────────────
     # 与 §1.12a 的请求链路对齐：有了它，一条审计能直接 grep 到那次请求的全部日志。
     request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # 执行链路（`exec-<记录 id>`）。HTTP 请求侧通常为空 —— 它在这里的用途是
-    # "把这条审计和它触发的那次执行串起来"，不是给每个请求编一个。
+    # 执行链路（exec-<记录 id>）。HTTP 请求侧通常为空，用于把审计和它触发的执行串起来。
     trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # ── 谁 ──────────────────────────────────────────────────────────────────
@@ -56,12 +43,10 @@ class AuditLog(IDMixin, Base):
     actor_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # ── 做了什么 ────────────────────────────────────────────────────────────
-    # 语义动作（`user.create`）优先；端点没标注时回落到**路由函数名**
-    # （`create_user`），见 core/audit.build_entry。
+    # 语义动作（user.create）优先；端点没标注时回落到路由函数名（见 core/audit.build_entry）。
     action: Mapped[str | None] = mapped_column(String(64), nullable=True)
     target_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # 字符串而非整数：不是所有资源的主键都是 int（录制 id、CI token 名……），
-    # 而且它**没有外键**，不受目标表主键类型约束。
+    # 字符串而非整数：不是所有资源主键都是 int（录制 id、CI token 名），且无外键。
     target_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # ── 从哪来、结果如何 ────────────────────────────────────────────────────

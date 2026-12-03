@@ -4,6 +4,7 @@
 所有引用它的用例在下次执行时自动使用新定位器。
 """
 from fastapi import APIRouter, Depends
+import json
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -99,19 +100,59 @@ async def delete_page(
 
 
 # ==================== 元素 ====================
+class ApiExtractor(BaseModel):
+    name: str
+    jsonpath: str
+
+
+class ApiMatch(BaseModel):
+    url_pattern: str = ""
+    method: str = ""  # 空=任意方法
+
+
 class ElementIn(BaseModel):
     page_id: int
     name: str
+    # 元素种类：element=普通 UI 定位器；api=抓取接口（匹配+提取）
+    element_kind: str = "element"
     locator_type: str = "xpath"  # xpath / css / id / name / text
-    locator_value: str
+    locator_value: str = ""      # api 类型可留空
     description: str | None = None
+    api_match: ApiMatch | None = None
+    api_extractors: list[ApiExtractor] | None = None
 
 
 class ElementUpdate(BaseModel):
     name: str | None = None
+    element_kind: str | None = None
     locator_type: str | None = None
     locator_value: str | None = None
     description: str | None = None
+    api_match: ApiMatch | None = None
+    api_extractors: list[ApiExtractor] | None = None
+
+def _parse_json(raw: str | None, fallback):
+    if not raw:
+        return fallback
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return fallback
+
+
+def _element_out(e: Element) -> dict:
+    """统一的元素序列化：接口类型把 api_match/api_extractors 解析成结构返回。"""
+    return {
+        "id": e.id,
+        "page_id": e.page_id,
+        "name": e.name,
+        "element_kind": getattr(e, "element_kind", "element") or "element",
+        "locator_type": e.locator_type,
+        "locator_value": e.locator_value,
+        "description": e.description,
+        "api_match": _parse_json(getattr(e, "api_match", None), None),
+        "api_extractors": _parse_json(getattr(e, "api_extractors", None), []),
+    }
 
 
 @router.get("")
@@ -128,18 +169,9 @@ async def list_elements(
     return {
         "code": 200,
         "message": "success",
-        "data": [
-            {
-                "id": e.id,
-                "page_id": e.page_id,
-                "name": e.name,
-                "locator_type": e.locator_type,
-                "locator_value": e.locator_value,
-                "description": e.description,
-            }
-            for e in result.scalars().all()
-        ],
+        "data": [_element_out(e) for e in result.scalars().all()],
     }
+
 
 
 @router.post("")
@@ -152,7 +184,13 @@ async def create_element(
     page = await db.get(ElementPage, data.page_id)
     if not page:
         raise NotFoundError("页面不存在")
-    e = Element(**data.model_dump())
+    payload = data.model_dump()
+    # api_match / api_extractors 以 JSON 文本落库（模型里是 Text 列）
+    payload["api_match"] = json.dumps(payload["api_match"], ensure_ascii=False) if payload.get("api_match") else None
+    payload["api_extractors"] = (
+        json.dumps(payload["api_extractors"], ensure_ascii=False) if payload.get("api_extractors") else None
+    )
+    e = Element(**payload)
     db.add(e)
     await db.flush()
     await db.refresh(e)
@@ -170,8 +208,12 @@ async def update_element(
     e = await db.get(Element, element_id)
     if not e:
         raise NotFoundError("元素不存在")
-    for k, v in data.model_dump(exclude_unset=True).items():
-        setattr(e, k, v)
+    changes = data.model_dump(exclude_unset=True)
+    for k, v in changes.items():
+        if k in ("api_match", "api_extractors"):
+            setattr(e, k, json.dumps(v, ensure_ascii=False) if v else None)
+        else:
+            setattr(e, k, v)
     await db.flush()
     await db.refresh(e)
     return {

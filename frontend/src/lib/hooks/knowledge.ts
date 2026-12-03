@@ -1,7 +1,7 @@
 // 从 lib/hooks.ts 拆分（2026-09-06）：知识库。
 import { mutate } from "swr";
-import api from "../api";
-import { useApi } from "../swr";
+import api, { getAccessToken } from "../api";
+import { useApi, usePagedApi, invalidatePaged } from "../swr";
 
 // ==================== 知识库 ====================
 /** 索引健康度：切片的向量来源分布 + 是否需要重新向量化（后端 summarize_index 的投影）。 */
@@ -34,12 +34,38 @@ export interface KnowledgeBaseItem {
   index: KBIndexHealth;
 }
 
+export type KBDocType = "md" | "docx" | "xlsx" | "text" | "pdf";
+export type KBIndexStatus = "fresh" | "stale" | "failed";
+
 export interface KBDocumentItem {
   id: number;
   filename: string;
   status: string;
+  ingest_error: string | null;
   chunk_count: number;
+  /** 文档类型：决定前端用哪个编辑器 / 图标。老文档回填为 md/text。 */
+  doc_type: KBDocType;
+  /** 编辑器内核：tiptap（md/docx）/ univer（xlsx）/ null（老纯文本只读）。 */
+  editor_kind: string | null;
+  /** 索引新鲜度：stale/failed 必须在列表显式可见，不能假装「已就绪」。 */
+  index_status: KBIndexStatus | null;
+  /** 来源：upload（上传）/ created（在线新建）。 */
+  source: string | null;
   created_at: string | null;
+}
+
+/** 在线编辑读到的结构化正文（content_json 真相源）。 */
+export interface KBDocumentAuthoring {
+  id: number;
+  kb_id: number;
+  filename: string;
+  doc_type: KBDocType;
+  editor_kind: string | null;
+  content_json: unknown;
+  content_version: number;
+  index_status: KBIndexStatus | null;
+  status: string;
+  chunk_count: number;
 }
 
 export interface KBDocumentContent {
@@ -123,7 +149,7 @@ export async function revectorizeKnowledgeBase(id: number) {
     };
   };
   await mutate("/knowledge/bases");
-  await mutate(`/knowledge/bases/${id}/documents`);
+  await invalidatePaged(`/knowledge/bases/${id}/documents`);
   return res.data;
 }
 
@@ -132,43 +158,172 @@ export async function deleteKnowledgeBase(id: number) {
   await mutate("/knowledge/bases");
 }
 
-export function useKBDocuments(kbId: number | null) {
-  return useApi<KBDocumentItem[]>(
-    kbId ? `/knowledge/bases/${kbId}/documents` : null
+export function useKBDocuments(kbId: number | null, page: number, pageSize: number) {
+  return usePagedApi<KBDocumentItem>(
+    kbId ? `/knowledge/bases/${kbId}/documents` : null,
+    page,
+    pageSize,
+    undefined,
+    { keepPreviousData: false, refreshInterval: 5000 }
   );
 }
 
 export async function uploadKBDocument(kbId: number, file: File) {
   const form = new FormData();
   form.append("file", file);
-  // 返回值不能丢：后端 `extract_text` 在 pypdf/python-docx 没装时**降级为 UTF-8 直读**，
-  // 并把这件事写进 `notes`（`parser` 同时为 null）。以前这里 `await api.post(...)` 不接
-  // 返回值，那句唯一的「这份文档可能是乱码」就停在 HTTP 响应里没人看——文档行照样显示
-  // 绿色「已向量化」，检索出来的却是二进制噪声。
-  //
-  // 只解一层：`api` 的响应拦截器已经 `return response.data`，所以这里拿到的就是信封
-  // `{code, message, data}`，再写 `res.data.data` 会永远是 undefined——类型断言会把这个
-  // 多余的一跳藏起来（tsc 照样过），只有真跑一遍界面才看得见提示条不出来。
   const res = (await api.post(`/knowledge/bases/${kbId}/documents`, form, {
     headers: { "Content-Type": "multipart/form-data" },
-  })) as {
+    timeout: 0,
+  })) as { code: number; data: { id: number; status: "pending" } };
+  await invalidatePaged(`/knowledge/bases/${kbId}/documents`);
+  await mutate("/knowledge/bases");
+  return res.data;
+}
+
+/** 上传 .docx 并后端解析成可在线编辑的结构化文档。返回含 notes（丢失的高级排版）。 */
+export async function importDocxDocument(kbId: number, file: File) {
+  const form = new FormData();
+  form.append("file", file);
+  const res = (await api.post(
+    `/knowledge/bases/${kbId}/documents/import-docx`,
+    form,
+    { headers: { "Content-Type": "multipart/form-data" } }
+  )) as {
     code: number;
-    data?: {
-      id?: number;
-      chunk_count?: number;
-      parser?: string | null;
+    data: {
+      id: number;
+      kb_id: number;
+      filename: string;
+      doc_type: KBDocType;
+      editor_kind: string | null;
+      content_version: number;
+      index_status: KBIndexStatus | null;
+      chunk_count?: number | null;
       notes?: string | null;
-      provider?: string;
+      index_note?: string | null;
     };
   };
-  await mutate(`/knowledge/bases/${kbId}/documents`);
+  await invalidatePaged(`/knowledge/bases/${kbId}/documents`);
   await mutate("/knowledge/bases");
-  return res.data ?? {};
+  return res.data;
 }
+
+/** 导出文档为 .docx（content_json → Word，可继续编辑）并触发浏览器下载。 */
+export async function exportKBDocumentDocx(docId: number, filename?: string) {
+  // 走原生 fetch 而非 api 实例：拦截器会把响应解包成 data，拿不到二进制 blob。
+  const resp = await fetch(
+    `/api/v1/knowledge/documents/${docId}/export?format=docx`,
+    {
+      credentials: "include",
+      headers: { Authorization: `Bearer ${getAccessToken() ?? ""}` },
+    }
+  );
+  if (!resp.ok) {
+    let msg = `导出失败（${resp.status}）`;
+    try {
+      const body = await resp.json();
+      if (body?.message) msg = body.message;
+    } catch {
+      /* 响应不是 JSON，保留默认文案 */
+    }
+    throw new Error(msg);
+  }
+  const blob = await resp.blob();
+  // 文件名优先用响应头的 filename*（后端 RFC 5987 编码），回落传入名
+  let name = filename || "document.docx";
+  const disp = resp.headers.get("Content-Disposition") || "";
+  const m = disp.match(/filename\*=UTF-8''([^;]+)/i);
+  if (m) {
+    try {
+      name = decodeURIComponent(m[1]);
+    } catch {
+      /* 保留回落名 */
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+/** 导入 .xlsx：后端 openpyxl 解析成可编辑表格（content_json）并立即切片。 */
+export async function importXlsxDocument(kbId: number, file: File) {
+  const form = new FormData();
+  form.append("file", file);
+  const res = (await api.post(
+    `/knowledge/bases/${kbId}/documents/import-xlsx`,
+    form,
+    { headers: { "Content-Type": "multipart/form-data" } }
+  )) as {
+    code: number;
+    data: {
+      id: number;
+      kb_id: number;
+      filename: string;
+      doc_type: KBDocType;
+      editor_kind: string | null;
+      content_version: number;
+      index_status: KBIndexStatus | null;
+      chunk_count?: number | null;
+      notes?: string | null;
+      index_note?: string | null;
+    };
+  };
+  await invalidatePaged(`/knowledge/bases/${kbId}/documents`);
+  await mutate("/knowledge/bases");
+  return res.data;
+}
+
+/** 导出文档为 .xlsx（content_json → Excel）并触发浏览器下载。 */
+export async function exportKBDocumentXlsx(docId: number, filename?: string) {
+  // 走原生 fetch：拦截器会把响应解包成 data，拿不到二进制 blob。
+  const resp = await fetch(
+    `/api/v1/knowledge/documents/${docId}/export?format=xlsx`,
+    {
+      credentials: "include",
+      headers: { Authorization: `Bearer ${getAccessToken() ?? ""}` },
+    }
+  );
+  if (!resp.ok) {
+    let msg = `导出失败（${resp.status}）`;
+    try {
+      const body = await resp.json();
+      if (body?.message) msg = body.message;
+    } catch {
+      /* 响应不是 JSON，保留默认文案 */
+    }
+    throw new Error(msg);
+  }
+  const blob = await resp.blob();
+  let name = filename || "document.xlsx";
+  const disp = resp.headers.get("Content-Disposition") || "";
+  const m = disp.match(/filename\*=UTF-8''([^;]+)/i);
+  if (m) {
+    try {
+      name = decodeURIComponent(m[1]);
+    } catch {
+      /* 保留回落名 */
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+
 
 export async function deleteKBDocument(kbId: number, docId: number) {
   await api.delete(`/knowledge/documents/${docId}`);
-  await mutate(`/knowledge/bases/${kbId}/documents`);
+  await invalidatePaged(`/knowledge/bases/${kbId}/documents`);
   await mutate("/knowledge/bases");
 }
 
@@ -200,7 +355,7 @@ export async function updateKBDocument(
       index?: KBIndexHealth | null;
     };
   };
-  await mutate(`/knowledge/bases/${kbId}/documents`);
+  await invalidatePaged(`/knowledge/bases/${kbId}/documents`);
   await mutate("/knowledge/bases");
   return res.data;
 }
@@ -220,5 +375,77 @@ export async function searchKnowledgeBase(
   })) as { code: number; data: KBSearchHit[]; meta?: KBSearchMeta };
   // 连 meta 一起回：只看 hits 的话，"索引半迁移导致少命中"和"库里真没这内容"长得一样
   return { hits: res.data, meta: res.meta };
+}
+
+
+// ==================== 在线创作与编辑 ====================
+/** 新建空文档（md/docx/xlsx），返回 id 后前端打开对应编辑器。 */
+export async function createKBDocument(
+  kbId: number,
+  docType: "md" | "docx" | "xlsx",
+  title?: string
+) {
+  const res = (await api.post(`/knowledge/bases/${kbId}/documents/new`, {
+    doc_type: docType,
+    title: title ?? "",
+  })) as {
+    code: number;
+    data: {
+      id: number;
+      kb_id: number;
+      filename: string;
+      doc_type: KBDocType;
+      editor_kind: string | null;
+      content_version: number;
+      index_status: KBIndexStatus | null;
+    };
+  };
+  await invalidatePaged(`/knowledge/bases/${kbId}/documents`);
+  await mutate("/knowledge/bases");
+  return res.data;
+}
+
+/** 读结构化正文（编辑器用）。走 content_json 真相源，不走纯文本拼接。 */
+export async function getKBDocumentContent(docId: number) {
+  const res = (await api.get(`/knowledge/documents/${docId}/content`)) as {
+    code: number;
+    data: KBDocumentAuthoring;
+  };
+  return res.data;
+}
+
+/** 保存结构化正文（乐观锁）。base_version 不匹配 → 后端 409，调用方须提示刷新。 */
+export async function saveKBDocumentContent(
+  docId: number,
+  contentJson: unknown,
+  baseVersion: number
+) {
+  const res = (await api.patch(`/knowledge/documents/${docId}/content`, {
+    content_json: contentJson,
+    base_version: baseVersion,
+  })) as {
+    code: number;
+    data: { id: number; content_version: number; index_status: KBIndexStatus };
+  };
+  return res.data;
+}
+
+/** 从 content_json 重新切片 + 向量化（幂等）。保存后让索引跟上。 */
+export async function reindexKBDocument(kbId: number, docId: number) {
+  const res = (await api.post(`/knowledge/documents/${docId}/reindex`, {})) as {
+    code: number;
+    data: {
+      id: number;
+      kb_id: number;
+      chunk_count: number;
+      index_status: KBIndexStatus;
+      provider?: string;
+      dim?: number | null;
+      index?: KBIndexHealth | null;
+    };
+  };
+  await invalidatePaged(`/knowledge/bases/${kbId}/documents`);
+  await mutate("/knowledge/bases");
+  return res.data;
 }
 

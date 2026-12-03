@@ -75,6 +75,24 @@ uploads/
 *.db-wal
 backend/.backup/
 
+# ==== 防再膨胀兜底（2026-10-09 体积排查补）====
+# 说明：backend/uploads/ 整体已被上面 uploads/ 忽略，下面这些 skills 条目是**自文档化**
+# 的意图记录 + 对"uploads 改为部分跟踪"这一未来变动的护栏，并非当前唯一防线。
+# *.db.bak_ 带下划线时间戳的变体同样被 *.db.bak* 覆盖；2026-10 已实测清理过一份 1.4M。
+# backend/.backup/ 之上再兜底任何 *-before-purge / *.backupN 命名的库快照目录。
+backend/*.backup*/
+# skills 导入重试时的回滚副本（fund-guy-skill.backup 339M 事件来源，2026-10 实测堆积）：
+# market.py 每次重试导入会把上一份整体挪成 .backup，巨型技能（含 .prism-packages）会翻倍占盘。
+backend/uploads/skills/*.backup/
+backend/uploads/skills/*.backup[0-9]*/
+# 技能执行时 pip install --target 装进技能目录的依赖副本（fund-guy-skill 201M），
+# 由 skill_runtime.py 按 requirements.txt 哈希自动重建，属可再生缓存。
+backend/uploads/skills/*/.prism-packages/
+# 技能运行期刮出的中间缓存目录（fund-guy-skill 14M）
+backend/uploads/skills/*/.cache/
+# UI 用例执行过程的取证截图（2026-10 清出 174 张 4.5M），可随时再生。
+backend/uploads/ui-screenshots/
+
 # ==== 报告与截图产物 ====
 # 仓库根这份此前没有规则（只盖了 backend/reports_output/）
 reports_output/
@@ -129,3 +147,4 @@ docs/
 # ==== 与本项目无关的本机文件（如需共享请删掉对应行）====
 update-claude.bat
 新建文本文档*.js
+ai/

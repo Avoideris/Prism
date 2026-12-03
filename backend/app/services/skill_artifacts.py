@@ -1,10 +1,7 @@
 """Skills 产物落库的单一入口。
 
-此前"产物文件 + SkillArtifact 行"在 4 处各写一份（chat 的模型围栏产物、产物库
-上传、技能执行的文件拷贝、回复导出的字节写入）——随机前缀、目录、mimetype 推断
-各有口径。这里收成两个入口：字节数据走 save_artifact_data，已有文件走
-copy_into_artifacts。**调用方负责先把文件名清毒**（safe_filename / _safe_component），
-本模块只负责落盘命名（art_{8位随机}_{名}）与建行。
+把此前散在 4 处的"产物文件 + SkillArtifact 行"收成两个入口：字节数据走 save_artifact_data，
+已有文件走 copy_into_artifacts。调用方负责先清毒文件名，本模块只负责落盘命名（art_{8位随机}_{名}）与建行。
 """
 from __future__ import annotations
 

@@ -13,6 +13,7 @@ const RECORDER_ACTIONS = [
   "dblclick",
   "fill",
   "hover",
+  "scroll",
   "press",
   "set_checked",
   "select_option",

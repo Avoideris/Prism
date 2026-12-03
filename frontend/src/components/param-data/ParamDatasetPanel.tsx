@@ -1,5 +1,6 @@
 "use client";
 
+import { useBulkSelection, BulkToolbar, BulkCheckbox } from "@/components/ui/BulkActions";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Database, Download, Loader2, Plus, Save, Table2, Trash2, Upload } from "lucide-react";
 import {
@@ -106,6 +107,9 @@ export function ParamDatasetPanel({ projectId }: { projectId: number | null }) {
   const [draft, setDraft] = useState<ParamDataset | null>(null);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const mutationLock = useRef(false);
+  const viewRef = useRef({ projectId, selectedId });
+  viewRef.current = { projectId, selectedId };
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
   // 新建
@@ -148,24 +152,37 @@ export function ParamDatasetPanel({ projectId }: { projectId: number | null }) {
   // 详情到手时初始化草稿。只在「换了数据集」时覆盖——SWR 后台 revalidate
   // 不该把用户正在编辑的行冲掉。
   useEffect(() => {
-    if (detail && detail.id !== draft?.id) {
+    if (detail && detail.id === selectedId && detail.project_id === projectId && detail.id !== draft?.id) {
       setDraft(structuredClone(detail));
       setDirty(false);
       setSqlPreview(null);
       setMessage(null);
     }
-  }, [detail, draft?.id]);
+  }, [detail, draft?.id, selectedId, projectId]);
 
   const errors = useMemo(() => (draft ? columnErrors(draft.columns) : []), [draft]);
   const isSql = (draft?.source ?? "manual") === "sql";
 
+  const bulk = useBulkSelection(datasets ?? [], `param-datasets:${projectId}`);
+  // Stable backend/temporary ids, never indexes: deleting a row must not retarget selection.
+  const selectableRows = isSql ? [] : (draft?.rows ?? []).filter((row): row is ParamRow & { id: number } => row.id !== null);
+  const rowBulk = useBulkSelection(selectableRows, `param-rows:${projectId}:${selectedId}:${isSql}`);
+  const editorLocked = saving || creating || bulk.busy || rowBulk.busy;
+  async function changeBulkRow(row: ParamRow & { id: number }, changes: Partial<ParamRow> | null) {
+    if (mutationLock.current || bulk.busy) throw new Error("正在保存或删除数据集，请稍后重试");
+    setDraft((current) => current ? { ...current, rows: changes === null ? current.rows.filter((r) => r.id !== row.id) : current.rows.map((r) => r.id === row.id ? { ...r, ...changes } : r) } : current);
+    setDirty(true); setMessage(null);
+  }
+
   function patch(p: Partial<ParamDataset>) {
+    if (mutationLock.current || bulk.busy || rowBulk.busy) return;
     setDraft((d) => (d ? { ...d, ...p } : d));
     setDirty(true);
     setMessage(null);
   }
 
   function selectDataset(id: number) {
+    if (mutationLock.current || bulk.busy || rowBulk.busy) return;
     if (dirty && !confirm("当前数据集有未保存的修改，确认切换？")) return;
     setSelectedId(id);
     setDraft(null);
@@ -222,7 +239,8 @@ export function ParamDatasetPanel({ projectId }: { projectId: number | null }) {
   }
 
   async function handleSave() {
-    if (!draft || errors.length > 0) return;
+    if (!draft || errors.length > 0 || mutationLock.current || bulk.busy || rowBulk.busy) return;
+    mutationLock.current = true;
     setSaving(true);
     setMessage(null);
     try {
@@ -240,18 +258,21 @@ export function ParamDatasetPanel({ projectId }: { projectId: number | null }) {
         },
         projectId ?? undefined
       );
+      if (viewRef.current.projectId !== projectId || viewRef.current.selectedId !== draft.id) return;
       setDraft(structuredClone(saved));
       setDirty(false);
       setMessage({ ok: true, text: `已保存，共 ${saved.rows.length} 行` });
     } catch (e) {
       setMessage({ ok: false, text: apiErrorMessage(e, "保存失败") });
     } finally {
+      mutationLock.current = false;
       setSaving(false);
     }
   }
 
   async function handleCreate() {
-    if (!projectId || !createName.trim()) return;
+    if (!projectId || !createName.trim() || mutationLock.current || bulk.busy || rowBulk.busy) return;
+    mutationLock.current = true;
     setCreating(true);
     try {
       const created = await createParamDataset({
@@ -259,6 +280,7 @@ export function ParamDatasetPanel({ projectId }: { projectId: number | null }) {
         name: createName.trim(),
         columns: [{ name: "col1", description: "" }],
       });
+      if (viewRef.current.projectId !== projectId) return;
       setCreateOpen(false);
       setCreateName("");
       setSelectedId(created.id);
@@ -267,19 +289,25 @@ export function ParamDatasetPanel({ projectId }: { projectId: number | null }) {
     } catch (e) {
       setMessage({ ok: false, text: apiErrorMessage(e, "新建失败") });
     } finally {
+      mutationLock.current = false;
       setCreating(false);
     }
   }
 
+  async function deleteBulkDataset(d: { id: number }) {
+    if (mutationLock.current || rowBulk.busy) throw new Error("正在保存或编辑行，请稍后删除");
+    mutationLock.current = true;
+    try {
+      await deleteParamDataset(d.id, projectId ?? undefined);
+      if (viewRef.current.projectId === projectId && viewRef.current.selectedId === d.id) { setSelectedId(null); setDraft(null); setDirty(false); }
+    } finally { mutationLock.current = false; }
+  }
+
   async function handleDelete(id: number, name: string) {
+    if (mutationLock.current || bulk.busy || rowBulk.busy) return;
     if (!confirm(`确认删除数据集「${name}」？`)) return;
     try {
-      await deleteParamDataset(id, projectId ?? undefined);
-      if (id === selectedId) {
-        setSelectedId(null);
-        setDraft(null);
-        setDirty(false);
-      }
+      await deleteBulkDataset({ id });
     } catch (e) {
       // 被用例绑定时后端回 409 并列出用例名，原样透出比"删除失败"有用
       setMessage({ ok: false, text: apiErrorMessage(e, "删除失败") });
@@ -349,7 +377,7 @@ export function ParamDatasetPanel({ projectId }: { projectId: number | null }) {
   }
 
   return (
-    <div className="flex flex-col gap-4 lg:flex-row">
+    <fieldset disabled={editorLocked} className="flex min-w-0 flex-col gap-4 border-0 p-0 lg:flex-row">
       {/* 左：数据集列表 */}
       <Card className="w-full shrink-0 p-3 lg:w-64">
         <div className="mb-2 flex items-center justify-between">
@@ -360,6 +388,9 @@ export function ParamDatasetPanel({ projectId }: { projectId: number | null }) {
           </Button>
         </div>
 
+        <BulkToolbar selection={bulk} actions={[
+          { label: "批量删除数据集", danger: true, confirm: (rows) => `删除所选 ${rows.length} 个数据集？${dirty && rows.some((d) => d.id === selectedId) ? "当前数据集未保存的修改也将丢失。" : ""}被用例引用的数据集会保留并显示失败原因。`, eligible: () => !saving && !rowBulk.busy && !creating, run: deleteBulkDataset },
+        ]} />
         {isLoading ? (
           <p className="py-6 text-center text-small text-muted-foreground">加载中…</p>
         ) : !datasets || datasets.length === 0 ? (
@@ -377,6 +408,7 @@ export function ParamDatasetPanel({ projectId }: { projectId: number | null }) {
                     : "flex items-center justify-between gap-1 rounded-md border border-transparent px-2 py-1.5 hover:bg-muted/50"
                 }
               >
+                <BulkCheckbox checked={bulk.selected.has(d.id)} onChange={() => bulk.toggle(d.id)} label={"选择" + d.name} disabled={bulk.busy} />
                 <button
                   type="button"
                   onClick={() => selectDataset(d.id)}
@@ -435,7 +467,7 @@ export function ParamDatasetPanel({ projectId }: { projectId: number | null }) {
                   placeholder="描述（可选）"
                 />
                 {dirty && <span className="text-small text-warning">未保存</span>}
-                <Button variant="primary" onClick={handleSave} disabled={saving || errors.length > 0}>
+                <Button variant="primary" onClick={handleSave} disabled={editorLocked || errors.length > 0}>
                   {saving ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
                   ) : (
@@ -650,10 +682,19 @@ export function ParamDatasetPanel({ projectId }: { projectId: number | null }) {
                   </div>
                 </div>
 
+                <p className="text-caption text-muted-foreground">批量行操作仅修改草稿，点击保存后生效。</p>
+                <BulkToolbar selection={rowBulk} actions={[
+                  { label: "批量启用行", run: (row) => changeBulkRow(row, { enabled: true }) },
+                  { label: "批量停用行", run: (row) => changeBulkRow(row, { enabled: false }) },
+                  { label: "批量预期失败", run: (row) => changeBulkRow(row, { expect_fail: true }) },
+                  { label: "批量取消预期失败", run: (row) => changeBulkRow(row, { expect_fail: false }) },
+                  { label: "批量删除行", danger: true, confirm: "从当前草稿删除所选行？保存后生效。", run: (row) => changeBulkRow(row, null) },
+                ]} />
                 <div className="scrollbar-hover overflow-x-auto rounded-lg border border-border">
                   <table className="w-full text-small">
                     <thead>
                       <tr className="border-b border-border bg-muted/60 text-left">
+                        <th className="w-10 px-2 py-2">选择</th>
                         <th className="w-10 px-2 py-2 text-center">#</th>
                         {draft.columns.map((c) => (
                           <th key={c.name} className="px-2 py-2 font-mono font-medium">
@@ -677,7 +718,7 @@ export function ParamDatasetPanel({ projectId }: { projectId: number | null }) {
                       {draft.rows.length === 0 ? (
                         <tr>
                           <td
-                            colSpan={draft.columns.length + 5}
+                            colSpan={draft.columns.length + 6}
                             className="px-3 py-10 text-center text-muted-foreground"
                           >
                             还没有数据行，点下方「加一行」或导入 CSV / JSON
@@ -686,6 +727,7 @@ export function ParamDatasetPanel({ projectId }: { projectId: number | null }) {
                       ) : (
                         draft.rows.map((row, i) => (
                           <tr key={row.id ?? i} className="border-b border-border last:border-0">
+                            <td className="px-2 py-1.5"><BulkCheckbox checked={row.id !== null && rowBulk.selected.has(row.id)} onChange={() => { if (row.id !== null) rowBulk.toggle(row.id); }} label={`选择第 ${i + 1} 行`} disabled={rowBulk.busy || row.id === null} /></td>
                             <td className="px-2 py-1.5 text-center text-caption text-faint-foreground">
                               {i + 1}
                             </td>
@@ -921,6 +963,6 @@ export function ParamDatasetPanel({ projectId }: { projectId: number | null }) {
           )}
         </div>
       </Modal>
-    </div>
+    </fieldset>
   );
 }

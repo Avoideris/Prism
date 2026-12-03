@@ -1,24 +1,14 @@
-"""平台原生 HTML 报告（§3.14 · B3）：XTestRunner 风格、自包含、**可事后生成**。
+"""平台原生 HTML 报告（§3.14 · B3）：XTestRunner 风格、自包含、可事后生成。
 
-与另外两支报告的分工：
-- ``services/html_report`` 里的 pytest-xhtml 是**执行期**插件，报告只能在 pytest 跑的
-  时候写出来，事后拿 `record.logs` 补不出来（这正是用户报的「pytest-xhtml 需要改造」）；
-- ``services/allure`` 那支要 Java+CLI 才生成官方 HTML；
-- **这一支**只吃 `record.logs`（一串用例结果 dict），任何时候都能重画一份，于是
-  「执行时没留下报告」不再是死路——报告管理页点一下就有。观感照搬 XTestRunner
-  （虫师/fnng 的那套 unittest 报告）：顶部环形图 + 通过率、状态筛选、逐用例可展开卡片。
+与另外两支报告的分工：pytest-xhtml 是执行期插件、事后补不出来；allure 要 Java+CLI；
+本支只吃 `record.logs`，任何时候都能重画一份。观感照搬 XTestRunner（环形图 + 状态筛选 + 可展开卡片）。
 
-**为什么与兜底页共用这套外壳**：`html_report.build_fallback_report`（并发/降级路径的
-自绘兜底页）此前自己画一套 `.case`/`.meta`，与这支必然越描越远——一边有环形图筛选、
-一边还是光板列表。所以把整页外壳收到这里的 `render_report_document`，两个入口只差一条
-横幅：兜底页带「非 pytest-xhtml」自报家门（§3.14 硬约束，见那边的门禁），本支不带
-（它本就明写是 Prism 平台报告，不冒充谁）。逐用例明细继续复用
-`report_detail.render_case_detail(mode="builtin")`，与真 pytest 报告同一个渲染器。
+与兜底页共用这套外壳：整页外壳收在 `render_report_document`，两个入口只差一条横幅
+（兜底页带「非 pytest-xhtml」自报家门，本支不带）。逐用例明细复用
+`report_detail.render_case_detail(mode="builtin")`，与真 pytest 报告同一渲染器。
 
-**为什么不塞截图查看器**：`shot_viewer_snippet()` 解决的是 pytest-xhtml 单文件报告把
-截图内联成 `data:` URI、`window.open(data:)` 被浏览器拦的问题。本支的截图走
-`mode="builtin"` = `/uploads/...` 真 URL，`<a target=_blank>` 直接就能开，那段查看器
-在这里一次都不会触发——塞进来就是死代码，所以不塞（与兜底页历来的做法一致）。
+不塞截图查看器：本支截图走 builtin = `/uploads/...` 真 URL，`<a target=_blank>` 直接能开，
+那段查看器在这里不会触发（塞进来是死代码）。
 """
 from __future__ import annotations
 
@@ -27,18 +17,17 @@ import os
 from html import escape
 from typing import Any
 
-# 只从 html_report 取路径/挂载常量（单源，别在这里另抄一份 HTML_ROOT/HTML_MOUNT，
-# 否则哪天挪目录两处不同步）。html_report 反过来用本模块的 render_report_document 时
-# 走的是**函数内惰性 import**，不在模块顶层，故无循环依赖。
+# 只从 html_report 取路径/挂载常量（单源）；html_report 反向用本模块时走函数内惰性 import，无循环依赖。
 from app.services.html_report import HTML_MOUNT, report_dir
 from app.services.report_detail import (
     DETAIL_CSS,
+    MAX_REPORT_IMAGE_BYTES,
     render_case_detail,
     render_session_fixtures,
+    resolve_screenshots,
 )
 
-# 原生报告文件名。与 pytest-xhtml 的 report.html 同住 record-{id}/ 目录、不同名，
-# 因此可以并存；`html_report.purge_report` 删的是整个目录，本文件跟着一起清。
+# 与 pytest-xhtml 的 report.html 同住 record-{id}/、不同名可并存；purge_report 删整个目录时一起清。
 NATIVE_FILENAME = "native.html"
 
 _BADGES = {"passed": "通过", "failed": "失败", "error": "错误", "skipped": "跳过"}
@@ -78,12 +67,9 @@ def native_report_url(record_id: int) -> str:
 
 
 def purge_native_report(record_id: int) -> None:
-    """删**单条平台原生 HTML 报告行**时，只删 native.html 这一个文件。
+    """删单条平台原生 HTML 报告行时，只删 native.html 这一个文件。
 
-    绝不动同目录的 report.html（执行期 pytest-xhtml/兜底产物，归执行记录、由
-    `html_report.purge_report` 在删记录时整目录清）。删记录走的是整目录 rmtree，
-    连 native.html 一起带走；这里只服务「执行记录还在、单删一条原生报告行」的场景，
-    故按文件粒度删。文件不在（早被删/从没生成）不算错——`os.remove` 的 OSError 咽掉。
+    绝不动同目录的 report.html（归执行记录，删记录时整目录 rmtree）。文件不在不算错。
     """
     try:
         os.remove(native_report_path(record_id))
@@ -165,7 +151,7 @@ def _meta_line(meta: dict[str, Any] | None) -> str:
     return f"<div class='rpt-meta'>{''.join(bits)}</div>" if bits else ""
 
 
-def _case_card(res: dict[str, Any], index: int) -> str:
+def _case_card(res: dict[str, Any], index: int, shots: list[dict[str, Any]]) -> str:
     """一条用例一张可展开卡片。失败/错误默认展开（失败时第一眼要看的东西）。"""
     status = str(res.get("status") or "unknown")
     badge = _BADGES.get(status, status)
@@ -173,8 +159,8 @@ def _case_card(res: dict[str, Any], index: int) -> str:
     dur = int(res.get("duration_ms") or 0)
     open_ = " open" if status in ("failed", "error") else ""
     badge_cls = f"rpt-{status}" if status in _BADGES else ""
-    # mode="builtin"：截图直接用 /uploads URL；with_style=False：整页只带一份 DETAIL_CSS
-    detail = render_case_detail(res, mode="builtin", with_style=False)
+    # mode="builtin"：截图以内嵌数据URI显示；with_style=False：整页只带一份 DETAIL_CSS
+    detail = render_case_detail(res, mode="builtin", shots=shots, with_style=False)
     return (
         f"<details class='rpt-case' data-status='{escape(status)}'{open_}>"
         f"<summary class='rpt-case-head'>"
@@ -206,11 +192,14 @@ def render_report_document(
     counts = {"passed": 0, "failed": 0, "error": 0, "skipped": 0}
     cards: list[str] = []
     valid = [r for r in results if isinstance(r, dict)]
+    image_budget = MAX_REPORT_IMAGE_BYTES
     for idx, res in enumerate(valid, start=1):
         status = str(res.get("status") or "unknown")
         if status in counts:
             counts[status] += 1
-        cards.append(_case_card(res, idx))
+        shots = resolve_screenshots(res, budget_bytes=image_budget)
+        image_budget -= sum(int(shot.get("size_bytes") or 0) for shot in shots)
+        cards.append(_case_card(res, idx, shots))
 
     total = len(valid)
     rate = round(counts["passed"] * 100 / total) if total else 0

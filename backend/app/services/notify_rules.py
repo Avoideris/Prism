@@ -1,26 +1,16 @@
-"""通知规则与文案：**什么时候发**（阈值规则）+ **发什么**（完成/失败模板与默认文案）。
+"""通知规则与文案：什么时候发（阈值规则）+ 发什么（完成/失败模板与默认文案）。
 
-拆出来而不是塞在 `notify.py` 里的理由：`notify.py` 管"怎么发"（SMTP / 钉钉飞书加签 /
-线程池 / 逐条扇出），本模块管"发不发、发什么"。而**文案口径**（状态中文、触发方式中文、
-通过率、状态图标）是默认文案与用户模板**共用**的东西——留在发送模块里，模板就得反向
-import 发送模块，成环。
+与 `notify.py` 分工：那边管"怎么发"（SMTP/钉钉飞书/线程池扇出），本模块管"发不发、发什么"。
+文案口径（状态中文、触发方式中文、通过率、状态图标）由默认文案与用户模板共用，留在这里避免成环。
 
-**本模块是这几件事的唯一权威来源**，别在别处再抄一份：
-
-- `STATUS_LABEL` / `TRIGGER_LABEL`：枚举 → 中文。前端 `src/lib/utils.ts` 的
-  `TRIGGER_LABEL` 与 `StatusBadge` 的 `labels` 是同一套字面量（跨语言没法共用常量，
-  两处必须一起改）。
-- `WHEN_VALUES` / `WHEN_LABEL`：阈值规则的「状态门槛」可选值与中文名。
-- `PLACEHOLDERS`：模板可用占位符（前端从 `GET /notify/meta` 读它渲染提示）。
+本模块是这几件事的唯一权威来源：
+- `STATUS_LABEL` / `TRIGGER_LABEL`：枚举 → 中文（前端 `src/lib/utils.ts` 是同一套字面量，须一起改）；
+- `WHEN_VALUES` / `WHEN_LABEL`：阈值规则的状态门槛可选值与中文名；
+- `PLACEHOLDERS`：模板可用占位符；
 - `build_exec_message` / `build_exec_inapp`：没配模板时的默认文案。
 
-规则存在 `NotifyConfig.config`（本来就是自由 JSON）里的四个键，**不需要加列**：
-
-    {"when": "failed", "min_pass_rate": 90,
-     "template_success": "全绿 ✅ {name}（{passed}/{total}）",
-     "template_failure": "❌ {name} 失败 {failed} 条，通过率 {pass_rate}%"}
-
-缺键 = 老配置 = 全部默认（每次都发、不限通过率、用默认文案），逐字节等价于加规则之前。
+规则存在 `NotifyConfig.config` 的四个键（when / min_pass_rate / template_success / template_failure），
+缺键 = 老配置 = 全部默认（每次都发、不限通过率、用默认文案）。
 """
 from __future__ import annotations
 
@@ -31,14 +21,9 @@ from typing import Any
 from app.models.execution import ExecutionRecord
 
 # ==================== 文案口径 ====================
-#: 触发方式枚举 → 中文。键是 `execution_records.triggered_by` 存的原值
-#: （`manual` / `ci` / `schedule`，见 `app/models/execution.py`）。
-#:
-#: 这几段文案对外是**中文**的（邮件正文、钉钉/飞书机器人、站内铃铛），把枚举原值直接
-#: 插进去就成了「触发方式：manual」。前端 `src/lib/utils.ts` 的 `TRIGGER_LABEL` 是同一份
-#: 口径——跨语言没法共用一份常量，两处字面量必须一起改。
-#:
-#: 认不出的值原样透出（而不是「未知」）：新增枚举时露出原值才有人来补一行。
+#: 触发方式枚举 → 中文（键是 execution_records.triggered_by 原值）。文案对外是中文，
+#: 直插枚举原值会成「触发方式：manual」。与前端 `src/lib/utils.ts` 同一套字面量，须一起改。
+#: 认不出的值原样透出（而非「未知」），新增枚举时露出原值才有人来补。
 TRIGGER_LABEL = {"manual": "手动", "ci": "CI", "schedule": "定时"}
 
 #: 执行状态枚举 → 中文。键是 `execution_records.status` 存的原值
@@ -110,8 +95,7 @@ def build_exec_inapp(record: ExecutionRecord) -> tuple[str, str]:
     通过率、耗时）必须与站外邮件/机器人一致，分开写迟早各自漂移。区别只在形态——
     站外是多行正文，站内要塞进铃铛的一行标题 + 两行正文，所以压成单行。
     """
-    # 标题里的状态词走 status_label：原先是 `'通过' if passed else '失败'`，
-    # 把 error（跑挂了，图标已经是 ⚠️）也说成「失败」，标题和图标自己打架。
+    # 状态词走 status_label：直接 '通过' if passed else '失败' 会把 error 也说成失败、与图标打架
     title = f"{status_emoji(record.status)} 执行{status_label(record.status)}：{record.name}"
     body = (
         f"共 {record.total} 例 · 通过 {record.passed} · 失败 {record.failed}"

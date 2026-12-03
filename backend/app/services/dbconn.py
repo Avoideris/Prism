@@ -1,20 +1,12 @@
 """数据库连接方言适配 + 真实连通性测试。
 
-对应审计偏离「国产 DB 假支持」：原仅做 TCP 端口可达性探测，不加载任何方言驱动，
-达梦端口开着即判通。此处按 dialect 拼真实 SQLAlchemy URL，探测到驱动则真连
-发 SELECT 1；驱动未安装则诚实回复"驱动未安装"，不诈称成功。
+按 dialect 拼真实 SQLAlchemy URL，探测到驱动则真连发 SELECT 1；驱动未安装则诚实回
+"驱动未安装"，不诈称成功（不做只探 TCP 端口的假支持）。
 
-支持的方言（基线 §3.8：Kingbase(人大金仓) / 达梦 DM / MySQL，及其它主流连接）：
-- mysql        驱动 pymysql / aiomysql（同步用 pymysql）
-- kingbase     人大金仓（PG 兼容），驱动 psycopg2
-                 注：原文「kingdata」系笔误，与「人大金仓」记为同一目标，已合并。
-- dm           达梦，驱动 dmPython
-- postgres     PostgreSQL 及 PG 兼容库，驱动 psycopg2
-- sqlite       SQLite，Python 内置
-- 其它         走通用 SQLAlchemy URL 形态 `dialect+driver://...`，按需安装驱动
-
-库名留空的口径：测连不强制填库名（与 Navicat/DBeaver 一致），PG 系会依次试默认
-维护库，只验证「主机 / 端口 / 账号」这一层，并在 note 里说明验证范围。
+支持方言（§3.8）：mysql(pymysql)、kingbase/人大金仓(psycopg2, PG 兼容)、dm 达梦(dmPython)、
+postgres(psycopg2)、sqlite(内置)，其它走通用 `dialect+driver://` 形态。
+库名留空的口径：不强制填库名（与 Navicat/DBeaver 一致），PG 系依次试默认维护库，
+只验证"主机/端口/账号"这一层并在 note 说明。
 """
 from __future__ import annotations
 
@@ -26,9 +18,7 @@ from typing import Any
 # 未列出的方言走 _build_generic_url 通用形态。
 _DIALECT_DRIVERS: dict[str, tuple[str, str, str]] = {
     "mysql": ("mysql+pymysql", "pymysql", "MySQL 经 pymysql"),
-    # KingbaseES 提供 PostgreSQL 兼容协议。SQLAlchemy 本身没有内置
-    # ``kingbase`` 方言，因此必须使用它已注册的 postgresql 方言；否则即使
-    # psycopg2 已安装，也会报 Can't load plugin: sqlalchemy.dialects:kingbase。
+    # SQLAlchemy 无内置 kingbase 方言，必须用 postgresql 方言（否则报 Can't load plugin）
     "kingbase": ("postgresql+psycopg2", "psycopg2", "人大金仓 经 psycopg2（PG 兼容）"),
     # 兼容历史笔误 kingdata：归并到人大金仓同一目标
     "kingdata": ("postgresql+psycopg2", "psycopg2", "人大金仓 经 psycopg2（PG 兼容）"),
@@ -44,15 +34,8 @@ _DIALECT_DRIVERS: dict[str, tuple[str, str, str]] = {
 # 已知但需「PG 兼容」类方言的默认驱动探测名（用于通用回退时的探测）
 _GENERIC_PG_DIALECTS = {"kingbase", "kingdata", "postgres", "postgresql"}
 
-# 连通性测试在「库名留空」时依次尝试的候选库。
-#
-# 库名不该是测连的必填项：Navicat/DBeaver 一类客户端在库名留空时会连到一个默认
-# 维护库，只验证「主机 / 端口 / 账号」这一层，本平台照同样口径。
-#
-# 之所以需要候选表而不是直接留空：libpq（psycopg2/ksycopg2）在 dbname 为空时会
-# **静默**回退成「拿用户名当库名」，于是留空会报 `database "<用户名>" does not
-# exist`——用户从没输入过那个名字，这条报错把「没填」伪装成「填错」。显式指定候选
-# 库可以绕开这个静默回退。
+# 连通性测试在库名留空时依次尝试的候选库。留空不能直接传空：libpq 在 dbname 为空时
+# 静默回退成"拿用户名当库名"，会报 `database "<用户名>" does not exist`，把"没填"伪装成"填错"。
 _DEFAULT_PROBE_DATABASES: dict[str, tuple[str, ...]] = {
     # KingbaseES 按兼容模式初始化，PG 模式下常见 kingbase / test / security；
     # postgres 库在金仓下不一定存在，故排在后面，template1 兜底。
@@ -87,30 +70,14 @@ def _is_missing_database_error(message: str) -> bool:
 def _probe_only_verdict(
     candidates: tuple[str, ...], last_error: str, extra_notes: tuple[str, ...] = ()
 ) -> dict[str, Any]:
-    """库名留空、且候选默认库**一个都不存在**时的结论：**判成功**。
+    """库名留空、且候选默认库一个都不存在时的结论：判成功。
 
-    理由是这一层确实验完了。PG 系（含人大金仓走的兼容协议）是**先认证、再查库**的：
-    密码错报 `password authentication failed`、hba 不放行报 `no pg_hba.conf entry`，
-    两者都在候选库存在与否之前发生。能走到 `database "..." does not exist`，说明
-    **网络通、hba 放行、账号密码对** —— 而「库名留空」这个动作本身就是在说"只验
-    主机/端口/账号"（见 `_DEFAULT_PROBE_DATABASES` 的注释：Navicat/DBeaver 同口径）。
+    PG 系是先认证、再查库：能走到 `database "..." does not exist` 说明网络通、hba 放行、账号密码对，
+    而"库名留空"本身就是只验主机/端口/账号（Navicat/DBeaver 同口径）。判失败会误导配置正确的人。
 
-    判失败的两个具体害处：
-    1. 配置完全正确的人会被推去回头查密码 —— 红字写的是"均不存在，请填写实际库名"，
-       可红色本身在说"连不上"。
-    2. **同一个动作在有 `postgres` 库的实例上是判成功的**（上面 `probed_default` 的成功
-       分支，note 写着"库名与库内权限未验证"）。凭"目标实例恰好建了哪些库"翻转结论，
-       等于让用户按无关变量猜自己的配置对不对。
-
-    代价（还得填库名）写进 **message** 而不是 note：前端把 note 弱化成灰字一档，
-    而"填库名"是用户下一步必须做的事，不能被弱化掉。所以 message 只留这一句，**试过哪些
-    候选库、原始报错**都降到 note —— 那是诊断细节，而 message 在绿色分支上是 `line-clamp` 的，
-    句子一长被剪掉的恰好是末尾那句"请填写实际库名"。（量过：这一句在实测 319px 列宽下占 2 行，
-    刚好不被剪；`frontend/scripts/ui-verify/_verify_db_verdict_clamp.mjs` 钉着这条，
-    **别往 message 里加句子**。）
-
-    ``stage`` 在成功结论上表示**最远验证到的阶段**（这里到认证为止，没跑成 query），
-    失败结论上表示出错的阶段；两者靠 ``ok`` 区分，前端只存不判。
+    "还得填库名"写进 message 而非 note（note 被前端弱化成灰字）；候选库/原始报错降到 note。
+    message 只留一句（绿色分支 line-clamp，句子一长末尾会被剪，别往 message 里加句子）。
+    ``stage`` 成功时表最远验证到的阶段、失败时表出错阶段，靠 ``ok`` 区分。
     """
     probed = "/".join(candidates)
     notes = [
@@ -135,12 +102,8 @@ def _probe_only_verdict(
 
 
 def _driver_available(import_name: str) -> bool:
-    """驱动是否**可用**。
-
-    注意不能只用 find_spec：扩展模块（如 ksycopg2 的 _ksycopg.pyd）在缺少原生
-    依赖 DLL 时，find_spec 照样返回 spec，直到真 import 才炸。只查 find_spec 会
-    把「装了但用不了」误报成「装了能用」。
-    """
+    """驱动是否可用。不能只用 find_spec：扩展模块缺原生 DLL 时 find_spec 照样返回 spec、
+    直到真 import 才炸，会把"装了但用不了"误报成"能用"。"""
     try:
         if importlib.util.find_spec(import_name) is None:
             return False
@@ -190,16 +153,10 @@ def build_url(dialect: str, *, host: str, port: int, username: str, password: st
 
 
 def sql_connect_args(url: str, timeout: int = 10) -> dict[str, Any]:
-    """按连接串的方言给出**它的 DBAPI 认得**的连接超时参数。
+    """按连接串方言给出它的 DBAPI 认得的连接超时参数。
 
-    各 DBAPI 的超时参数名不统一：pymysql / psycopg2 叫 ``connect_timeout``、pyodbc 叫
-    ``timeout``、sqlite3 / oracledb / dmPython 干脆不收这个键。无脑塞
-    ``connect_timeout=10`` 的后果不是"没有超时"，而是 **connect 当场 TypeError**——
-    在后置清理 SQL 那条路上会表现成"清理从来没生效"，报错还是一句
-    `unexpected keyword argument 'connect_timeout'`，跟 SQL 本身毫无关系。
-
-    判据取 URL 的 scheme（`mysql+pymysql://` → `mysql`），与 `build_url` 的产物对齐。
-    未知方言一律返回空 dict：宁可没有连接超时，也不能连不上。
+    各 DBAPI 超时参数名不统一（pymysql/psycopg2 用 connect_timeout、pyodbc 用 timeout、
+    sqlite3/oracledb/dmPython 不收）。无脑塞会当场 TypeError。未知方言返回空 dict（宁可无超时也别连不上）。
     """
     scheme = str(url or "").split("://", 1)[0].split("+", 1)[0].lower()
     if scheme in {"mysql", "postgres", "postgresql"}:
@@ -233,8 +190,7 @@ def test_connection(
             "driver_installed": False,
         }
 
-    # 先做 TCP 分层诊断。驱动连接异常往往都被前端压成“不可达”，导致网络、
-    # 端口、账号、库名完全无法区分；这里先明确网络层是否可达。
+    # 先做 TCP 分层诊断，把"不可达"从网络/端口/账号/库名里区分出来
     if dialect != "sqlite":
         try:
             with socket.create_connection((host, int(port)), timeout=timeout):
@@ -247,8 +203,7 @@ def test_connection(
                 "stage": "tcp",
             }
 
-    # 人大金仓优先尝试官方 ksycopg2；Windows 官方 wheel 可能缺少 KCI 原生 DLL，
-    # 此时记录原因并自动回退 psycopg2 的 PostgreSQL 兼容协议。
+    # 人大金仓优先官方 ksycopg2；Windows wheel 可能缺 KCI 原生 DLL，缺则记原因并回退 psycopg2 兼容协议。
     if dialect == "kingbase":
         official_error = ""
         # 库名留空时依次试默认候选库，只验证「主机/端口/账号」这一层。
@@ -288,9 +243,7 @@ def test_connection(
                         "note": scope_note.format(db=cand) or None,
                     }
                 except ImportError as exc:
-                    # 扩展模块在缺少原生依赖（libkci.dll 及其依赖链）时才炸，此前
-                    # find_spec 一律成功。这是本机环境缺件，与目标库能否连通无关，
-                    # 因此不能与连接错误混在一处叙述，否则会把用户引去查数据库。
+                    # 扩展模块缺原生依赖（libkci.dll）时才炸，是本机环境缺件、与目标库连通无关
                     official_error = f"本机未装 KingbaseES 客户端原生库（{exc}）"
                     break  # import 失败与试哪个库无关，不必再试
                 except Exception as exc:  # noqa: BLE001
@@ -348,9 +301,7 @@ def test_connection(
             stage = "auth"
         elif _is_missing_database_error(text_error):
             if probed_default:
-                # 候选库全不存在，但账号已经认过了（金仓的兼容协议同样是先认证再查库），
-                # 所以这不是失败——判成功 + 说明验到哪一层，详见 _probe_only_verdict。
-                # 官方驱动不可用是本机环境问题，与结论无关，跟着降级成 note。
+                # 候选库全不存在但账号已认过（兼容协议先认证再查库），判成功，详见 _probe_only_verdict
                 verdict = _probe_only_verdict(
                     candidates, text_error, extra_notes=(official_error,) if official_error else ()
                 )
@@ -367,9 +318,7 @@ def test_connection(
         else:
             hint = "TCP 已连通，但数据库握手或查询失败"
             stage = "connect"
-        # 官方驱动不可用属于本机环境问题，不是本次失败的原因（兼容协议已照常发起
-        # 连接）。原先把它拼进同一句，两条并列同权，反而把排查引向驱动。
-        # 这里降级为 note，由前端弱化展示。
+        # 官方驱动不可用是本机环境问题、非本次失败原因，降级为 note
         return {
             "ok": False,
             "message": f"{hint}：{text_error}",
@@ -382,8 +331,7 @@ def test_connection(
     from sqlalchemy import create_engine, text
     from sqlalchemy.pool import NullPool
 
-    # 达梦官方 dmPython 是 DBAPI，并不随驱动包注册 SQLAlchemy ``dm`` 方言。
-    # 直接通过 DBAPI 执行 SELECT 1，避免把“驱动已安装”误报成方言缺失。
+    # 达梦 dmPython 是 DBAPI，不注册 SQLAlchemy dm 方言，直接经 DBAPI 执行 SELECT 1
     if dialect == "dm":
         conn = None
         try:
@@ -408,17 +356,14 @@ def test_connection(
                 except Exception:  # noqa: BLE001
                     pass
 
-    # 各 DBAPI 的超时参数名称并不统一。给 Oracle/SQLite/pyodbc 强塞
-    # connect_timeout 会把“参数错误”误报成“数据库不可达”。
+    # 各 DBAPI 超时参数名不统一，强塞 connect_timeout 会把"参数错误"误报成"不可达"
     connect_args: dict[str, Any] = {}
     if dialect in {"mysql", "postgres", "postgresql", "kingbase"}:
         connect_args["connect_timeout"] = int(timeout)
     elif dialect == "mssql":
         connect_args["timeout"] = int(timeout)
 
-    # PG 系同样吃「库名留空 → 拿用户名当库名」这一套，所以照 kingbase 的口径试
-    # 默认候选库。其它方言没有候选表，_probe_databases 返回原值（可能是空串），
-    # 行为与改动前一致。
+    # PG 系同吃"库名留空→拿用户名当库名"，照 kingbase 试默认候选库；其它方言返回原值
     candidates = _probe_databases(dialect, database) or ((database or "").strip(),)
     probed_default = not (database or "").strip() and len(candidates) > 0 and candidates[0] != ""
 
@@ -456,9 +401,7 @@ def test_connection(
                     pass
 
     if probed_default and _is_missing_database_error(last_exc):
-        # 库名留空 + 候选默认库全不存在 = 主机/端口/账号已验证，判成功（见
-        # _probe_only_verdict）。**两条 PG 路径共用这一份结论**，不许各写一句文案：
-        # 同一件事两个源必漂，而人只会看见自己那台实例走到的那一条。
+        # 库名留空 + 候选默认库全不存在 = 主机/端口/账号已验证，判成功。两条 PG 路径共用这一份结论。
         return _probe_only_verdict(candidates, last_exc)
     return {
         "ok": False,

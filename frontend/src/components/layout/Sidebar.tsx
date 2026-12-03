@@ -8,6 +8,7 @@ import type { MenuNode } from "@/lib/hooks";
 import { IconByName } from "@/config/icons";
 import { Mark } from "@/components/brand/Mark";
 import { cn } from "@/lib/utils";
+import { SidebarCritters } from "@/components/layout/SidebarCritters";
 
 /**
  * 左侧导航栏。
@@ -76,24 +77,25 @@ function SidebarInner({
   return (
     <aside
       data-surface="shell"
+      data-ui-frame="sidebar"
       data-shell-deep
       className={cn(
-        "flex h-full flex-col border-r border-border",
-        responsive ? "w-16 xl:w-[232px]" : "w-[232px]"
+        "flex h-full flex-col border-r border-border min-[1200px]:my-3 min-[1200px]:ml-3 min-[1200px]:h-[calc(100%-24px)] min-[1200px]:rounded-[18px] min-[1200px]:border",
+        responsive ? "w-16 min-[1200px]:w-[208px]" : "w-[208px]"
       )}
     >
       <div
         className={cn(
           "flex h-16 shrink-0 items-center",
           responsive
-            ? "justify-center px-2 xl:justify-start xl:gap-2.5 xl:px-4"
+            ? "justify-center px-2 min-[1200px]:justify-start min-[1200px]:gap-2.5 min-[1200px]:px-4"
             : "gap-2.5 px-4"
         )}
       >
         <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-muted">
           <Mark className="text-[hsl(var(--shell-fg))]" size={16} />
         </div>
-        <div className={cn("truncate leading-tight", responsive && "hidden xl:block")}>
+        <div className={cn("truncate leading-tight", responsive && "hidden min-[1200px]:block")}>
           <div className={cn("text-small font-medium", S.logoFg)}>
             ATP 测试平台
           </div>
@@ -119,10 +121,11 @@ function SidebarInner({
         className={cn(
           "px-4 py-3 text-[11.5px]",
           S.footer,
-          responsive && "hidden xl:block"
+          responsive && "hidden min-[1200px]:block"
         )}
       >
-        v1.0.0 · 自动化测试平台
+        <SidebarCritters />
+        <div className="mt-1.5">v1.0.0 · 自动化测试平台</div>
       </div>
     </aside>
   );
@@ -157,13 +160,13 @@ const NavGroup = memo(function NavGroup({
           "group mb-0.5",
           ROW,
           responsive
-            ? "mx-auto h-10 w-10 justify-center xl:mx-0 xl:w-full xl:justify-start xl:gap-2.5 xl:px-3"
+            ? "mx-auto h-10 w-10 justify-center min-[1200px]:mx-0 min-[1200px]:w-full min-[1200px]:justify-start min-[1200px]:gap-2.5 min-[1200px]:px-3"
             : "h-10 gap-2.5 px-3",
           active ? S.itemActive : S.item
         )}
       >
         <IconByName name={item.icon} className="h-4 w-4 shrink-0" />
-        {responsive ? <span className="hidden xl:inline">{item.title}</span> : item.title}
+        {responsive ? <span className="hidden min-[1200px]:inline">{item.title}</span> : item.title}
       </Link>
     );
   }
@@ -182,7 +185,7 @@ const NavGroup = memo(function NavGroup({
         className={cn(
           ROW,
           responsive
-            ? "mx-auto h-10 w-10 justify-center xl:mx-0 xl:w-full xl:justify-start xl:gap-2.5 xl:px-3"
+            ? "mx-auto h-10 w-10 justify-center min-[1200px]:mx-0 min-[1200px]:w-full min-[1200px]:justify-start min-[1200px]:gap-2.5 min-[1200px]:px-3"
             : "h-10 w-full gap-2.5 px-3",
           // 分组行命中时只提亮文字、不上淡染底（底色留给真正落地的那一页），
           // 但 nav-item 要一直挂着：hover 的胶囊淡底两种状态都该有
@@ -191,19 +194,19 @@ const NavGroup = memo(function NavGroup({
         )}
       >
         <IconByName name={item.icon} className="h-4 w-4 shrink-0" />
-        <span className={cn("flex-1 text-left", responsive && "hidden xl:inline")}>
+        <span className={cn("flex-1 text-left", responsive && "hidden min-[1200px]:inline")}>
           {item.title}
         </span>
         <ChevronDown
           className={cn(
             "h-3.5 w-3.5 transition-transform duration-200",
-            responsive && "hidden xl:block",
+            responsive && "hidden min-[1200px]:block",
             open && "rotate-180"
           )}
         />
       </button>
       {open && (
-        <div className={cn("mt-0.5 space-y-px", responsive ? "px-0 xl:pl-4" : "pl-4")}>
+        <div className={cn("mt-0.5 space-y-px", responsive ? "px-0 min-[1200px]:pl-4" : "pl-4")}>
           {item.children.map((child) => (
             <NavChild
               key={child.title}
@@ -242,15 +245,15 @@ const NavChild = memo(function NavChild({
       className={cn(
         "flex items-center font-medium transition-colors duration-200",
         responsive
-          ? "mx-auto h-9 w-9 justify-center text-[11.5px] xl:mx-0 xl:w-full xl:justify-start xl:px-3 xl:text-caption"
+          ? "mx-auto h-9 w-9 justify-center text-[11.5px] min-[1200px]:mx-0 min-[1200px]:w-full min-[1200px]:justify-start min-[1200px]:px-3 min-[1200px]:text-caption"
           : "h-9 px-3 text-caption",
         active ? S.itemActive : S.item
       )}
     >
       {responsive ? (
         <>
-          <span className="xl:hidden">{child.title.slice(0, 1)}</span>
-          <span className="hidden xl:inline">{child.title}</span>
+          <span className="min-[1200px]:hidden">{child.title.slice(0, 1)}</span>
+          <span className="hidden min-[1200px]:inline">{child.title}</span>
         </>
       ) : (
         child.title

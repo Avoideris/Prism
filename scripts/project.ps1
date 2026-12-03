@@ -330,6 +330,26 @@ function Start-PrismService {
 
     $stdoutLog = Join-Path $LogDirectory "$Service.log"
     $stderrLog = Join-Path $LogDirectory "$Service.error.log"
+    # 日志瘦身：上次运行攒下来的巨型日志在这里归零。Start-Process -RedirectStandardOutput
+    # 是整文件重定向，进程活着时切不动文件（Windows 句柄独占），所以没有真正的运行中轮转，
+    # 只能靠"每次启动前截断 + 超限归档"控制体积。实测 dev 模式一次长跑能写 175M+
+    # （backend.error.log 2026-10 攒到 175M），不截断的话 logs/ 会无界增长。
+    foreach ($logFile in @($stdoutLog, $stderrLog)) {
+        if (-not (Test-Path $logFile -PathType Leaf)) {
+            continue
+        }
+        $sizeMb = [math]::Round((Get-Item $logFile).Length / 1MB, 1)
+        if ($sizeMb -ge 50) {
+            # 超过 50M 先归档一份（同名 .old），再开新文件。只留一代，上一代启动时被顶掉。
+            $archived = "$logFile.old"
+            Move-Item -Path $logFile -Destination $archived -Force
+            Write-Status "Archived oversized log $([IO.Path]::GetFileName($logFile)) (${sizeMb} MB) to .old"
+        }
+        else {
+            # 未超限也清空：这两份是"本次启动会话"的日志，不是历史流水。
+            Clear-Content -Path $logFile
+        }
+    }
     if ($SweepStrays) {
         # The port is free by now: an owner would either have been adopted (early
         # return above) or stopped. So anything still matching the service markers

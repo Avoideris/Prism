@@ -1,5 +1,7 @@
 "use client";
 
+import { useBulkSelection, BulkToolbar } from "@/components/ui/BulkActions";
+
 import { useState } from "react";
 import {
   Plus,
@@ -17,6 +19,7 @@ import {
   Button,
   Card,
   Input,
+  Field,
   Textarea,
   Select,
   Modal,
@@ -33,6 +36,7 @@ import {
   testNotify,
   type NotifyItem,
 } from "@/lib/hooks";
+import { error as toastError } from "@/lib/toast";
 
 const CHANNELS = [
   { value: "email", label: "邮箱 (SMTP)", icon: Mail },
@@ -78,6 +82,7 @@ function ruleSummary(
 
 export default function NotificationsPage() {
   const { data: configs, isLoading } = useNotifyConfigs();
+  const bulk = useBulkSelection<NotifyItem>(isLoading ? [] : configs ?? [], "execution-notifications");
   // 规则/模板的可选值与占位符由后端给（`GET /notify/meta`），前端不抄词表。
   // 拿不到时退回空表：页面照常可用，只是下拉只剩当前值、占位符提示不显示。
   const { data: meta } = useNotifyMeta();
@@ -88,6 +93,7 @@ export default function NotificationsPage() {
   const [hasSecret, setHasSecret] = useState(false);
   const [channel, setChannel] = useState("email");
   const [saving, setSaving] = useState(false);
+  const [nameErr, setNameErr] = useState("");
   const [testing, setTesting] = useState<number | null>(null);
   const [toggling, setToggling] = useState<number | null>(null);
   const [testMsg, setTestMsg] = useState<Record<number, { ok: boolean; msg: string }>>({});
@@ -98,6 +104,7 @@ export default function NotificationsPage() {
 
   function openCreate() {
     setEditingId(null);
+    setNameErr("");
     setHasSecret(false);
     setChannel("email");
     setCustomChannel("");
@@ -109,6 +116,7 @@ export default function NotificationsPage() {
     const cfg = n.config as Record<string, unknown>;
     const known = CHANNELS.some((c) => c.value === n.channel && c.value !== "other");
     setEditingId(n.id);
+    setNameErr("");
     setHasSecret(Boolean(cfg.has_secret));
     setChannel(known ? n.channel : "other");
     setCustomChannel(known ? "" : n.channel);
@@ -131,7 +139,11 @@ export default function NotificationsPage() {
   }
 
   async function handleSubmit() {
-    if (!form.name.trim() || saving) return;
+    if (saving) return;
+    if (!form.name.trim()) {
+      setNameErr("请输入配置名称");
+      return;
+    }
     // 渠道：选「其它方式」时用用户填的自定义标识，否则用预设渠道值
     const finalChannel = channel === "other" ? (customChannel.trim() || "other") : channel;
     const channelConfig =
@@ -162,7 +174,7 @@ export default function NotificationsPage() {
       setForm(EMPTY_FORM);
       setCustomChannel("");
     } catch (e) {
-      alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
+      toastError("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
       setSaving(false);
     }
@@ -173,7 +185,7 @@ export default function NotificationsPage() {
     try {
       await updateNotify(n.id, { enabled: !n.enabled });
     } catch (e) {
-      alert("切换失败：" + (e instanceof Error ? e.message : "未知错误"));
+      toastError("切换失败：" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
       setToggling(null);
     }
@@ -320,6 +332,18 @@ export default function NotificationsPage() {
         }
       />
 
+      <BulkToolbar selection={bulk} actions={[
+        { label: "批量启用", eligible: (row) => !row.enabled,
+          confirm: (rows) => `确定启用所选 ${rows.length} 个通知配置？`,
+          run: (row) => updateNotify(row.id, { enabled: true }) },
+        { label: "批量停用", eligible: (row) => row.enabled,
+          confirm: (rows) => `确定停用所选 ${rows.length} 个通知配置？已开始的执行不会因此中止。`,
+          run: (row) => updateNotify(row.id, { enabled: false }) },
+        { label: "批量删除", danger: true,
+          confirm: (rows) => `确定永久删除所选 ${rows.length} 个通知配置？此操作无法撤销。`,
+          run: (row) => deleteNotify(row.id) },
+      ]} />
+
       {isLoading ? (
         <Card className="p-10 text-center text-small text-muted-foreground">加载中…</Card>
       ) : !configs || configs.length === 0 ? (
@@ -332,7 +356,7 @@ export default function NotificationsPage() {
           }
         />
       ) : (
-        <Table columns={columns} data={configs} />
+        <Table columns={columns} data={configs} selection={bulk} />
       )}
 
       <Modal
@@ -351,15 +375,18 @@ export default function NotificationsPage() {
         }
       >
         <div className="space-y-4">
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">配置名称</label>
+          <Field label="配置名称" required error={nameErr}>
             <Input
               className="w-full"
               value={form.name}
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              error={!!nameErr}
+              onChange={(e) => {
+                setForm({ ...form, name: e.target.value });
+                if (nameErr) setNameErr("");
+              }}
               placeholder="如：测试团队钉钉群"
             />
-          </div>
+          </Field>
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">通知渠道</label>
             <Select className="w-full" value={channel} onChange={(e) => setChannel(e.target.value)}>

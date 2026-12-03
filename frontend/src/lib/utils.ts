@@ -1,18 +1,31 @@
 import { clsx, type ClassValue } from "clsx";
-import { twMerge } from "tailwind-merge";
+import { extendTailwindMerge } from "tailwind-merge";
 
-/** 合并 Tailwind 类名。 */
+/**
+ * 合并 Tailwind 类名。
+ * 项目在 tailwind.config.ts 自定义了 text-body / text-small / text-caption 等字号类，
+ * 默认 tailwind-merge 会把它们误判成「文字颜色」，从而把 Button/Segmented 上的
+ * text-primary-foreground（白）/ text-destructive-foreground 当冲突类删掉，
+ * 导致主色/危险按钮文字变深灰、在彩色底上看不清。这里显式声明为字号类。
+ */
+const twMerge = extendTailwindMerge({
+  extend: {
+    classGroups: {
+      "font-size": [
+        { text: ["display", "headline", "title", "h2", "h3", "body", "small", "caption"] },
+      ],
+    },
+  },
+});
+
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
 /**
- * 解析后端返回的时间戳，得到毫秒数（解析不出来给 null）。
- *
- * 后端的 datetime 字段是**朴素 UTC**（`2026-08-19T02:37:39.172325`，不带 `Z`），
- * 而 `new Date(str)` 对不带时区的字符串按**本地时区**解释——东八区下直接差 8 小时。
- * 拿它算"已经跑了多少秒"就会出现「处理中 · 28802s」这种数（本轮实测到过）。
- * 所以没带时区信息时补个 `Z` 再解析。
+ * 解析后端时间戳为毫秒（解析不出给 null）。
+ * 后端 datetime 是朴素 UTC（不带 Z），new Date 会按本地时区解释、东八区差 8 小时；
+ * 所以没带时区时补 Z 再解析。
  */
 export function parseServerTime(value: string | null | undefined): number | null {
   if (!value) return null;
@@ -22,10 +35,8 @@ export function parseServerTime(value: string | null | undefined): number | null
 }
 
 /**
- * 展示用：把服务端时间戳渲染成**本机时区**的「2026/08/19 10:37:39」。
- *
- * 所有列表里的「创建时间 / 生成时间」都走这里，不要各自 `new Date(x).toLocaleString()`
- * ——那样就把上面那条 8 小时时差的坑按页面份数复制。解析不出来给 `fallback`。
+ * 展示用：把服务端时间戳渲染成本机时区的「2026/08/19 10:37:39」。
+ * 所有列表的时间列都走这里，别各自 new Date().toLocaleString()（会复制上面的时差坑）。
  */
 export function formatDateTime(value: string | null | undefined, fallback = "—"): string {
   const ms = parseServerTime(value);
@@ -53,14 +64,8 @@ export function formatDate(value: string | null | undefined, fallback = "—"): 
 }
 
 /**
- * 展示用：相对时间「刚刚 / 3 分钟前 / 5 小时前 / 昨天 / 08-17」。
- *
- * 给通知列表这类"只关心新旧、不关心具体时刻"的场景用。同样建在
- * {@link parseServerTime} 上——直接 `new Date(str)` 会把上面那条 8 小时时差
- * 的坑复制一份，而相对时间里差 8 小时会离谱到「8 小时前」写在刚发生的事上。
- *
- * `now` 显式可传是为了单测确定性（默认取当下）。未来的时间戳（两端时钟不同步）
- * 一律按"刚刚"处理，不显示「-3 分钟前」。
+ * 展示用：相对时间「刚刚 / N 分钟前 / N 小时前 / 昨天 / 08-17」，用于只关心新旧的场景。
+ * 建在 parseServerTime 上避开时差坑。now 显式可传供单测；未来时间戳一律按"刚刚"。
  */
 export function formatRelativeTime(
   value: string | null | undefined,
@@ -84,14 +89,8 @@ export function formatRelativeTime(
 }
 
 /**
- * 触发方式枚举 → 中文。键是后端 `execution_records.triggered_by` 存的原值
- * （`manual` / `ci` / `schedule`，见 `backend/app/models/execution.py`）。
- *
- * 后端存英文枚举是对的（入库口径要稳），但**没有任何一处该把它直接渲染出去**——
- * 执行记录列表与仪表盘的「触发」列此前都是裸渲染，于是一列 `manual` 夹在中文表里。
- *
- * 后端 `app/services/notify.py` 的通知文案里另有一份同口径译法：跨语言没法共用同一份
- * 常量，两处字面量必须一起改（那边也标了这句）。
+ * 触发方式枚举 → 中文。键是后端 execution_records.triggered_by 的原值（manual/ci/schedule）。
+ * 后端 notify.py 另有同口径译法，跨语言没法共用，两处字面量要一起改。
  */
 export const TRIGGER_LABEL: Record<string, string> = {
   manual: "手动",
@@ -100,10 +99,8 @@ export const TRIGGER_LABEL: Record<string, string> = {
 };
 
 /**
- * 展示用：触发方式。所有「触发」列都走这里，别在页面里各写一份三元表达式。
- *
- * 认不出的值**原样透出**而不是显示成「—」：以后加了新枚举值（比如 `api`），
- * 界面上露出个 `api` 能让人立刻发现该来补一行；显示成「—」就把它藏没了。
+ * 展示用：触发方式。所有「触发」列都走这里。
+ * 认不出的值原样透出（不显示「—」），便于新增枚举时发现该补一行。
  */
 export function triggerLabel(value: string | null | undefined, fallback = "—"): string {
   if (!value) return fallback;
@@ -126,4 +123,37 @@ export function humanDuration(durationMs: number | null | undefined) {
   const minutes = Math.floor(durationMs / 60_000);
   const seconds = Math.round((durationMs % 60_000) / 1000);
   return `${minutes} 分 ${seconds} 秒`;
+}
+
+/** 技能来源的分组键：同一 GitHub 仓库（source_url 去掉协议/.git 尾巴）归一组；本地导入/无 URL 单组。 */
+export function skillSourceKey(sourceUrl: string | null | undefined, source?: string | null): string {
+  const url = (sourceUrl || "").trim();
+  if (!url) return "local";
+  try {
+    const u = new URL(url);
+    const path = u.pathname.replace(/\.git\/?$/, "").replace(/^\/+|\/+$/g, "");
+    if (path) return `${u.hostname}/${path}`;
+  } catch {
+    /* 非 URL 就按原文 */
+  }
+  return url.replace(/\.git\/?$/, "");
+}
+
+/** 技能来源的显示名：github.com/owner/repo → owner/repo；本地导入组 → 本地导入。 */
+export function skillSourceName(key: string): string {
+  if (key === "local") return "本地导入";
+  const githubPrefix = "github.com/";
+  if (key.startsWith(githubPrefix)) return key.slice(githubPrefix.length);
+  return key;
+}
+
+/** 技能来源是不是一个 GitHub 仓库（组头要挂外链、支持组级检查更新）。 */
+export function isGithubSourceKey(key: string): boolean {
+  return key !== "local" && key.startsWith("github.com/");
+}
+
+/** GitHub 分组键 → 仓库 https 地址（组头外链用；非 github 键返回 null）。 */
+export function skillSourceUrl(key: string): string | null {
+  if (!isGithubSourceKey(key)) return null;
+  return `https://${key}`;
 }

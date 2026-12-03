@@ -23,11 +23,13 @@ def _validate_headers(v: str | None) -> str | None:
 class ProjectCreate(BaseModel):
     name: str
     description: str | None = None
+    department_id: int | None = None
 
 
 class ProjectUpdate(BaseModel):
     name: str | None = None
     description: str | None = None
+    department_id: int | None = None
 
 
 class ProjectOut(BaseModel):
@@ -35,6 +37,8 @@ class ProjectOut(BaseModel):
     name: str
     description: str | None
     owner_id: int | None
+    # 部门归属（0043）。null = 未分配（公共可见）。前端据此显示/编辑归属。
+    department_id: int | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
     # 统计字段（列表时聚合注入）

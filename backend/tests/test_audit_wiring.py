@@ -113,8 +113,8 @@ def test_the_table_is_registered_in_metadata():
 
 def test_the_route_is_guarded_by_the_vocabulary_point():
     """读审计需要 `audit:view`（词表里有没有它由 `test_rbac_guards` 统一把关）。"""
-    for route in _real_app().routes:
-        if isinstance(route, APIRoute) and route.path == f"{settings.API_V1_PREFIX}/audit-logs":
+    for route in _effective_routes(_real_app()):
+        if isinstance(getattr(route, "original_route", route), APIRoute) and route.path == f"{settings.API_V1_PREFIX}/audit-logs":
             found: list[str] = []
             stack = list(route.dependant.dependencies)
             while stack:
@@ -199,7 +199,7 @@ async def test_authenticated_write_records_the_actor_snapshot(audit_db, read_aud
     塞对，而真链路可能**根本没接**（认证依赖是 `def` 而不是 `async def` 时，
     contextvar 写不回请求上下文 —— 那正是 `core/logging.py` 记的第二个坑）。
     """
-    from app.core.security import create_access_token
+    from app.core.security import create_access_token, password_fingerprint
     from app.models.system import User
 
     admin = User(
@@ -211,7 +211,9 @@ async def test_authenticated_write_records_the_actor_snapshot(audit_db, read_aud
     )
     audit_db.add(admin)
     await audit_db.commit()
-    token = create_access_token(subject=admin.id)
+    token = create_access_token(
+        subject=admin.id, extra={"pv": password_fingerprint(admin.hashed_password)}
+    )
 
     res = await _call(
         "POST",
@@ -236,3 +238,22 @@ async def test_authenticated_write_records_the_actor_snapshot(audit_db, read_aud
     # 新建用户那条路径上也带着明文口令 —— 整行扫一遍
     for column in ("summary", "detail", "path", "user_agent"):
         assert "S3cret-Passw0rd" not in (getattr(row, column) or ""), column
+
+def _effective_routes(router):
+    from types import SimpleNamespace
+    router = getattr(router, "router", router)
+    result = []
+    for route in router.routes:
+        if hasattr(route, "effective_route_contexts"):
+            result.extend(
+                SimpleNamespace(
+                    path=context.path_format,
+                    methods=context.methods,
+                    dependant=context.dependant,
+                    original_route=context.original_route,
+                )
+                for context in route.effective_route_contexts()
+            )
+        else:
+            result.append(route)
+    return result

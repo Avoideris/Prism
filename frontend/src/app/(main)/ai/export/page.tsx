@@ -11,7 +11,7 @@ import { CheckCircle2, FileDown, Loader2 } from "lucide-react";
 import { PageHeader, Button, EmptyState } from "@/components/ui";
 import { ExportFormatWorkbench } from "@/components/chat/ExportFormatWorkbench";
 import { useDeepLinkParam } from "@/lib/deepLink";
-import { apiErrorMessage } from "@/lib/api";
+import { apiError } from "@/lib/toast";
 import {
   exportSkillReply,
   useExportDefaultFormats,
@@ -108,7 +108,7 @@ export default function AiExportPage() {
       const res = await exportSkillReply(confirmedSkillId, confirmedSessionId, formats, messageId);
       setDone({ message: res.message, errors: res.data.errors });
     } catch (e) {
-      alert("导出失败：" + apiErrorMessage(e, "未知错误"));
+      apiError(e, "导出失败");
     } finally {
       setExporting(false);
     }

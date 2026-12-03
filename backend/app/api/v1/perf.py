@@ -12,6 +12,7 @@ services/locust_runner 模块头：import locust 会 monkey patch 当前进程�
 """
 import json
 import os
+from typing import Any
 
 from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel
@@ -21,10 +22,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
 
+from app.api.v1 import perf_agent_routes
+from app.api.v1.perf_agent_routes import (
+    AgentHostIn,
+    create_perf_agent_host,
+    deploy_perf_agent_host,
+)
 from app.api.v1.auth import require_permission
 from app.config import settings
 from app.core.body import parse_body_payload
-from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
+from app.core.exceptions import (
+    BadRequestError,
+    ConflictError,
+    NotFoundError,
+)
 from app.core.kv import parse_kv_map
 from app.core.sse import SSE_HEADERS
 from app.database import get_db
@@ -34,12 +45,12 @@ from app.models.system import User
 from app.models.testdesign import Api
 from app.services import perf_report, perf_runs
 from app.services import param_data
+from app.services.perf_metrics import validate_metrics_url
 from app.services.perf_scenario import weighted_sequence
 
 router = APIRouter(prefix="/perf", tags=["性能测试"])
 
-# 前置条件执行时机的合法取值（与 PerfThreadGroup.pre_mode 一致）。存的是字符串而不是枚举：
-# 这张表的其它“模式”字段（body_kind 等）都是裸字符串，为一列引入枚举不值得。
+# 前置条件执行时机的合法取值（与 PerfThreadGroup.pre_mode 一致）。存字符串不用枚举：该表其它模式字段都是裸字符串
 _PRE_MODES = {"on_start", "per_request"}
 
 
@@ -101,6 +112,13 @@ async def list_plans(
     return {"code": 200, "message": "success", "data": out}
 
 
+def _validated_metrics_value(value: str | None) -> str | None:
+    try:
+        return value.strip() if validate_metrics_url(value) is not None else None
+    except ValueError as exc:
+        raise BadRequestError(str(exc)) from exc
+
+
 @router.post("/plans")
 async def create_plan(
     data: PlanIn,
@@ -109,6 +127,7 @@ async def create_plan(
 ):
     """新建性能计划。"""
     dump = data.model_dump()
+    dump["metrics_url"] = _validated_metrics_value(data.metrics_url)
     ssh_password = dump.pop("ssh_password", None)
     if not (dump.get("ssh_host") or "").strip():
         dump["ssh_host"] = dump["ssh_username"] = None
@@ -144,8 +163,7 @@ async def delete_plan(
     p = await db.get(PerfPlan, plan_id)
     if not p:
         raise NotFoundError("计划不存在")
-    # 先把这些结果的报告目录删掉：perf_results 行下面清了，磁盘上的 HTML 报告不能留成孤儿
-    # （SQLite 复用 id，孤儿报告会被下一个撞上同 id 的结果当成自己的读出来）。
+    # 先删这些结果的报告目录：行清了但磁盘 HTML 报告不能留成孤儿（SQLite 复用 id，会被下一个同 id 结果读出来）
     res_rows = await db.execute(select(PerfResult.id).where(PerfResult.plan_id == plan_id))
     for (rid,) in res_rows.all():
         perf_report.purge_perf_report(rid)
@@ -170,7 +188,7 @@ async def update_plan_metrics(
     p = await db.get(PerfPlan, plan_id)
     if not p:
         raise NotFoundError("计划不存在")
-    p.metrics_url = (data.metrics_url or None)
+    p.metrics_url = _validated_metrics_value(data.metrics_url)
     await db.flush()
     return {"code": 200, "message": "已更新", "data": {"id": plan_id, "metrics_url": p.metrics_url}}
 
@@ -248,8 +266,7 @@ class GroupIn(BaseModel):
     spawn_rate: int = 1
     duration_sec: int = 10
     api_ids: list[int] = []
-    # 接口权重（与 api_ids 等长或为空）：全部缺省/为 1 时存旧形状 [1,2]，
-    # 有自定义权重才存 [{"api_id","weight"}]——不认老代码的读侧。
+    # 接口权重（与 api_ids 等长或为空）：全 1 时存旧形状 [1,2]，有自定义权重才存 [{"api_id","weight"}]
     api_weights: list[int] = []
     # 目标 RPS（可选）：设置后按吞吐量目标压（均摊到每用户），留空全速压
     rps: int | None = None
@@ -401,15 +418,13 @@ async def create_group(
                 raise BadRequestError("阶梯阶段的 users/ramp_sec/hold_sec 不能为负")
             if ramp <= 0 and hold <= 0:
                 continue
-            # 爬坡方向允许回落（ramp-down），但 users 必须递增或回落都从上一阶段出发，
-            # 这里只要求同向单调不强制；记录 prev 供前端展示
+            # 爬坡允许回落（ramp-down），只要求同向单调不强制；记录 prev 供前端展示
             prev_users = u
             cleaned.append({"users": u, "ramp_sec": ramp, "hold_sec": hold})
         if not cleaned:
             raise BadRequestError("阶梯阶段表不能为空（至少一个 ramp/hold > 0 的阶段）")
         stages_json = json.dumps(cleaned)
-    # 存储形状见 _parse_group_apis：全 1 权重回旧形状 [1,2]（历史行读出来一致），
-    # 有自定义权重才用对象形状。长度不齐按缺省 1 处理，不让配置错误拦住建组。
+    # 存储形状见 _parse_group_apis：全 1 权重回旧形状 [1,2]，有自定义权重才用对象形状。长度不齐按缺省 1 处理
     weights = data.api_weights or []
     paired = list(zip(data.api_ids, weights)) if len(weights) == len(data.api_ids) else []
     if any(w != 1 for _, w in paired):
@@ -475,14 +490,17 @@ async def delete_group(
 
 
 # ==================== 压测执行 ====================
-# httpx 降级引擎（_httpx_kwargs / _shared_ssl_context / _run_load）已搬到
-# services/perf_httpx.py：后台调度（services/perf_runs）要同时调两个引擎，
-# 引擎实现留在 API 层会造成 services → api 的循环导入。
+# httpx 降级引擎已搬到 services/perf_httpx.py：留在 API 层会造成 services → api 循环导入
 
 
 class RunPerfIn(BaseModel):
     group_id: int
     env_id: int | None = None
+    # 机群模式（PERF_ENGINE=prism-agent）的等齐校验：期望到齐的施压机台数。
+    # 不给 = 不校验（与既有行为一致，向后兼容）；给了而实际不够 → 本次失败且原因带
+    # worker_short，绝不静默少机开跑——只有 allow_short=True 才降级并在 engine_note 注明。
+    expected_agents: int | None = None
+    allow_short: bool = False
 
 
 @router.get("/limits")
@@ -596,10 +614,8 @@ async def assemble_targets(
             base_url = env.base_url.rstrip("/")
             env_headers = parse_kv_map(env.headers)
 
-    # 目标带上接口资产的 headers/params/body：旧实现只发 method+url，于是任何需要
-    # 认证头或请求体的接口（POST /login 这类）压出来的全是 4xx，测的是错误路径不是性能。
-    # 这里存**原始模板**（可能含 ${$uuid} 等内置函数），真正的渲染在每次发请求前由
-    # 引擎做：用户变量（数据行/提取产出）每请求渲染，内置函数每请求新值。
+    # 目标带上接口资产的 headers/params/body，否则需认证头/请求体的接口压出来全是 4xx，测的是错误路径。
+    # 存的是原始模板（可能含 ${$uuid} 等内置函数），真正渲染在每次发请求前由引擎做
     targets = []
     for a in apis:
         url = a.path if a.path.startswith("http") else base_url + "/" + a.path.lstrip("/")
@@ -624,11 +640,9 @@ async def assemble_targets(
                 "body": body,
                 **({"assertions": assertions} if assertions else {}),
                 **({"extractors": extractors} if extractors else {}),
-                # 接口级前置脚本（资产自带 setup）：与断言/提取器同一套单源继承。
-                # 执行时机由线程组的 ``pre_mode`` 决定，随脚本一起挂在 target 上：
-                # 引擎本就按 target 迭代前置，放这里比另开一个参数穿三条引擎干净。
-                #   on_start   —— 每个虚拟用户启动时跑一次（默认），适合 token 这类可复用凭据；
-                #   per_request —— 每次请求前跑一次，验证码/nonce 这类一次性凭据必须用。
+                # 接口级前置脚本（资产自带 setup），执行时机由线程组 pre_mode 决定，随脚本挂在 target 上：
+                #   on_start   —— 每虚拟用户启动跑一次（默认），适合 token 这类可复用凭据
+                #   per_request —— 每请求前跑一次，验证码/nonce 这类一次性凭据必须用
                 **({"pre_script": a.pre_script, "pre_language": a.pre_language,
                     "pre_mode": g.pre_mode}
                    if (a.pre_script or "").strip() else {}),
@@ -676,9 +690,7 @@ async def assemble_targets(
             )
         dataset_rows = [r["values"] for r in resolved_rows]
 
-    # 项目全局变量：与功能测试/接口调试同一个取数单点，否则同一份前置脚本
-    # 在调试页能取到 ${captcha_base}、在压测里取到 None。只取变量表（第一项）：
-    # 参数化数据集走线程组自己的 param_dataset_id，不走项目变量那条迭代语义。
+    # 项目全局变量：与功能测试/接口调试同一取数单点，否则同一份前置脚本在调试页能取到 ${captcha_base}、压测里取到 None。只取变量表（参数化数据集走 param_dataset_id）
     plan_for_vars = await db.get(PerfPlan, g.plan_id)
     base_vars: dict[str, str] = {}
     if plan_for_vars is not None:
@@ -701,6 +713,11 @@ async def run_perf(
     实时进度走 `GET /results/{result_id}/stream`（SSE 逐秒帧），中途可
     `POST /results/{result_id}/stop` 叫停；结果落库由后台任务负责。
     """
+    # 0/负数只会让等齐判定必然失败，属调用方笔误。放在最前面：纯入参自检不该先付
+    # assemble_targets（连环境、取数据集）的代价，更不该被「线程组不存在」掩盖成 404。
+    if payload.expected_agents is not None and payload.expected_agents < 1:
+        raise BadRequestError("expected_agents 需为 ≥1 的整数（不校验就别传该字段）")
+
     g = await db.get(PerfThreadGroup, payload.group_id)
     if not g:
         raise NotFoundError("线程组不存在")
@@ -718,10 +735,20 @@ async def run_perf(
             "等它结束或先停止再试"
         )
 
+
     plan = await db.get(PerfPlan, g.plan_id)
+    stages = json.loads(g.stages) if g.stages else []
+    sla = {"tps": g.sla_tps, "p95_ms": g.sla_p95_ms, "error_rate": g.sla_error_rate}
     result = PerfResult(
         plan_id=g.plan_id,
         group_id=g.id,
+        config_snapshot=json.dumps({
+            **perf_runs.export_config(plan, g, users=users, duration=duration, spawn_rate=spawn_rate,
+                                      rps=rps, stages=stages, sla=sla),
+            "env_id": payload.env_id,
+            "expected_agents": payload.expected_agents,
+            "allow_short": payload.allow_short,
+        }, ensure_ascii=False),
         # 开跑前就落库（前端拿 result_id 挂 SSE 流），跑完由后台任务回写终态
         status="running",
         metrics=None,
@@ -750,12 +777,10 @@ async def run_perf(
         exec_rps=rps,
         exec_dataset_rows=dataset_rows,
         exec_base_vars=base_vars,
-        exec_stages=(json.loads(g.stages) if g.stages else []),
-        sla={
-            "tps": g.sla_tps,
-            "p95_ms": g.sla_p95_ms,
-            "error_rate": g.sla_error_rate,
-        },
+        exec_stages=stages,
+        exec_expected_agents=payload.expected_agents,
+        exec_allow_short=payload.allow_short,
+        sla=sla,
     )
 
     return {
@@ -791,8 +816,7 @@ async def stop_result(
     run = perf_runs.stop(result_id)
     if run is None:
         if r.status == "running":
-            # 行说在跑、内存里没有 run：后台进程重启过（单进程边界，见 perf_runs 模块头）。
-            # 与其让前端对着一条永远等不到终帧的流转圈，不如就地判死。
+            # 行说在跑、内存里没有 run：后台进程重启过（单进程边界），就地判死，别让前端对着等不到终帧的流转圈
             r.status = "failed"
             r.error = "后端进程已重启，这次压测中断"
             await db.flush()
@@ -1015,27 +1039,31 @@ async def export_result(
     import io
     import zipfile
 
-    # 压测配置快照：复现这次场景不用去翻库（users/rps/stages/sla 都是立案时的值）
-    plan_row = await db.get(PerfPlan, r.plan_id)
-    group_row = await db.get(PerfThreadGroup, r.group_id) if r.group_id else None
-    config = {
-        "result_id": r.id,
-        "plan": plan_row.name if plan_row else None,
-        "group": group_row.name if group_row else None,
-        "metrics_url": plan_row.metrics_url if plan_row else None,
-        "ssh": _ssh_snapshot(plan_row) if plan_row else None,
-        "users": group_row.users if group_row else None,
-        "spawn_rate": group_row.spawn_rate if group_row else None,
-        "rps": group_row.rps if group_row else None,
-        "stages": (json.loads(group_row.stages) if group_row and group_row.stages else []),
-        "param_dataset_id": group_row.param_dataset_id if group_row else None,
-        "sla": {
-            "tps": group_row.sla_tps if group_row else None,
-            "p95_ms": group_row.sla_p95_ms if group_row else None,
-            "error_rate": group_row.sla_error_rate if group_row else None,
-        },
-        "created_at": r.created_at.isoformat() if r.created_at else None,
-    }
+    if r.config_snapshot is not None:
+        config = json.loads(r.config_snapshot)
+        source = "run_snapshot"
+    else:
+        plan = await db.get(PerfPlan, r.plan_id)
+        group = await db.get(PerfThreadGroup, r.group_id) if r.group_id else None
+        config = perf_runs.export_config(
+            plan, group,
+            users=group.users if group else None,
+            duration=group.duration_sec if group else None,
+            spawn_rate=group.spawn_rate if group else None,
+            rps=group.rps if group else None,
+            stages=json.loads(group.stages) if group and group.stages else [],
+            sla={
+                "tps": group.sla_tps if group else None,
+                "p95_ms": group.sla_p95_ms if group else None,
+                "error_rate": group.sla_error_rate if group else None,
+            },
+        )
+        source = "current_config_fallback"
+    config.update(
+        result_id=r.id,
+        created_at=r.created_at.isoformat() if r.created_at else None,
+        config_source=source,
+    )
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("metrics.json", json.dumps(metrics, ensure_ascii=False, indent=2))
@@ -1068,3 +1096,6 @@ async def export_result(
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+router.include_router(perf_agent_routes.router)

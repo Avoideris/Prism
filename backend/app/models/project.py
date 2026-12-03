@@ -12,6 +12,8 @@ class Project(IDMixin, TimestampMixin, Base):
     name: Mapped[str] = mapped_column(String(128), index=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     owner_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    # 部门归属：项目属于哪个部门。普通用户可见"自己创建的 + 本部门的"（0043）。
+    department_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
 
     environments: Mapped[list["Environment"]] = relationship(
         back_populates="project", cascade="all, delete-orphan", lazy="selectin"
@@ -35,9 +37,8 @@ class Environment(IDMixin, TimestampMixin, Base):
 class Variable(IDMixin, TimestampMixin, Base):
     """项目变量 / 参数化数据。
 
-    scope=param 的变量是**早期**的参数化形态：value 是一整段 JSON 文本，靠用例里
-    出现 ``${键}`` 被隐式命中（exec_engine.expand_param_cases）。结构化的参数化数据
-    已迁到 ParamDataset，这里保留是为了兼容既有项目的隐式兜底路径。
+    scope=param 是早期参数化形态：value 存整段 JSON，靠用例里 ${键} 隐式命中。
+    结构化参数化已迁到 ParamDataset，这里保留仅为兼容隐式兜底路径。
     """
     __tablename__ = "variables"
 

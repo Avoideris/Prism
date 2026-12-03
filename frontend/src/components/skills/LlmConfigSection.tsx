@@ -5,9 +5,11 @@
  * 反查与模型探测）、故障转移顺序表、默认模型。从页面抽离——状态与请求全部
  * 内聚在本组件；cc-switch 导入按钮通过 onOpenCcImport 交给页面开弹框。
  */
-import { useState } from "react";
-import { ArrowDown, ArrowUp, CheckCircle2, Cpu, Eye, EyeOff, Loader2, Pencil, Plus, RefreshCw, Shuffle, Star, Trash2 } from "lucide-react";
+import { useBulkSelection, BulkToolbar, BulkCheckbox } from "@/components/ui/BulkActions";
+import { useRef, useState } from "react";
+import { ArrowDown, ArrowUp, BarChart3, CheckCircle2, Cpu, Eye, EyeOff, Loader2, Pencil, Plus, RefreshCw, Shuffle, Star, Trash2, Wand2 } from "lucide-react";
 import { apiErrorMessage } from "@/lib/api";
+import { error as toastError, success as toastSuccess } from "@/lib/toast";
 import {
   useLLMConfigs,
   useLLMProviders,
@@ -18,6 +20,8 @@ import {
   setDefaultLLMConfig,
   matchLLMProvider,
   discoverLLMModels,
+  resolveModelPrice,
+  autoDetectProvider,
   type LLMConfigItem,
   type LLMProviderPreset,
 } from "@/lib/hooks";
@@ -33,6 +37,7 @@ import {
   Table,
   type Column,
 } from "@/components/ui";
+import { AiUsagePanel } from "@/app/(main)/ai/usage/UsagePanel";
 
 const AUTH_HEADER_LABELS: Record<string, string> = {
   bearer: "Authorization: Bearer <key>",
@@ -84,6 +89,8 @@ const EMPTY_MODEL_FORM = {
   api_key: "",
   user_agent: "",
   max_tokens: "",
+  price_input: "",
+  price_output: "",
   is_default: false,
   auth_header: "bearer",
   api_format: "chat/completions",
@@ -98,6 +105,15 @@ function parseMaxTokens(raw: string): number | null {
   return n;
 }
 
+/** 单价（每 1M token）。空串 = 没配价（用量统计费用算 0）。非法/负值当没配价。 */
+function parsePrice(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return n;
+}
+
 export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => void }) {
   const { data: llmConfigs } = useLLMConfigs();
   const { data: providers } = useLLMProviders();
@@ -109,6 +125,8 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
     api_key: "",
     user_agent: "",
     max_tokens: "",
+    price_input: "",
+    price_output: "",
     is_default: false,
     // §3.1 反查供应商的输入项：认证字段 / api 格式。只用于反查匹配，
     // 匹配结果落在 provider 上（运行期的 protocol / 认证头由 provider 预设决定），故不入库。
@@ -129,6 +147,81 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
   // §3.1 反查供应商：按 base_url 失焦时反查并套用预设 + 命中提示
   const [matchHint, setMatchHint] = useState<{ label: string; by: string } | null>(null);
   const [matching, setMatching] = useState(false);
+  // 用量统计弹窗
+  const [usageOpen, setUsageOpen] = useState(false);
+  // 自动获取单价进行中
+  const [resolvingPrice, setResolvingPrice] = useState(false);
+  // 自动检测供应商进行中 + 结果提示
+  const [detecting, setDetecting] = useState(false);
+  const [detectHint, setDetectHint] = useState("");
+
+  /** 一键自动检测：按 base_url(+Key) 轮试 /models 端点，探通后套供应商 + 模型列表。 */
+  async function handleAutoDetect() {
+    if (!modelForm.base_url.trim()) {
+      toastError("请先填 API 地址再自动检测");
+      return;
+    }
+    setDetecting(true);
+    setDetectHint("");
+    setAuthHint("");
+    try {
+      const r = await autoDetectProvider({
+        config_id: editingModelId ?? undefined,
+        provider: modelForm.provider,
+        base_url: modelForm.base_url.trim(),
+        api_key: modelForm.api_key.trim() || undefined,
+        user_agent: modelForm.user_agent.trim() || undefined,
+      });
+      const matchedPreset = providers?.find((p) => p.value === r.provider);
+      const detectedShape = matchedPreset?.auth_header;
+      setModelForm((f) => ({
+        ...f,
+        provider: r.provider,
+        model: f.model.trim() || r.models[0] || f.model,
+        auth_header: detectedShape ?? f.auth_header,
+        api_format: matchedPreset?.api_format ?? f.api_format,
+      }));
+      setModelOptions(r.models);
+      const byText = MATCHED_BY_LABELS[r.matched_by] ?? r.matched_by;
+      setMatchHint({ label: r.provider_label, by: `自动检测 · ${byText} · 鉴权 ${r.auth_style}` });
+      setDetectHint(
+        `探通 ${r.endpoint} · ${r.models.length} 个模型` +
+        (r.provider === "custom" ? " · 未识别出门户，按 OpenAI 兼容处理" : "")
+      );
+      toastSuccess(`检测成功：${r.provider_label}（${byText}）`);
+    } catch (e) {
+      setDetectHint("");
+      toastError("自动检测失败：" + apiErrorMessage(e));
+    } finally {
+      setDetecting(false);
+    }
+  }
+
+  async function autoResolvePrice() {
+    const model = modelForm.model.trim();
+    if (!model) {
+      toastError("请先填模型名再自动获取单价");
+      return;
+    }
+    setResolvingPrice(true);
+    try {
+      const r = await resolveModelPrice(model);
+      if (!r.found) {
+        toastError(r.message || "未找到该模型的单价，请手动填写");
+        return;
+      }
+      setModelForm((f) => ({
+        ...f,
+        price_input: r.price_input != null ? String(r.price_input) : f.price_input,
+        price_output: r.price_output != null ? String(r.price_output) : f.price_output,
+      }));
+      toastSuccess(`已匹配 ${r.matched}：输入 ${r.price_input ?? "—"} / 输出 ${r.price_output ?? "—"}（美元每 1M token）`);
+    } catch (e) {
+      toastError("获取单价失败：" + apiErrorMessage(e));
+    } finally {
+      setResolvingPrice(false);
+    }
+  }
   const currentPreset = providers?.find((p) => p.value === modelForm.provider);
   // 形态下拉的选项直接从后端预设去重，新增供应商带来的新标识自动出现在下拉里
   const authHeaderOptions = uniqueShapes(providers, "auth_header", ["bearer", "x-api-key"]);
@@ -257,6 +350,8 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
       api_key: "", // 留空 = 后端保留原 key
       user_agent: m.user_agent ?? "",
       max_tokens: m.max_tokens != null ? String(m.max_tokens) : "",
+      price_input: m.price_input != null ? String(m.price_input) : "",
+      price_output: m.price_output != null ? String(m.price_output) : "",
       is_default: m.is_default,
       auth_header: preset?.auth_header ?? "bearer",
       api_format: preset?.api_format ?? "chat/completions",
@@ -301,6 +396,8 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
         is_default: modelForm.is_default,
         enabled: true,
         max_tokens: parseMaxTokens(modelForm.max_tokens),
+        price_input: parsePrice(modelForm.price_input),
+        price_output: parsePrice(modelForm.price_output),
       };
       if (editingModelId != null) {
         await updateLLMConfig(editingModelId, {
@@ -321,7 +418,7 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
       setAuthHint("");
       setModelForm(EMPTY_MODEL_FORM);
     } catch (e) {
-      alert("保存失败:" + apiErrorMessage(e));
+      toastError("保存失败:" + apiErrorMessage(e));
     } finally {
       setSavingModel(false);
     }
@@ -345,7 +442,7 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
         setModelForm((form) => ({ ...form, model: result.models[0] }));
       }
     } catch (e) {
-      alert("获取模型失败:" + apiErrorMessage(e));
+      toastError("获取模型失败:" + apiErrorMessage(e));
     } finally {
       setLoadingModels(false);
     }
@@ -355,7 +452,7 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
     try {
       await setDefaultLLMConfig(m.id);
     } catch (e) {
-      alert("设为默认失败：" + apiErrorMessage(e));
+      toastError("设为默认失败：" + apiErrorMessage(e));
     }
   }
   async function handleMoveModel(m: LLMConfigItem, delta: -1 | 1) {
@@ -369,7 +466,7 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
     try {
       await reorderLLMConfigs(ids);
     } catch (e) {
-      alert("调整顺序失败：" + apiErrorMessage(e));
+      toastError("调整顺序失败：" + apiErrorMessage(e));
     } finally {
       setReordering(false);
     }
@@ -379,7 +476,7 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
     try {
       await deleteLLMConfig(m.id);
     } catch {
-      alert("删除失败");
+      toastError("删除失败");
     }
   }
 
@@ -450,6 +547,14 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
       render: (m) => <span className="font-mono text-caption text-muted-foreground">{m.base_url || "—"}</span>,
     },
     {
+      key: "created_by_name",
+      title: "创建人",
+      // 系统配置（created_by=null）没有创建人，显示「系统」而不是留空
+      render: (m) => (
+        <span className="text-small text-muted-foreground">{m.created_by_name || "系统"}</span>
+      ),
+    },
+    {
       key: "has_key",
       title: "Key",
       width: "90px",
@@ -484,32 +589,57 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
       width: "120px",
       render: (m) => (
         <span className="flex items-center gap-1">
-          {!m.is_default && (
-            <button
-              onClick={() => handleSetDefaultModel(m)}
-              className="text-faint-foreground transition-colors hover:text-primary"
-              aria-label="设为默认"
-              title="设为默认"
-            >
-              <Star className="h-4 w-4" />
-            </button>
+          {m.editable === false ? (
+            // 后端 editable=false：既非本人（或系统配置），或没有 llm:manage。
+            // 这里只做体验禁用——真正的边界在后端，点了也必然 403。
+            <span className="text-small text-faint-foreground">只读</span>
+          ) : (
+            <>
+              {!m.is_default && (
+                <button
+                  onClick={() => handleSetDefaultModel(m)}
+                  className="text-faint-foreground transition-colors hover:text-primary"
+                  aria-label="设为默认"
+                  title="设为默认"
+                >
+                  <Star className="h-4 w-4" />
+                </button>
+              )}
+              <button
+                onClick={() => openEditModel(m)}
+                className="text-faint-foreground transition-colors hover:text-foreground"
+                aria-label="编辑"
+                title="编辑"
+              >
+                <Pencil className="h-4 w-4" />
+              </button>
+              <button
+                onClick={() => handleDeleteModel(m)}
+                className="text-faint-foreground transition-colors hover:text-destructive"
+                aria-label="删除"
+                title="删除"
+              >
+                <Trash2 className="h-4 w-4" />
+              </button>
+            </>
           )}
-          <button
-            onClick={() => openEditModel(m)}
-            className="text-faint-foreground transition-colors hover:text-foreground"
-            aria-label="编辑"
-            title="编辑"
-          >
-            <Pencil className="h-4 w-4" />
-          </button>
-          <button onClick={() => handleDeleteModel(m)} className="text-faint-foreground transition-colors hover:text-destructive" aria-label="删除" title="删除">
-            <Trash2 className="h-4 w-4" />
-          </button>
         </span>
       ),
     },
   ];
 
+  const editingModelRef = useRef(editingModelId); editingModelRef.current = editingModelId;
+  async function bulkDeleteModel(m: LLMConfigItem) {
+    await deleteLLMConfig(m.id);
+    if (editingModelRef.current === m.id) { setModelOpen(false); setEditingModelId(null); }
+  }
+  const bulk = useBulkSelection((llmConfigs ?? []).filter((m) => m.editable !== false), "llm-configs");
+  const setBulkEnabled = (m: LLMConfigItem, enabled: boolean) => updateLLMConfig(m.id, {
+    name: m.name, provider: m.provider, model: m.model, base_url: m.base_url ?? "",
+    user_agent: m.user_agent ?? "", is_default: m.is_default, priority: m.priority,
+    max_tokens: m.max_tokens, price_input: m.price_input, price_output: m.price_output,
+    enabled,
+  });
   const llmWithId = (llmConfigs ?? []).map((m) => ({ ...m, id: m.id }));
   const hasModelKey = Boolean(modelForm.api_key.trim()) || (editingModelId != null && editingHasKey);
   const canSaveModel = Boolean(
@@ -543,6 +673,9 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
                 title="大模型配置列表"
                 action={
                   <div className="flex items-center gap-2">
+                    <Button variant="default" size="sm" onClick={() => setUsageOpen(true)}>
+                      <BarChart3 className="h-3.5 w-3.5" /> 用量统计
+                    </Button>
                     <Button variant="default" size="sm" onClick={onOpenCcImport}>
                       <Shuffle className="h-3.5 w-3.5" /> 从 cc-switch 导入
                     </Button>
@@ -559,10 +692,27 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
                 <ArrowDown className="mx-0.5 inline h-3 w-3" />调整。
                 「默认」只决定对话里不指定模型时先用谁，与顺序独立。
               </p>
-              <Table columns={modelColumns} data={llmWithId} />
+              <BulkToolbar selection={bulk} actions={[
+                { label: "批量启用", eligible: (m) => m.editable !== false && !m.enabled, run: (m) => setBulkEnabled(m, true) },
+                { label: "批量停用", eligible: (m) => m.editable !== false && m.enabled, confirm: "停用所选配置？使用这些配置的对话与向量化可能不可用。", run: (m) => setBulkEnabled(m, false) },
+                { label: "批量删除", danger: true, eligible: (m) => m.editable !== false, confirm: "删除所选模型配置？此操作不可恢复。", run: bulkDeleteModel },
+              ]} />
+              <Table columns={modelColumns} data={llmWithId} selection={bulk} />
             </>
           )}
         </div>
+
+      {/* 用量统计弹窗：复用 /ai/usage 页面主体（embedded 模式隐藏自带标题） */}
+      <Modal
+        open={usageOpen}
+        onClose={() => setUsageOpen(false)}
+        title="AI 用量统计"
+        width="max-w-6xl"
+      >
+        <div className="max-h-[75vh] overflow-auto">
+          <AiUsagePanel embedded />
+        </div>
+      </Modal>
 
       {/* 新增/编辑大模型弹窗（复用同一 Modal，editingModelId 区分） */}
       <Modal
@@ -591,7 +741,20 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
             />
           </div>
           <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">提供商</label>
+            <div className="mb-1.5 flex items-center justify-between">
+              <label className="block text-small text-muted-foreground">提供商</label>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={handleAutoDetect}
+                disabled={detecting || !modelForm.base_url.trim() || !canProbe}
+                title="按 base_url + Key 轮试 /models 端点，自动识别供应商并填入模型列表"
+              >
+                {detecting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wand2 className="h-3.5 w-3.5" />}
+                自动检测
+              </Button>
+            </div>
             <Select
               className="w-full"
               value={modelForm.provider}
@@ -603,6 +766,9 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
                 </option>
               ))}
             </Select>
+            {detectHint && (
+              <p className="mt-1 text-caption text-muted-foreground">{detectHint}</p>
+            )}
           </div>
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">模型名称</label>
@@ -752,6 +918,47 @@ export function LlmConfigSection({ onOpenCcImport }: { onOpenCcImport: () => voi
               留空则不覆盖供应商默认。Anthropic 未填时仍发 2048；长列表/长文建议填 8192 或 16384。
             </p>
           </div>
+          <div className="flex items-center justify-between">
+            <span className="text-small text-muted-foreground">模型单价</span>
+            <Button
+              variant="default"
+              size="sm"
+              onClick={autoResolvePrice}
+              disabled={resolvingPrice || !modelForm.model.trim()}
+            >
+              {resolvingPrice ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+              自动获取
+            </Button>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1.5 block text-small text-muted-foreground">输入单价(可选)</label>
+              <Input
+                className="w-full"
+                type="number"
+                min={0}
+                step="any"
+                value={modelForm.price_input}
+                onChange={(e) => setModelForm({ ...modelForm, price_input: e.target.value })}
+                placeholder="每 100 万 token，如 2.5"
+              />
+            </div>
+            <div>
+              <label className="mb-1.5 block text-small text-muted-foreground">输出单价(可选)</label>
+              <Input
+                className="w-full"
+                type="number"
+                min={0}
+                step="any"
+                value={modelForm.price_output}
+                onChange={(e) => setModelForm({ ...modelForm, price_output: e.target.value })}
+                placeholder="每 100 万 token，如 10"
+              />
+            </div>
+          </div>
+          <p className="-mt-2 text-caption text-faint-foreground">
+            「自动获取」按模型名从公开价格表（LiteLLM）查美元单价填入；查不到就手填。单价按「每 100 万 token」计，用量统计据此算费用趋势；留空则费用计 0。
+          </p>
           <div className="flex items-center justify-between">
             <span className="text-small text-muted-foreground">设为默认模型</span>
             <Switch

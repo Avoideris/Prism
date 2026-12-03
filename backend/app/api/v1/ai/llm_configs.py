@@ -8,12 +8,12 @@ from pathlib import Path
 from urllib.parse import urlparse
 import httpx
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.auth import require_permission
 from app.core.exceptions import BadRequestError, NotFoundError
-from app.core.httpclient import host_of, is_local_host
+from app.core.httpclient import host_of, is_local_host, is_metadata_host
 from app.database import get_db
 from app.models.ai import LLMConfig
 from app.models.system import User
@@ -22,21 +22,13 @@ from app.services.llm_credentials import has_api_key, read_api_key, store_api_ke
 from app.services.llm_presets import LLM_PROVIDER_PRESETS, PRESETS_BY_VALUE as _PRESETS_BY_VALUE, preset_for
 router = APIRouter()
 # ==================== 供应商预设 ====================
-# 预设数据与"取预设"的三个纯函数已下沉到 app/services/llm_presets.py：知识库向量化要按
-# 同一套预设解析 base_url 与 protocol，留在这里会让 services 反向 import 路由成环
-# （ai.py → services.knowledge → ai.py）。本模块顶部按旧名 import，调用点与既有测试
-# 的 import 路径都不变。
-#
-# custom（兜底预设）的形态就是"通用形态"：bearer + chat/completions 绝大多数供应商都这样，
-# 拿它去认某一家纯属瞎猜。反查时单独出现、成对出现都一律视为"没给出有效线索"。
+# 预设数据与取预设的纯函数已下沉到 app/services/llm_presets.py，避免 services 反向 import 路由成环。
+# custom（兜底预设）是通用形态（bearer + chat/completions），反查时一律视为"没给出有效线索"。
 _GENERIC_AUTH_HEADER = _PRESETS_BY_VALUE["custom"]["auth_header"]
 _GENERIC_API_FORMAT = _PRESETS_BY_VALUE["custom"]["api_format"]
 
-# 参与反查的候选集：排除 custom（兜底）与 matchable=False 的预设。
-# 后者是"地址由用户自己给"的形态（Anthropic 中转、cc-switch 本地代理），没有可识别
-# 指纹，放进候选只会**削弱**已有匹配：x-api-key / v1/messages 原本唯一命中 claude，
-# 多两条同形态预设后 len(hits)==1 不再成立，会退化成兜底；127.0.0.1 那条还会把
-# 本地 Ollama（localhost:11434）的相邻网段误导到 cc-switch 代理上。
+# 参与反查的候选集：排除 custom（兜底）与 matchable=False（地址由用户自己给、无指纹）的预设，
+# 后者放进来只会削弱已有唯一匹配
 _MATCH_CANDIDATES = [
     p for p in LLM_PROVIDER_PRESETS if p["value"] != "custom" and p.get("matchable", True)
 ]
@@ -55,15 +47,8 @@ def match_provider_by_input(
 ) -> dict:
     """按用户输入反查供应商预设（§3.1 新能力）。
 
-    匹配优先级：
-      1. base_url 域名命中某预设的 base_url 主机 → 最可靠，直接套用该预设。
-      2. api_key 前缀指纹命中（`sk-ant-` 是 Anthropic 官方 Key 形态）。
-      3. auth_header + api_format 两标识联合命中（如 x-api-key + v1/messages → claude）。
-      4. 仅 auth_header 或仅 api_format 单标识命中，且唯一时套用。
-      5. 都命中不了 → 返回 OpenAI 兼容通用形态兜底（protocol=openai / chat/completions / bearer）。
-
-    返回的是一个**预设副本**并附带 `matched_by` 说明命中依据，供前端提示或后端套用。
-    api_key 只读前缀、不回显、不外发（真正的 Key 外发口子在探测端点，见 _remote_probe_values）。
+    优先级：base_url 域名 → api_key 前缀指纹 → auth_header+api_format 联合 → 单标识唯一命中 → OpenAI 兼容兜底。
+    返回预设副本并附 matched_by。api_key 只读前缀、不回显、不外发。
     """
     bh = _host_of(base_url)
     ah = (auth_header or "").strip().lower()
@@ -73,7 +58,13 @@ def match_provider_by_input(
     if bh:
         for p in _MATCH_CANDIDATES:
             ph = _host_of(p["base_url"])
-            if ph and (bh == ph or bh.endswith("." + ph) or ph.endswith("." + bh)):
+            # bh.endswith("."+ph)：用户填子域、预设是父域；ph.endswith("."+bh)：反过来，
+            # 但要求 bh 至少带一个点（是真实域名而非裸 TLD），否则 "com" 会命中 api.openai.com。
+            if ph and (
+                bh == ph
+                or bh.endswith("." + ph)
+                or ("." in bh and ph.endswith("." + bh))
+            ):
                 out = dict(p)
                 out["matched_by"] = "base_url"
                 return out
@@ -84,8 +75,7 @@ def match_provider_by_input(
         out["matched_by"] = "api_key"
         return out
 
-    # 3) auth_header + api_format 联合命中（两个都是通用形态时不算线索，否则会把
-    #    自建 OpenAI 兼容网关误判成 OpenAI 官方——连 base_url 都会被套成官方地址）
+    # 3) auth_header + api_format 联合命中（都是通用形态时不算线索，否则会把自建网关误判成官方）
     if ah and af and not (ah == _GENERIC_AUTH_HEADER and af == _GENERIC_API_FORMAT):
         for p in _MATCH_CANDIDATES:
             if p["auth_header"] == ah and p["api_format"] == af:
@@ -134,6 +124,9 @@ class LLMConfigBaseIn(BaseModel):
     priority: int = 100
     # 单轮生成上限。None = 未配置：Anthropic 调用层仍发 2048，OpenAI 兼容不传该字段。
     max_tokens: int | None = Field(default=None, ge=1, le=200000)
+    # 计价单价（每 100 万 token 的金额，货币无关数字）。None = 没配价，用量统计费用算 0。
+    price_input: float | None = Field(default=None, ge=0)
+    price_output: float | None = Field(default=None, ge=0)
 
 
 class LLMConfigCreateIn(LLMConfigBaseIn):
@@ -143,40 +136,64 @@ class LLMConfigUpdateIn(LLMConfigBaseIn):
     api_key: str | None = None
 
 
-class LLMConfigOut(BaseModel):
-    id: int
-    name: str
-    provider: str
-    model: str
-    base_url: str | None
-    user_agent: str | None
-    enabled: bool
-    is_default: bool
-    priority: int = 100
-    # 安全：不返回明文 key，只返回是否已配置
-    has_key: bool = False
-    # 来源标记（"cc-switch" / None），列表页据此打标，也让"重复导入"看得见
-    source: str | None = None
-    max_tokens: int | None = None
-
-    model_config = ConfigDict(from_attributes=True)
+def _viewer_permissions(user: User) -> set[str]:
+    """用户所绑角色的权限点并集（逗号分隔串），供出参与写守卫对齐。"""
+    owned: set[str] = set()
+    for role in getattr(user, "roles", None) or []:
+        for p in (role.permissions or "").split(","):
+            p = p.strip()
+            if p:
+                owned.add(p)
+    return owned
 
 
-def _to_llm_out(c: LLMConfig) -> dict:
+def _to_llm_out(
+    c: LLMConfig, *, viewer: User | None = None, creator_name: str | None = None
+) -> dict:
+    """序列化配置。viewer 给了就按归属脱敏：非 admin 且非创建人的行 base_url 置 None。
+
+    `creator_name` 由调用方查好传入（列表批量查、单条直查），避免这里逐行回表。
+    """
+    is_admin = viewer is not None and bool(getattr(viewer, "is_superuser", False))
+    owner_id = getattr(c, "created_by", None)
+    # 写接口要 llm:manage（已断 ai:manage 兼容别名）：没有这个点的人即便碰上系统配置
+    # （created_by=NULL）也改不动。出参必须与守卫对齐，否则前端会渲染一个点了必然 403 的按钮。
+    holds_llm_manage = viewer is not None and (
+        is_admin or bool({"llm:manage"} & _viewer_permissions(viewer))
+    )
+    can_see_url = viewer is None or is_admin or owner_id is None or owner_id == viewer.id
+    can_manage = viewer is None or is_admin or owner_id in (None, viewer.id)
     return {
         "id": c.id,
         "name": c.name,
         "provider": c.provider,
         "model": c.model,
-        "base_url": c.base_url,
-        "user_agent": c.user_agent,
+        # 归属脱敏：系统配置（created_by=NULL）与本人配置可见；他人配置对普通用户隐藏地址
+        "base_url": c.base_url if can_see_url else None,
+        "user_agent": c.user_agent if can_see_url else None,
         "enabled": c.enabled,
         "is_default": c.is_default,
         "priority": c.priority if c.priority is not None else 100,
         "has_key": has_api_key(c.api_key),
         "source": c.source,
         "max_tokens": c.max_tokens,
+        "price_input": c.price_input,
+        "price_output": c.price_output,
+        "created_by": owner_id,
+        "created_by_name": creator_name,
+        # editable＝写接口守卫的镜像（归属 + llm:manage），前端据此禁用编辑/删除按钮；
+        # can_manage 保持旧语义（只读归属维度）不删，避免任何存量消费者行为改变。
+        "editable": viewer is None or (can_manage and holds_llm_manage),
+        "can_manage": can_manage,
     }
+
+
+async def _creator_name(db: AsyncSession, user_id: int | None) -> str | None:
+    """created_by → 用户名；系统配置（None）返回 None。单条出参用它。"""
+    if user_id is None:
+        return None
+    row = await db.get(User, user_id)
+    return row.username if row else None
 
 
 class LLMRemoteProbeIn(BaseModel):
@@ -187,11 +204,79 @@ class LLMRemoteProbeIn(BaseModel):
     user_agent: str | None = None
 
 
+
+# ==================== 自动检测（参考 pi-model-sync 的 fetch_models 思路） ====================
+
+def _auto_detect_endpoints(base_url: str) -> list[str]:
+    """从 base_url 推导所有值得一试的 /models 端点（pi-model-sync list_endpoints 同思路）。"""
+    import re as _re
+
+    base = base_url.strip().rstrip("/")
+    out: list[str] = []
+    m = _re.search(r"/v\d+(?:beta)?$", base, flags=_re.IGNORECASE)
+    if m:
+        out.append(f"{base}/models")
+        # 已带版本号的再试一次「补 /v1」的变体（oneapi 常见 /v1/models）
+        out.append(f"{base[: m.start()]}/v1/models")
+    else:
+        out.append(f"{base}/v1/models")
+        out.append(f"{base}/models")
+    # 去重保序
+    seen: set[str] = set()
+    uniq = [u for u in out if not (u in seen or seen.add(u))]
+    return uniq
+
+
+def _auto_detect_header_variants(api_key: str, user_agent: str) -> list[tuple[str, dict]]:
+    """鉴权头候选：Bearer（OpenAI 兼容系）→ x-api-key+version（Anthropic 系）→ 双头并上。
+
+    无 Key 时只发裸头——很多网关 /models 不设防，照样能探出形态。
+    """
+    base = {"Accept": "application/json", "User-Agent": user_agent}
+    variants: list[tuple[str, dict]] = []
+    if api_key:
+        variants.append(("bearer", {**base, "Authorization": f"Bearer {api_key}"}))
+        variants.append(
+            ("x-api-key", {**base, "x-api-key": api_key, "anthropic-version": "2023-06-01"})
+        )
+    else:
+        variants.append(("anonymous", dict(base)))
+    return variants
+
+
+def _guess_provider_from_probe(
+    endpoint: str, auth_style: str, models: list[str], base_url: str
+) -> tuple[str, str]:
+    """从探测结果反推供应商 value + 依据（pi-model-sync guess_api_type 同思路）。
+
+    判据按可靠性排：命中端点域名（预设表内）> 认出的鉴权头 > 模型名指纹（claude 系）。
+    都不中就回 custom（OpenAI 兼容网关兜底）。
+    """
+    # 1) 地址命中预设（直接复用既有反查：它已处理子域/父域两种方向）
+    by_url = match_provider_by_input(base_url=base_url)
+    if by_url.get("matched_by") == "base_url":
+        return by_url["value"], "base_url"
+    # 2) 模型名指纹：模型列表里有 claude 系且 x-api-key 通了 → Anthropic 形态
+    joined = " ".join(models).lower()
+    has_claude = "claude" in joined
+    if has_claude and auth_style == "x-api-key":
+        return "claude_compatible", "models+auth"
+    if has_claude:
+        return "claude_compatible", "models"
+    # 3) x-api-key 通而 bearer 不通 → Anthropic 兼容网关
+    if auth_style == "x-api-key":
+        return "claude_compatible", "auth_style"
+    # 4) OpenAI 兼容网关兜底
+    return "custom", "endpoint"
+
 def _validated_remote_base(base_url: str) -> str:
     value = base_url.strip().rstrip("/")
     parsed = urlparse(value)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise BadRequestError("API 地址必须是有效的 http/https URL")
+    # 云实例元数据端点（169.254.169.254 等）绝不放行：SSRF 头号目标，能换取实例 IAM 凭证
+    if is_metadata_host(parsed.hostname or ""):
+        raise BadRequestError("API 地址不能指向云实例元数据端点")
     return value
 
 
@@ -224,9 +309,7 @@ def _origin_of(url: str) -> tuple[str, str, int] | None:
 def _same_remote_origin(candidate: str, stored: str) -> bool:
     """探测目标是否就是这条配置自己的地址（主机与端口必须完全一致）。
 
-    路径可以不同（补 /v1 之类是正常的）；scheme 只放行 http→https 这一个方向的升级，
-    且升级要求两侧都在各自默认端口上（与 httpx is_https_redirect 同口径）。反向降级
-    绝不放行——那会把 Key 明文发出去。
+    路径可不同；scheme 只放行 http→https 升级（两侧都在默认端口），反向降级绝不放行以免 Key 明文外发。
     """
     a, b = _origin_of(candidate), _origin_of(stored)
     if not a or not b:
@@ -251,11 +334,7 @@ async def _remote_probe_values(
     provider = (data.provider or (cfg.provider if cfg else "custom")).strip().lower()
     if not api_key and preset_for(provider).get("requires_key", True):
         raise BadRequestError("API Key 不能为空")
-    # 复用库里已存的 Key 时，只允许探测这条配置自己的地址。
-    # 已存 Key 从不回显（列表只给 has_key），但探测会把它塞进请求头发给调用方指定的
-    # base_url——不锁同源，任何登录用户都能把别人存的 Key 探测到自己的收集端点上去。
-    # 想换地址探测就自己带 Key：能提供 Key 的人本来就知道 Key，不构成泄露。
-    # 没 Key 可复用时（requires_key=False 的本地网关）同源锁不适用。
+    # 复用库里已存 Key 时只允许探测这条配置自己的地址：不锁同源会被人探到自己的收集端点。想换地址探测就自己带 Key。
     if api_key and not requested_key and not _same_remote_origin(base_url, cfg.base_url if cfg else ""):
         raise BadRequestError(
             "使用已保存的 API Key 时只能探测该配置自身的 API 地址；换成其他地址请一并填写 API Key"
@@ -328,10 +407,7 @@ async def _probe_get(
 ) -> httpx.Response:
     """带 Key 的 GET：跳转自己跟，且不许跨源跳。
 
-    httpx 自动跟跳转时只剥 Authorization，不认识 x-api-key（Anthropic 形态）——
-    远端一个 302 就能把 Key 带去别的域名，同源校验也就白做了。这里改成自己跟：
-    同源跳转（含 http→https 升级）正常跟，跨源直接停下报错；真要探那个域名，
-    让用户把 base_url 填成它、Key 自己带。
+    httpx 自动跟跳转时只剥 Authorization，不认 x-api-key，远端一个 302 就能把 Key 带去别的域名。这里自己跟：同源跳转正常跟，跨源停下报错。
     """
     current = url
     for _ in range(_MAX_PROBE_REDIRECTS + 1):
@@ -352,9 +428,7 @@ async def _get_first_remote_json(
     urls: list[str], headers: dict
 ) -> tuple[str, object]:
     failures: list[str] = []
-    # 本机/内网网关（Ollama、vLLM、one-api 之类自建的）不能走系统代理：Windows 的系统代理
-    # 设置会把 127.0.0.1 一起代走，httpx 又不认 OS 的 proxy_bypass，用户只能看到一个莫名的
-    # 502。这类地址直连——OS 自己的 bypass 规则本来也说该直连。
+    # 本机/内网网关直连、不走系统代理：Windows 系统代理会把 127.0.0.1 也代走，httpx 又不认 OS 的 proxy_bypass，只会看到莫名 502
     direct = _is_local_host(_host_of(next((u for u in urls if u), "")))
     async with httpx.AsyncClient(
         timeout=20, follow_redirects=False, trust_env=not direct
@@ -413,7 +487,7 @@ def _extract_remote_models(payload: object) -> list[str]:
 
 
 @router.get("/llm-providers")
-async def list_llm_providers(_: User = Depends(require_permission("ai:manage"))):
+async def list_llm_providers(_: User = Depends(require_permission("llm:manage"))):
     """可选供应商预设：前端下拉选项 + 默认 base_url / 模型示例 / 是否必填 key。
 
     新增 OpenAI 兼容供应商只需改 LLM_PROVIDER_PRESETS，前端自动跟随。
@@ -421,9 +495,165 @@ async def list_llm_providers(_: User = Depends(require_permission("ai:manage")))
     return {"code": 200, "message": "success", "data": LLM_PROVIDER_PRESETS}
 
 
+# ==================== 自动获取模型单价（LiteLLM 价格表） ====================
+# LiteLLM 社区维护的开源价格表：4000+ 模型的 input/output 每 token 价（美元）。
+# GitHub raw 在本服务器被重置连接，走 jsdelivr CDN 镜像（实测可达）。
+_PRICE_TABLE_URL = (
+    "https://cdn.jsdelivr.net/gh/BerriAI/litellm@main/model_prices_and_context_window.json"
+)
+# 进程内缓存：{"at": 时间戳, "data": {model: {...}}}。24h 内不重复拉（价格变动很慢）。
+_price_cache: dict = {"at": 0.0, "data": None}
+_PRICE_TTL_SECONDS = 24 * 3600
+
+
+async def _load_price_table() -> dict:
+    """拉取并缓存 LiteLLM 价格表。拉取失败时若有旧缓存就用旧的，否则抛。"""
+    import time as _time
+
+    now = _time.time()
+    if _price_cache["data"] is not None and now - _price_cache["at"] < _PRICE_TTL_SECONDS:
+        return _price_cache["data"]
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+            resp = await client.get(_PRICE_TABLE_URL)
+            resp.raise_for_status()
+            data = resp.json()
+        if not isinstance(data, dict):
+            raise BadRequestError("价格表格式异常")
+        _price_cache["data"] = data
+        _price_cache["at"] = now
+        return data
+    except Exception as exc:  # noqa: BLE001
+        if _price_cache["data"] is not None:
+            return _price_cache["data"]  # 网络抖动时退回旧缓存，别让功能完全不可用
+        raise BadRequestError(f"获取价格表失败：{exc}")
+
+
+def _match_price_entry(table: dict, model: str) -> tuple[str | None, dict | None]:
+    """按模型名在价格表里多策略匹配，返回 (命中键, 条目)。
+
+    1) 精确命中；2) 带/不带 provider 前缀互找（deepseek-chat ↔ deepseek/deepseek-chat）；
+    3) 大小写不敏感的后缀/子串兜底。都不中返回 (None, None)。
+    """
+    name = (model or "").strip()
+    if not name:
+        return None, None
+    if name in table:
+        return name, table[name]
+    # 去掉或补上 provider 前缀再找
+    bare = name.split("/", 1)[1] if "/" in name else name
+    if bare in table:
+        return bare, table[bare]
+    for key in table:
+        if "/" in key and key.split("/", 1)[1] == bare:
+            return key, table[key]
+    # 大小写不敏感兜底：键的末段等于模型名
+    low = name.lower()
+    for key in table:
+        tail = key.split("/", 1)[1] if "/" in key else key
+        if tail.lower() == low:
+            return key, table[key]
+    return None, None
+
+
+@router.get("/llm-configs/resolve-price")
+async def resolve_model_price(
+    model: str,
+    _: User = Depends(require_permission("llm:manage")),
+):
+    """按模型名从 LiteLLM 价格表查单价，换算成「每 100 万 token 美元」返回。
+
+    匹配不到返回 found=false + 提示；前端据此填入输入/输出单价两格或提示手填。
+    """
+    model = (model or "").strip()
+    if not model:
+        raise BadRequestError("请先填模型名再获取单价")
+    table = await _load_price_table()
+    matched_key, entry = _match_price_entry(table, model)
+    if not entry:
+        return {
+            "code": 200,
+            "message": "未在价格表里找到该模型，请手动填写单价",
+            "data": {"found": False, "matched": None, "price_input": None, "price_output": None},
+        }
+    # LiteLLM 的 *_cost_per_token 是「每 token 美元」；×1e6 得「每 100 万 token 美元」。
+    in_per_token = entry.get("input_cost_per_token")
+    out_per_token = entry.get("output_cost_per_token")
+    price_input = round(float(in_per_token) * 1_000_000, 6) if isinstance(in_per_token, (int, float)) else None
+    price_output = round(float(out_per_token) * 1_000_000, 6) if isinstance(out_per_token, (int, float)) else None
+    return {
+        "code": 200,
+        "message": "success",
+        "data": {
+            "found": price_input is not None or price_output is not None,
+            "matched": matched_key,
+            "price_input": price_input,
+            "price_output": price_output,
+        },
+    }
+
+
+@router.post("/llm-configs/auto-detect")
+async def auto_detect_provider(
+    data: LLMRemoteProbeIn,
+    _: User = Depends(require_permission("llm:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """一键自动检测：多端点 × 多鉴权头轮试，探通后反推供应商并带回模型列表。
+
+    参考 pi-model-sync 的 fetch_models：用户只填 base_url（可带 Key），后端轮试
+    `/v1/models`、`/models` × Bearer、x-api-key，谁先 200 谁说了算；再按
+    域名/鉴权头/模型名指纹反推供应商（matched_by 说明依据），前端一键套用。
+    """
+    base_url, api_key, _provider, user_agent = await _remote_probe_values(data, db)
+    endpoints = _auto_detect_endpoints(base_url)
+    variants = _auto_detect_header_variants(api_key, user_agent)
+
+    errors: list[str] = []
+    direct = _is_local_host(_host_of(base_url))
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=not direct) as client:
+        for style_label, headers in variants:
+            for url in endpoints:
+                try:
+                    response = await _probe_get(client, url, headers)
+                except httpx.RequestError as exc:
+                    errors.append(f"{url} [{style_label}] {type(exc).__name__}")
+                    continue
+                except BadRequestError as exc:
+                    errors.append(f"{url} [{style_label}] {exc.message}")
+                    continue
+                if response.status_code != 200:
+                    errors.append(f"{url} [{style_label}] HTTP {response.status_code}")
+                    continue
+                try:
+                    payload = response.json()
+                except Exception:  # noqa: BLE001
+                    errors.append(f"{url} [{style_label}] 响应不是 JSON")
+                    continue
+                models = _extract_remote_models(payload)
+                if not models:
+                    errors.append(f"{url} [{style_label}] 模型列表为空")
+                    continue
+                provider_value, matched_by = _guess_provider_from_probe(url, style_label, models, base_url)
+                preset = _PRESETS_BY_VALUE.get(provider_value, {})
+                return {
+                    "code": 200,
+                    "message": "检测成功",
+                    "data": {
+                        "provider": provider_value,
+                        "provider_label": preset.get("label", provider_value),
+                        "matched_by": matched_by,
+                        "auth_style": style_label,
+                        "endpoint": url,
+                        "models": models[:200],
+                        "probe_errors": errors[-5:],
+                    },
+                }
+    raise BadRequestError("自动检测失败，所有端点都没探通：" + "；".join(errors[-5:]))
+
 @router.post("/llm-providers/match")
 async def match_provider(
-    data: ProviderMatchIn, _: User = Depends(require_permission("ai:manage"))
+    data: ProviderMatchIn, _: User = Depends(require_permission("llm:manage"))
 ):
     """按用户输入反查供应商预设（§3.1 新能力）。
 
@@ -441,7 +671,7 @@ async def match_provider(
 
 @router.get("/llm-configs")
 async def list_llm_configs(
-    _: User = Depends(require_permission("ai:manage")), db: AsyncSession = Depends(get_db)
+    current: User = Depends(require_permission("llm:manage")), db: AsyncSession = Depends(get_db)
 ):
     """大模型配置列表（不返回明文 api_key）。
 
@@ -456,10 +686,23 @@ async def list_llm_configs(
             LLMConfig.id.asc(),
         )
     )
+    rows = result.scalars().all()
+    # 归属过滤：admin 看全部；普通用户只看自己创建的 + 系统配置（created_by IS NULL）。
+    # 注意只过滤**展示**——对话的故障转移序列（_failover_candidates）不受影响，否则 A 建的配置 B 用不了，聊天功能直接破。
+    if not current.is_superuser:
+        rows = [c for c in rows if c.created_by is None or c.created_by == current.id]
+    # 创建人名字批量查一次：列表要渲染"创建人"列，逐行回表在这里最容易变成 N+1
+    creator_ids = {c.created_by for c in rows if c.created_by is not None}
+    name_map: dict[int, str] = {}
+    if creator_ids:
+        owner_rows = await db.execute(select(User.id, User.username).where(User.id.in_(creator_ids)))
+        name_map = {uid: uname for uid, uname in owner_rows.all()}
     return {
         "code": 200,
         "message": "success",
-        "data": [_to_llm_out(c) for c in result.scalars().all()],
+        "data": [
+            _to_llm_out(c, viewer=current, creator_name=name_map.get(c.created_by)) for c in rows
+        ],
     }
 
 
@@ -470,7 +713,7 @@ class LLMReorderIn(BaseModel):
 @router.post("/llm-configs/reorder")
 async def reorder_llm_configs(
     data: LLMReorderIn,
-    _: User = Depends(require_permission("ai:manage")),
+    current: User = Depends(require_permission("llm:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """按传入顺序重排故障转移优先级。
@@ -485,6 +728,10 @@ async def reorder_llm_configs(
     missing = [i for i in data.ids if i not in by_id]
     if missing:
         raise NotFoundError(f"配置不存在：{missing}")
+    if not current.is_superuser and any(
+        by_id[cfg_id].created_by not in (None, current.id) for cfg_id in data.ids
+    ):
+        raise NotFoundError("配置不存在")
     for index, cfg_id in enumerate(data.ids):
         by_id[cfg_id].priority = (index + 1) * 10
     await db.commit()
@@ -495,410 +742,12 @@ async def reorder_llm_configs(
     }
 
 
-# ==================== cc-switch 导入 ====================
-# cc-switch 是本机的 Claude Code 供应商切换器，用户的一批 Anthropic 中转都配在它库里。
-# 手工往 Prism 抄一遍要抄 name/base_url/model/Key 四个字段 × N 条，抄错一个字符就是
-# 一条"配了但调不通"的配置——而调不通的表现是「模型调用失败」文本，看不出是抄错了。
-#
-# 这里只**读**它的库，一个字节都不写：cc-switch 自己正跑着，写它等于两个进程抢同一个
-# SQLite；而且它是用户切模型的命门，我们没有任何理由动。
-_CCSWITCH_SUFFIXES = {".db", ".sqlite", ".sqlite3", ".json"}
-_CCSWITCH_DEFAULTS = (
-    Path.home() / ".cc-switch" / "cc-switch.db",
-    Path.home() / ".cc-switch" / "config.json",
-)
-_CCSWITCH_MAX_JSON_BYTES = 4 * 1024 * 1024
-# providers 全表列在不同版本间增删过（现版本 18 列），只取用得上的这几列，
-# 且逐列判存在——少一列就整条 SELECT 报错的话，导入会随对方升级而随机失效。
-_CCSWITCH_WANTED_COLS = (
-    "id",
-    "app_type",
-    "name",
-    "settings_config",
-    "meta",
-    "in_failover_queue",
-    "sort_index",
-)
-
-
-def _ccswitch_path(raw: str) -> Path:
-    """把用户给的路径收敛成"可以打开的那一个文件"，越界一律拒。
-
-    这个入参是**服务端本地文件路径**，不校验的话端点就成了任意文件读取 oracle：
-    `path=C:/Users/x/.ssh/id_rsa` 被当 SQLite 打开后，报错文本本身就能区分
-    "文件不存在"和"文件存在但不是数据库"，等于一个存在性探针。三道闸：
-      1. 后缀白名单——只有 SQLite 与 JSON 两种形态能被解析，别的连打开都不必；
-      2. 必须是真实存在的**文件**（挡目录、挡 Windows 设备名）；
-      3. 绝对化之后必须仍在当前用户主目录内——cc-switch 的数据只可能在那儿。
-    第 3 条在 `resolve()` 之后判，所以"主目录里塞一个指向 C:\\Windows 的符号链接"也不行。
-    """
-    value = (raw or "").strip()
-    if not value:
-        for candidate in _CCSWITCH_DEFAULTS:
-            if candidate.is_file():
-                return candidate
-        raise BadRequestError(
-            f"没找到 cc-switch 的数据文件（默认位置：{_CCSWITCH_DEFAULTS[0]}），请手填路径"
-        )
-    try:
-        path = Path(os.path.expandvars(os.path.expanduser(value))).resolve()
-        home = Path.home().resolve()
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise BadRequestError(f"路径无法解析：{exc}")
-    if path.suffix.lower() not in _CCSWITCH_SUFFIXES:
-        allowed = "/".join(sorted(_CCSWITCH_SUFFIXES))
-        raise BadRequestError(f"只支持读取 {allowed} 文件，收到的是「{path.suffix or '无后缀'}」")
-    if path == home or home not in path.parents:
-        raise BadRequestError(f"只允许读取当前用户主目录（{home}）下的文件")
-    if not path.is_file():
-        raise BadRequestError(f"文件不存在或不是普通文件：{path}")
-    return path
-
-
-def _query_ccswitch(conn: sqlite3.Connection) -> tuple[list[dict], list[dict]]:
-    """从已打开的连接里取出 (providers 行集, proxy_config 行集)。"""
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(providers)").fetchall()]
-    if not cols:
-        raise BadRequestError("这个 SQLite 文件里没有 providers 表，不像是 cc-switch 的数据库")
-    picked = [c for c in _CCSWITCH_WANTED_COLS if c in cols]
-    if "app_type" not in picked or "settings_config" not in picked:
-        raise BadRequestError("providers 表缺少 app_type / settings_config 列，cc-switch 版本不兼容")
-    rows = [
-        dict(zip(picked, r))
-        for r in conn.execute(f"SELECT {', '.join(picked)} FROM providers").fetchall()
-    ]
-
-    # proxy_config 是"金额与故障转移底座"那一半的依据，缺表不算错（老版本没有）
-    proxy_cols = [r[1] for r in conn.execute("PRAGMA table_info(proxy_config)").fetchall()]
-    proxies: list[dict] = []
-    if proxy_cols:
-        proxies = [
-            dict(zip(proxy_cols, r))
-            for r in conn.execute(f"SELECT {', '.join(proxy_cols)} FROM proxy_config").fetchall()
-        ]
-    return rows, proxies
-
-
-def _read_ccswitch_db(path: Path) -> tuple[list[dict], list[dict]]:
-    """只读打开 cc-switch 的库并取出需要的两张表。全程不写它一个字节。
-
-    先试 `?mode=ro`。WAL 模式的库在只读模式下仍需要能写 `-shm`，cc-switch 正在运行时
-    这一步会抛 OperationalError；此时把 db 连同 `-wal`/`-shm` 复制到临时目录再读。
-    复制是纯读操作，比 `immutable=1` 安全——后者会无视 WAL 直接读主库文件，
-    刚在 cc-switch 里改的配置有可能还只在 WAL 里，读出来是**过期数据**且毫无提示。
-    """
-    first_error: Exception | None = None
-    try:
-        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
-            return _query_ccswitch(conn)
-    except sqlite3.Error as exc:
-        first_error = exc  # 必须转存：except 块结束时 as 绑定的名字会被解绑
-
-    with tempfile.TemporaryDirectory(prefix="prism-ccswitch-") as tmp:
-        snapshot = Path(tmp) / path.name
-        try:
-            shutil.copy2(path, snapshot)
-            for side in ("-wal", "-shm"):
-                origin = path.with_name(path.name + side)
-                if origin.is_file():
-                    shutil.copy2(origin, snapshot.with_name(snapshot.name + side))
-            with closing(sqlite3.connect(f"{snapshot.as_uri()}?mode=ro", uri=True)) as conn:
-                return _query_ccswitch(conn)
-        except (OSError, sqlite3.Error) as exc:
-            raise BadRequestError(
-                f"无法读取 cc-switch 数据库（直接只读打开失败：{first_error}；"
-                f"复制快照后重试也失败：{exc}）"
-            )
-
-
-def _ccswitch_proxy_view(proxies: list[dict]) -> dict:
-    """把 proxy_config 收敛成一条"能不能拿它当底座"的判断。
-
-    只看 app_type=claude 那行：Prism 走的是 Anthropic Messages 形态，codex/gemini
-    那几行的监听端口虽然相同，但代理内部是按 app_type 分流上游的。
-
-    `enabled` 与 `proxy_enabled` 是两个开关，必须都看：实测这台机器上
-    `proxy_enabled=1` 而 `enabled=0`——只看前者会得出"代理是开的"这个错结论，
-    然后用户加完配置一发就是 connect refused，排查方向完全被带偏。
-    """
-    row = next((p for p in proxies if (p.get("app_type") or "") == "claude"), None)
-    if not row:
-        return {"available": False, "reason": "cc-switch 库里没有 claude 的 proxy_config 行"}
-    host = (row.get("listen_address") or "127.0.0.1").strip() or "127.0.0.1"
-    port = row.get("listen_port") or 15721
-    running = bool(row.get("enabled")) and bool(row.get("proxy_enabled"))
-    return {
-        "available": True,
-        "base_url": f"http://{host}:{port}",
-        "enabled": bool(row.get("enabled")),
-        "app_enabled": bool(row.get("proxy_enabled")),
-        "auto_failover": bool(row.get("auto_failover_enabled")),
-        "running": running,
-        "reason": (
-            ""
-            if running
-            else "cc-switch 里的代理开关当前是关的（proxy_config.enabled=0），"
-            "现在导进来这条配置一调用就是 connect refused —— 请先在 cc-switch 里打开代理"
-        ),
-    }
-
-
-class CCSwitchImportIn(BaseModel):
-    source: str = "db"  # "db" = 读 cc-switch.db；"json" = 老版 config.json（或直接贴内容）
-    path: str = ""  # 留空按默认位置探测（~/.cc-switch/）
-    content: str = ""  # source="json" 时可直接贴内容，不落盘、不读文件
-    app_types: list[str] | None = None  # 默认只扫 claude + openclaw
-    dry_run: bool = True  # 默认只预览：Key 会被复制进 Prism 库，这一步必须让用户先看清
-    selected: list[str] = []  # 真正要导的 ref 清单（dry_run=False 时必填）
-    include_proxy: bool = False  # 额外加一条「cc-switch 本地代理」配置
-    on_conflict: str = "skip"  # "skip" 跳过已导入过的；"update" 用 cc-switch 的值覆盖
-
-
-def _ccswitch_name(base: str, taken: set[str]) -> str:
-    """重名时加后缀。cc-switch 的备注名（"官方"、"备用"）与 Prism 里已有的很容易撞。"""
-    name = base if base not in taken else f"{base}（cc-switch）"
-    n = 2
-    while name in taken:
-        name = f"{base}（cc-switch {n}）"
-        n += 1
-    taken.add(name)
-    return name
-
-
-@router.post("/llm-configs/import/cc-switch")
-async def import_llm_configs_from_ccswitch(
-    data: CCSwitchImportIn,
-    _: User = Depends(require_permission("ai:manage")),
-    db: AsyncSession = Depends(get_db),
-):
-    """从本机 cc-switch 导入 Anthropic 中转配置（§3.1）。
-
-    两段式：`dry_run=True`（默认）只回预览清单，`dry_run=False` + `selected` 才落库。
-    分两段不是为了好看——落库意味着把 cc-switch 里的 API Key 复制进 Prism 的
-    `llm_configs.api_key`，这是一次不可逆的凭据扩散，必须让用户先看清导的是哪几条；
-    落库时由凭证服务统一加密，响应只返回掩码。
-
-    预览与落库结果里的 Key 一律只有掩码（`key_masked`），任何分支都不回显明文。
-    """
-    if data.source not in {"db", "json"}:
-        raise BadRequestError("source 只能是 db 或 json")
-    if data.on_conflict not in {"skip", "update"}:
-        raise BadRequestError("on_conflict 只能是 skip 或 update")
-
-    app_types = [t for t in (data.app_types or list(_CCS_APP_TYPES)) if t.strip()]
-    if not app_types:
-        raise BadRequestError("app_types 不能为空")
-
-    # ---- 取源数据 ----
-    proxies: list[dict] = []
-    if data.content.strip():
-        if len(data.content.encode("utf-8")) > _CCSWITCH_MAX_JSON_BYTES:
-            raise BadRequestError("粘贴的内容过大（上限 4MB）")
-        rows = _parse_ccswitch_json(data.content)
-        source_label = "（粘贴的 JSON 内容）"
-    else:
-        path = _ccswitch_path(data.path)
-        source_label = str(path)
-        if path.suffix.lower() == ".json":
-            try:
-                rows = _parse_ccswitch_json(path.read_text(encoding="utf-8"))
-            except OSError as exc:
-                raise BadRequestError(f"读取失败：{exc}")
-            except UnicodeDecodeError:
-                raise BadRequestError("文件不是 UTF-8 文本，可能选错了文件")
-        else:
-            rows, proxies = _read_ccswitch_db(path)
-
-    items = _parse_ccswitch_rows(rows, app_types)
-
-    # 被 app_types 收窄掉的条目按类型报个数：cc-switch 里通常还躺着 codex/gemini 几条，
-    # 一声不响地少列出来，用户只会以为"平台没读全"。这里如实说明有多少条、为什么不列。
-    skipped_app_types: dict[str, int] = {}
-    for row in rows:
-        app_type = (row.get("app_type") or "").strip() or "未知"
-        if app_type not in app_types:
-            skipped_app_types[app_type] = skipped_app_types.get(app_type, 0) + 1
-
-    # ---- 与库里已有配置比对 ----
-    existing = list((await db.execute(select(LLMConfig))).scalars().all())
-    by_ref = {c.source_ref: c for c in existing if c.source_ref}
-    by_shape = {
-        ((c.base_url or "").rstrip("/").lower(), (c.model or "").strip()): c
-        for c in existing
-    }
-    taken_names = {c.name for c in existing}
-
-    out: list[dict] = []
-    to_create: list[dict] = []
-    to_update: list[tuple[LLMConfig, dict]] = []
-    want = set(data.selected)
-
-    for item in items:
-        status = "needs_review"
-        note = item["reason"]
-        hit: LLMConfig | None = None
-
-        if item["importable"]:
-            # 地址校验放在这里而不是解析层：解析层是纯函数，不该管 http/https 这类
-            # 传输策略；而一条 scheme 都不对的地址导进去必然调不通。
-            try:
-                _validated_remote_base(item["base_url"])
-            except BadRequestError as exc:
-                item["importable"] = False
-                note = f"{exc.message}（cc-switch 里填的是「{item['base_url']}」）"
-
-        if item["importable"]:
-            hit = by_ref.get(item["ref"]) or by_shape.get(
-                (item["base_url"].rstrip("/").lower(), item["model"])
-            )
-            if hit is None:
-                status = "new"
-            else:
-                status = "exists"
-                note = (
-                    f"Prism 里已有同来源/同地址+模型的配置「{hit.name}」（#{hit.id}）"
-                    + ("，将按 cc-switch 的值覆盖" if data.on_conflict == "update" else "，跳过")
-                )
-
-        row_out = {
-            "ref": item["ref"],
-            "app_type": item["app_type"],
-            "name": item["name"],
-            "provider": item["provider"],
-            "model": item["model"],
-            "base_url": item["base_url"],
-            "key_masked": _mask_key(item["api_key"]),
-            "user_agent": item["user_agent"],
-            "priority": item["priority"],
-            "in_failover_queue": item["in_failover_queue"],
-            "status": status,
-            "existing_id": hit.id if hit else None,
-            "reason": note,
-        }
-        out.append(row_out)
-
-        if data.dry_run or item["ref"] not in want:
-            continue
-        if status == "new":
-            to_create.append(item)
-        elif status == "exists" and data.on_conflict == "update" and hit is not None:
-            to_update.append((hit, item))
-
-    proxy = _ccswitch_proxy_view(proxies)
-    counts = {
-        "total": len(out),
-        "new": sum(1 for r in out if r["status"] == "new"),
-        "exists": sum(1 for r in out if r["status"] == "exists"),
-        "needs_review": sum(1 for r in out if r["status"] == "needs_review"),
-        "imported": 0,
-        "updated": 0,
-    }
-
-    if data.dry_run:
-        return {
-            "code": 200,
-            "message": f"预览：可导入 {counts['new']} 条，已存在 {counts['exists']} 条，"
-            f"需处理 {counts['needs_review']} 条",
-            "data": {
-                "dry_run": True,
-                "source": source_label,
-                "app_types": app_types,
-                "items": out,
-                "counts": counts,
-                "proxy": proxy,
-                "skipped_app_types": skipped_app_types,
-            },
-        }
-
-    # ---- 落库 ----
-    if not want and not data.include_proxy:
-        raise BadRequestError("selected 为空：请勾选要导入的条目")
-
-    created_ids: list[int] = []
-    for item in to_create:
-        cfg = LLMConfig(
-            name=_ccswitch_name(item["name"], taken_names),
-            provider=item["provider"],
-            model=item["model"],
-            api_key=store_api_key(item["api_key"]),
-            base_url=item["base_url"],
-            user_agent=_clean_user_agent(item["user_agent"]),
-            enabled=True,
-            is_default=False,  # 导入不抢默认项：默认用哪个模型是用户的选择，不是导入的副作用
-            priority=item["priority"],
-            source="cc-switch",
-            source_ref=item["ref"],
-        )
-        db.add(cfg)
-        await db.flush()
-        created_ids.append(cfg.id)
-    counts["imported"] = len(created_ids)
-
-    for cfg, item in to_update:
-        cfg.model = item["model"]
-        cfg.base_url = item["base_url"]
-        cfg.api_key = store_api_key(item["api_key"])
-        cfg.user_agent = _clean_user_agent(item["user_agent"])
-        cfg.priority = item["priority"]
-        cfg.source = "cc-switch"
-        cfg.source_ref = item["ref"]
-    counts["updated"] = len(to_update)
-
-    proxy_out: dict | None = None
-    if data.include_proxy:
-        if not proxy.get("available"):
-            raise BadRequestError(f"读不到 cc-switch 的代理配置：{proxy.get('reason')}")
-        proxy_ref = "proxy@claude"
-        cfg = by_ref.get(proxy_ref)
-        if cfg is None:
-            cfg = LLMConfig(
-                name=_ccswitch_name("cc-switch 本地代理", taken_names),
-                provider="ccswitch_proxy",
-                model="claude-opus-5",  # 上游模型名由代理转发，用户可在配置页改
-                api_key="",  # 代理自己注入上游凭据；requires_key=False 所以不算"没配好"
-                base_url=proxy["base_url"],
-                user_agent=None,
-                enabled=True,
-                is_default=False,
-                priority=150,  # 排在手工配置（100）之后、导入项（200+）之前
-                source="cc-switch",
-                source_ref=proxy_ref,
-            )
-            db.add(cfg)
-            await db.flush()
-        else:
-            cfg.base_url = proxy["base_url"]
-        proxy_out = {**_to_llm_out(cfg), "proxy_running": proxy["running"], "hint": proxy["reason"]}
-
-    await db.commit()
-
-    msg = f"已导入 {counts['imported']} 条"
-    if counts["updated"]:
-        msg += f"，覆盖更新 {counts['updated']} 条"
-    if proxy_out:
-        msg += "，并添加了 cc-switch 本地代理配置"
-        if not proxy["running"]:
-            msg += "（注意：cc-switch 里的代理开关当前是关的，需先打开才能调用）"
-    return {
-        "code": 200,
-        "message": msg,
-        "data": {
-            "dry_run": False,
-            "source": source_label,
-            "items": out,
-            "counts": counts,
-            "created_ids": created_ids,
-            "proxy": proxy,
-            "proxy_config": proxy_out,
-            "skipped_app_types": skipped_app_types,
-        },
-    }
 
 
 @router.post("/llm-configs/{cfg_id}/set-default")
 async def set_default_llm_config(
     cfg_id: int,
-    _: User = Depends(require_permission("ai:manage")),
+    current: User = Depends(require_permission("llm:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """一键把某个配置设为默认。
@@ -910,6 +759,9 @@ async def set_default_llm_config(
     cfg = await db.get(LLMConfig, cfg_id)
     if not cfg:
         raise NotFoundError("配置不存在")
+    # 归属守卫：写操作前拦下（先判归属再动默认位）
+    if not current.is_superuser and cfg.created_by is not None and cfg.created_by != current.id:
+        raise NotFoundError("配置不存在")
     if not cfg.enabled:
         raise BadRequestError("该配置已禁用，请先启用再设为默认")
     rows = await db.execute(
@@ -919,16 +771,16 @@ async def set_default_llm_config(
         other.is_default = False
     cfg.is_default = True
     await db.commit()
-    return {"code": 200, "message": f"已切换到 {cfg.name}", "data": _to_llm_out(cfg)}
+    return {"code": 200, "message": f"已切换到 {cfg.name}", "data": _to_llm_out(cfg, viewer=current, creator_name=await _creator_name(db, cfg.created_by))}
 
 
 @router.post("/llm-configs")
 async def create_llm_config(
     data: LLMConfigCreateIn,
-    _: User = Depends(require_permission("ai:manage")),
+    current: User = Depends(require_permission("llm:manage")),
     db: AsyncSession = Depends(get_db),
 ):
-    """新增大模型配置。设为默认时会取消其他默认项。"""
+    """新增大模型配置。设为默认时会取消其他默认项。归属：创建人记为当前用户。"""
     if not data.api_key.strip() and preset_for(data.provider).get("requires_key", True):
         raise BadRequestError("API Key 不能为空")
     if data.is_default:
@@ -940,23 +792,28 @@ async def create_llm_config(
     payload["base_url"] = _validated_remote_base(data.base_url)
     payload["api_key"] = store_api_key(data.api_key)
     payload["user_agent"] = _clean_user_agent(data.user_agent)
+    # 归属：谁建的记谁。admin 可以在创建后把配置移交给他人（暂不做移交接口，够用）。
+    payload["created_by"] = current.id
     cfg = LLMConfig(**payload)
     db.add(cfg)
     await db.flush()
     await db.refresh(cfg)
-    return {"code": 200, "message": "已创建", "data": _to_llm_out(cfg)}
+    return {"code": 200, "message": "已创建", "data": _to_llm_out(cfg, viewer=current, creator_name=await _creator_name(db, cfg.created_by))}
 
 
 @router.put("/llm-configs/{cfg_id}")
 async def update_llm_config(
     cfg_id: int,
     data: LLMConfigUpdateIn,
-    _: User = Depends(require_permission("ai:manage")),
+    current: User = Depends(require_permission("llm:manage")),
     db: AsyncSession = Depends(get_db),
 ):
-    """更新大模型配置。api_key 传空则保留原值。"""
+    """更新大模型配置。api_key 传空则保留原值。归属：仅创建人或 admin 可改。"""
     cfg = await db.get(LLMConfig, cfg_id)
     if not cfg:
+        raise NotFoundError("配置不存在")
+    # 归属守卫：他人配置普通用户不可改（系统配置 created_by=NULL 交给 admin 管理）
+    if not current.is_superuser and cfg.created_by is not None and cfg.created_by != current.id:
         raise NotFoundError("配置不存在")
 
     if data.is_default:
@@ -977,19 +834,18 @@ async def update_llm_config(
         setattr(cfg, k, v)
     await db.flush()
     await db.refresh(cfg)
-    return {"code": 200, "message": "已更新", "data": _to_llm_out(cfg)}
+    return {"code": 200, "message": "已更新", "data": _to_llm_out(cfg, viewer=current, creator_name=await _creator_name(db, cfg.created_by))}
 
 
 @router.post("/llm-configs/discover-models")
 async def discover_llm_models(
     data: LLMRemoteProbeIn,
-    _: User = Depends(require_permission("ai:manage")),
+    _: User = Depends(require_permission("llm:manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """使用配置中的 API 凭据读取远端 OpenAI/Anthropic 兼容模型列表。"""
     base_url, api_key, provider, user_agent = await _remote_probe_values(data, db)
-    # 两种协议的模型清单端点是同一个（`/models`，缺 /v1 时补一次），原来按 protocol
-    # 分了两支但两支字面完全相同 —— 死分支，合并成一条。
+    # 模型清单端点两种协议共用 /models（缺 /v1 时补一次）
     model_urls = [
         f"{base_url}/models",
         f"{base_url}/v1/models" if not base_url.endswith("/v1") else "",
@@ -1032,12 +888,14 @@ async def discover_llm_models(
 @router.delete("/llm-configs/{cfg_id}")
 async def delete_llm_config(
     cfg_id: int,
-    _: User = Depends(require_permission("ai:manage")),
+    current: User = Depends(require_permission("llm:manage")),
     db: AsyncSession = Depends(get_db),
 ):
-    """删除大模型配置。"""
+    """删除大模型配置。归属：仅创建人或 admin 可删。"""
     cfg = await db.get(LLMConfig, cfg_id)
     if not cfg:
+        raise NotFoundError("配置不存在")
+    if not current.is_superuser and cfg.created_by is not None and cfg.created_by != current.id:
         raise NotFoundError("配置不存在")
     await db.delete(cfg)
     return {"code": 200, "message": "已删除", "data": {"id": cfg_id}}

@@ -1,5 +1,8 @@
 // 从 lib/hooks.ts 拆分（2026-09-06）：跨域小助手。
 
+/** 导出格式（§1.12h 的 `?format=`）。csv 是默认且在 URL 里**不出现**（保持既有链接不变）。 */
+export type ExportFormat = "csv" | "json";
+
 /** blob → 触发浏览器保存。revoke 必须在 click 之后（撤早了下载会是空文件）。 */
 export function saveBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -13,7 +16,7 @@ export function saveBlob(blob: Blob, filename: string) {
 }
 
 /**
- * 下载一个 CSV 导出端点（§1.12h）。
+ * 下载一个导出端点（§1.12h 的 CSV / JSON 都走这里）。
  *
  * **刻意走 `fetch` 而不是 axios**（与 `hooks/reports.ts::downloadReport` 同一理由）：
  * 1. 响应拦截器统一 `return response.data`，`content-disposition` 这类响应头就没了

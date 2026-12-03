@@ -1,11 +1,7 @@
 /**
  * 用例编辑器的类型与 JSON 边界转换。
- *
- * 后端 CaseOut 中 request/assertions/ui_steps/pre_dependencies
- * 四个字段是 JSON 序列化后的字符串，前端内存中用对象。所有转换集中在这里。
- *
- * 提取器（Extractor）刻意**不在用例侧**：它只在接口资产上维护（§5.35 单源），
- * 类型与编辑组件放在这里仅因为 api-editor 复用（与 Assertion / AssertionsTab 同例）。
+ * 后端 CaseOut 的 request/assertions/ui_steps/pre_dependencies 是 JSON 字符串，前端内存用对象，转换集中在这里。
+ * 提取器（Extractor）只在接口资产上维护（§5.35 单源）；类型放这里仅因 api-editor 复用。
  */
 
 // ==================== 后端载荷 ====================
@@ -63,9 +59,8 @@ export type ExtractSource =
   | "elapsed";
 
 /**
- * 响应提取器（§5.35）。**只挂在接口资产上**，用例侧不维护。
- *
- * source 省略时后端按 body 处理（老数据只有 name/expr），所以这里是可选的。
+ * 响应提取器。只挂在接口资产上，用例侧不维护。
+ * source 省略时后端按 body 处理（老数据只有 name/expr），故可选。
  */
 export interface Extractor {
   name: string;
@@ -85,17 +80,27 @@ export interface UiStep {
   page_id?: number | null;
   element_id: number | null;
   /**
-   * 内联选择器：element_id 为空时才生效（元素引用永远优先）。
-   *
-   * 存在的理由是「试一个 xpath 不该先被迫去元素库建一条记录」。类型复用元素那套受控
-   * 枚举（xpath/css/id/name/text/placeholder/role/label/test_id/title/alt/playwright），
-   * 后端 ui_runner.inline_locator 用的是同一个 _build_locator。
+   * 内联选择器：element_id 为空时才生效（元素引用永远优先）。类型复用元素那套受控枚举，
+   * 后端 ui_runner.inline_locator 用同一个 _build_locator。
    */
   selector_type?: string;
   selector?: string;
+  slider?: {
+    track_selector: string;
+    success_selector: string;
+    success_state: "hidden" | "visible";
+    background_selector?: string;
+    piece_selector?: string;
+    min_confidence?: number;
+    offset_px?: number;
+    refresh_selector?: string;
+    max_refreshes?: number;
+  };
   value: string;
   timeout_ms?: number;
   continue_on_failure?: boolean;
+  /** capture_api 步骤的提取规则：抓到接口后用 JSONPath 抽字段存成变量。 */
+  extractors?: { name: string; jsonpath: string }[];
   /** 历史数据兼容；新 UI 已改为 expect_* 动作，不再新增独立断言。 */
   assertions?: UiAssertion[];
 }
@@ -164,8 +169,7 @@ export interface ApiStep {
   };
   /** 本步骤专属断言（结构同用例级 Assertion）。 */
   assertions?: Assertion[];
-  // 提取器**刻意不在步骤上**：只在被引用的接口资产上维护（§5.35 单源，2026-08-21 用户
-  // 定夺「二个地方都有提取标量，系统很难判断去哪个」）。这里留个字段"以后再接"也不行——
+  // 提取器刻意不在步骤上：只在被引用的接口资产上维护（§5.35 单源）。这里留字段"以后再接"也不行——
   // 执行器不读它，界面上却像配了就生效，见 backend/tests/test_extractors.py。
 }
 
@@ -206,8 +210,7 @@ export interface ExtractSourceMeta {
 
 /**
  * 提取来源清单。value 必须与后端 api_runner.ApiCaseRunner.EXTRACT_SOURCES 逐字对应
- * （backend/tests/test_extractors.py 读本文件断言两边同集合：后端加了来源而这里漏配，
- * 界面上就选不到那个来源，症状是"文档写了但界面没有"）。
+ * （test_extractors.py 读本文件断言两边同集合：漏配则界面选不到该来源）。
  */
 export const EXTRACT_SOURCES: ExtractSourceMeta[] = [
   {
@@ -263,6 +266,8 @@ export interface UiActionMeta {
   valuePlaceholder?: string;
   /** 给定时值输入框渲染成下拉，省得手打 true/false 打错。 */
   valueOptions?: { value: string; label: string }[];
+  /** 只能选接口类型元素（element_kind='api'）。capture_api 专用。 */
+  apiElement?: boolean;
 }
 
 /** UI 步骤动作。needsValue 决定是否显示值输入框。 */
@@ -275,11 +280,32 @@ export const UI_ACTIONS: UiActionMeta[] = [
     valueLabel: "页面地址",
     valuePlaceholder: "例如：/login 或 https://example.com/login",
   },
+  { value: "reload", label: "刷新当前页面", needsValue: false, needsElement: false },
   { value: "click", label: "点击", needsValue: false, needsElement: true },
   { value: "dblclick", label: "双击", needsValue: false, needsElement: true },
   { value: "fill", label: "输入", needsValue: true, needsElement: true, valueLabel: "输入内容" },
   { value: "clear", label: "清空", needsValue: false, needsElement: true },
   { value: "hover", label: "悬停", needsValue: false, needsElement: true },
+  { value: "slide_drag", label: "滑动验证 · 拖到终点", needsValue: false, needsElement: false, optionalElement: true },
+  { value: "slide_gap", label: "滑动验证 · 识别缺口", needsValue: false, needsElement: false, optionalElement: true },
+  {
+    value: "scroll",
+    label: "滚动",
+    needsValue: true,
+    needsElement: false,
+    // 选了元素就滚到该元素可见；不选则按像素整页滚轮 —— 录制器两种都会生成。
+    optionalElement: true,
+    valueLabel: "滚动像素（dx,dy）",
+    valuePlaceholder: "例如：0,500（选了元素可留空）",
+  },
+  {
+    value: "capture_api",
+    label: "抓取接口",
+    needsValue: false,
+    needsElement: true,
+    // 只能选「接口」类型元素：执行时抓页面发出的匹配请求并提取返回数据存成变量。
+    apiElement: true,
+  },
   {
     value: "press",
     label: "按键",

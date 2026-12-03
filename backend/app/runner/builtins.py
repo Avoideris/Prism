@@ -1,26 +1,13 @@
-"""内置函数（Apifox 式动态值）：``${$uuid}`` / ``{{$randomInt(1,100)}}``。
+"""内置函数（Apifox 式动态值）：${$uuid} / {{$randomInt(1,100)}}。
 
-**为什么带 `$` 前缀**：内置函数与用户变量是两个命名空间。项目里恰好有个叫
-``timestamp`` 的全局变量时，``${timestamp}`` 仍然取用户那份（``varsub`` 里用户变量
-先渲染），要内置的那份得写 ``${$timestamp}``。少了这个前缀，加一个内置函数就可能
-悄悄改掉某个已有项目的变量含义。
+带 $ 前缀：内置函数与用户变量是两个命名空间。项目里有个叫 timestamp 的变量时 ${timestamp} 仍取用户那份
+（varsub 用户变量先渲染），要内置的写 ${$timestamp}。少了前缀，加一个内置函数就可能悄悄改掉已有变量含义。
 
-**未命中在这一层原样保留**：函数名写错（``${$randomInteger}``）、参数不合法
-（``${$randomInt(a,b)}``）、缺必填参数（``${$md5}``）都保持字面量不动。理由与
-``varsub.render_vars`` 那条相同——静默换成空串会把"名字写错"伪装成"值传空了"。
-**拦不拦是调用点的事**：接口调试与接口执行都在发请求前拒发、并从这段保留下来的
-字面量里报出"是哪个名字写错了"（``varsub.unresolved_error``，见 §5.33）。
-
-**加函数只改这一处**：清单端点 ``GET /design/builtins`` 与前端面板都由 ``catalog()``
-生成，所以不存在"函数加了、清单没加"或"清单写了、其实没实现"这两种漂移。
-
-**同一次请求内同一个写法只求值一次**（``apply_builtins`` 的 ``cache``，§5.34）：
-``${$uuid}`` 在 captcha 与 uuid 两个字段里得是同一个值，否则这类关联字段的接口没法测。
-要在一次请求里拿多个不同值就加后缀区分：``${$uuid#a}`` / ``${$uuid#b}``。
-
-时间类函数取**本机时间**（不是 UTC）：这些值是造给被测系统的测试数据，写用例的人
-说"现在"指的就是自己表上的时间。库里的时间戳走的是另一套（``models/mixins.utcnow``），
-两者不相干。
+未命中在这一层原样保留：函数名写错、参数不合法、缺必填参数都保持字面量不动（静默换空串会把"名字写错"伪装成"值传空"）。
+拦不拦是调用点的事（varsub.unresolved_error，§5.33）。加函数只改这一处：清单端点与前端面板都由 catalog() 生成，不会漂移。
+同一次请求内同一写法只求值一次（apply_builtins 的 cache，§5.34）：${$uuid} 在 captcha 与 uuid 两字段要同值；
+要多个不同值加后缀 ${$uuid#a} / ${$uuid#b}。
+时间类函数取本机时间（不是 UTC）：这些是造给被测系统的测试数据；库里时间戳走另一套（models/mixins.utcnow）。
 """
 from __future__ import annotations
 
@@ -160,8 +147,7 @@ def _fn_random_email(args: list[str]) -> str:
 
 
 # ---- 编码 ------------------------------------------------------------------
-# 这三个收「整段原文」而不是切好的参数（raw_arg=True）：签名串里带逗号和空格是常态，
-# 切完再拼回去必然丢掉逗号两侧的空白。
+# 这三个收整段原文（raw_arg=True）：签名串常带逗号和空格，切完再拼会丢掉逗号两侧空白。
 def _fn_md5(args: list[str]) -> str:
     return hashlib.md5(args[0].encode("utf-8")).hexdigest()
 
@@ -177,11 +163,10 @@ def _fn_urlencode(args: list[str]) -> str:
 # ---- 注册表 ----------------------------------------------------------------
 @dataclass(frozen=True)
 class Builtin:
-    """一个内置函数。``signature``/``description`` 直接上界面，写给用户看。
+    """一个内置函数。signature/description 直接上界面。
 
-    ``example_args`` 同时决定两件事：清单里那条「可直接复制的调用写法」（``usage``）
-    与「示例输出」（``catalog()`` 现场求值）。一处定义，界面上两栏不会互相矛盾。
-    ``raw_arg=True`` 表示函数收括号里的整段原文，且**必须带括号**。
+    example_args 决定清单里的调用写法（usage）与示例输出（catalog() 现场求值），一处定义两栏不矛盾。
+    raw_arg=True 表示函数收括号里的整段原文，且必须带括号。
     """
 
     name: str
@@ -287,11 +272,7 @@ _UNRESOLVED_ARG = re.compile(r"\$\{[^{}]*\}|\{\{[^{}]*\}\}")
 
 
 def _cache_key(match: re.Match[str]) -> str:
-    """求值缓存的键：函数名 + 参数原文 + ``#后缀``。
-
-    **刻意不含外壳**：``${$uuid}`` 与 ``{{$uuid}}`` 是同一次调用，同一次请求内该同值
-    （两种壳等价是 ``varsub`` 一开始就立下的口径，缓存跟着它走）。
-    """
+    """求值缓存的键：函数名 + 参数原文 + #后缀。不含外壳：${$uuid} 与 {{$uuid}} 是同一次调用、该同值。"""
     return f"{match.group('name')}({match.group('args') or ''})#{match.group('tag') or ''}"
 
 
@@ -321,18 +302,9 @@ def _replace(match: re.Match[str], cache: dict[str, str] | None) -> str:
 def _inner(raw: str, cache: dict[str, str] | None) -> str:
     """先把括号里的内置函数求出来，再交给外层函数。
 
-    ``${$md5(${$timestampMs})}`` 这种签名写法此前摘的是**字面量** ``${$timestampMs}``：
-    ``varsub`` 的两遍是"先用户变量、再内置函数"，所以括号里放**用户变量**一直好使
-    （``${$md5(${appSecret})}``），放**内置函数**却从来没生效——而且不报错，
-    只是签名恒对不上，看着像被测系统验签有问题。
-
-    递归安全：参数里不许再有括号（``_CALL`` 的 ``[^()]*?``），所以传进来的一定比原串短。
-    共用同一个 ``cache``，于是 ``${$timestampMs}`` 单独送一个字段、又被 md5 摘一遍时，
-    两处是同一个毫秒。
-
-    里层没求出来就抛，让外层走"原样保留"那条既有路径（见 ``_replace`` 的 except）。
-    照着字面量算的话会发出一个"由 ``${$写错的名字}`` 摘出来的哈希"——形态完全正常、
-    值是错的，而闸门管不着外层（外层自己命中了），真因就此消失。
+    让 ${$md5(${$timestampMs})} 这种嵌套内置函数生效（此前摘的是字面量、签名恒对不上）。
+    递归安全：参数里不许再有括号，传进来的一定比原串短；共用同一个 cache 保证同值。
+    里层没求出来就抛，让外层走"原样保留"（否则会算出一个由写错名字摘出的哈希、真因消失）。
     """
     if "$" not in raw and "{" not in raw:
         return raw
@@ -343,18 +315,11 @@ def _inner(raw: str, cache: dict[str, str] | None) -> str:
 
 
 def apply_builtins(text: str | None, cache: dict[str, str] | None = None) -> str | None:
-    """把 ``${$fn}`` / ``{{$fn}}`` 换成函数返回值。没有 ``$`` 的文本直接原样返回。
+    """把 ${$fn} / {{$fn}} 换成函数返回值。没有 $ 的文本直接原样返回。
 
-    :param cache: **一次请求的求值作用域**（§5.34）。传了同一个 dict 的多次调用里，
-        同一个写法只求值一次——``{"captcha": "x@${$uuid}", "uuid": "${$uuid}"}``
-        两处于是拿到同一个 uuid，这类"字段之间要对得上"的接口（验证码关联、
-        ``ts`` + ``$md5(ts)`` 签名）才测得了。签名那种更隐蔽：毫秒时间戳求两次必然不同，
-        签名恒失败，且报文上看不出是平台造的。
-
-        不传（``None``）则每出现一次求一次值，与加缓存之前完全一致。
-
-        想在同一次请求里拿到**多个不同**的值就加后缀：``${$uuid#a}`` 与 ``${$uuid#b}``
-        是两个键。后缀参与键、不参与求值，所以不需要为它开特例。
+    :param cache: 一次请求的求值作用域（§5.34），同一 dict 下同一写法只求值一次
+        （让 captcha 与 uuid 拿到同一 uuid、ts+$md5(ts) 签名对得上）。不传则每处各求一次。
+        要多个不同值加后缀：${$uuid#a} / ${$uuid#b}（后缀参与键、不参与求值）。
     """
     if not text or "$" not in text:
         return text
@@ -364,12 +329,9 @@ def apply_builtins(text: str | None, cache: dict[str, str] | None = None) -> str
 
 
 def apply_builtins_deep(value: Any, cache: dict[str, str] | None = None) -> Any:
-    """对 dict / list / str 结构里的**每个字符串**套用 ``apply_builtins``，共享同一个 cache。
+    """对 dict/list/str 里的每个字符串套用 apply_builtins，共享同一个 cache（§5.34）。
 
-    压测与其它"要对整段请求体求值"的地方用：接口的 headers / params / JSON body（都是
-    dict）里都可能埋 ``${$uuid}``，而 captcha 与 uuid 两个字段要拿到同一个 uuid——靠的
-    就是全程传同一个 ``cache``（§5.34）。只动值不动 dict 的键：内置函数写在键名上没有
-    意义，渲染键还会改坏结构。非字符串（数字 / 布尔 / None）原样返回。
+    压测等"对整段请求体求值"的地方用；只动值不动键（内置函数写在键名上无意义、渲染键会改坏结构）。
     """
     if isinstance(value, str):
         return apply_builtins(value, cache)

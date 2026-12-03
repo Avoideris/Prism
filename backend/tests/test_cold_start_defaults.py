@@ -101,7 +101,7 @@ async def test_seed_heals_required_permission_for_legacy_rows(tmp_path):
 
     async with maker() as db:
         chat = (await db.execute(select(Menu).where(Menu.path == "/ai/chat"))).scalars().first()
-        assert chat is not None and chat.required_permission == "ai:manage", (
+        assert chat is not None and chat.required_permission == "ai:chat", (
             "新建时就没写对，后面两条断言无从谈起"
         )
         # 模拟存量库：这几行的权限点在它们被创建时还不存在
@@ -118,7 +118,7 @@ async def test_seed_heals_required_permission_for_legacy_rows(tmp_path):
     async with maker() as db:
         chat = (await db.execute(select(Menu).where(Menu.path == "/ai/chat"))).scalars().first()
         kb = (await db.execute(select(Menu).where(Menu.path == "/ai/knowledge"))).scalars().first()
-        assert chat.required_permission == "ai:manage", (
+        assert chat.required_permission == "ai:chat", (
             "存量行（None）没被补上——存量部署的菜单仍对所有人可见，而端点已要权限"
         )
         assert kb.required_permission == "project:read", (

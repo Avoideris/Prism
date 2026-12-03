@@ -31,27 +31,15 @@ class Api(IDMixin, TimestampMixin, Base):
     headers: Mapped[str | None] = mapped_column(Text, nullable=True)   # JSON
     params: Mapped[str | None] = mapped_column(Text, nullable=True)    # JSON
     body: Mapped[str | None] = mapped_column(Text, nullable=True)      # JSON
-    # 曾有一列 `response_schema`（Text/JSON）：全链路只有列、没有写入方也没有读取方
-    # ——导入器不填、编辑器没有这一页、执行与断言都不读。2026-08-08 的死代码清单
-    # （docs/技术框架图谱.md B-3）把它记成"实现缺口"，但 §3.9 在 2026-08-16 重订职责
-    # 之后并没有"响应结构"这个功能点，所以它是**没有需求背书的残留列**而非缺口。
-    # 已从模型撤回（不再声明这个能力）；老库里那一列留着不动——nullable，SQLite 想删列
-    # 得 batch_alter_table 重建整表，为一列没人读的字段冒改写外键的风险不值得。
-    # 真要做"响应结构"（校验响应/生成文档），按新需求走 §3.9 + 新迁移，别复活这一列。
+    # 曾有一列 response_schema 无人读写，已从模型撤回；老库那列留着不动（SQLite 删列需重建整表）。
     # 接口资产的默认断言；被接口用例步骤引用时自动继承，步骤仍可追加专属断言。
     assertions: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON 数组
     # 响应提取器（§5.35），JSON 数组，每元素 {name, source, expr, scope}。
-    # source ∈ body/raw/regex/header/cookie/status/elapsed，见 runner/api_runner.py::EXTRACT_SOURCES。
-    # **唯一授权处**：2026-08-21 用户定夺「两个地方都有提取变量，系统很难判断去哪个」，
-    # 因此用例侧（步骤级 / 用例级）一律不存提取器，提取只在接口资产上维护。
-    # 代价（已知并接受）：同一接口在一条用例里被引用两次，两次提取到同一个变量名，后者覆盖前者；
-    # 需要两个不同变量名就复制成两个接口资产。
+    # source ∈ body/raw/regex/header/cookie/status/elapsed，见 runner/api_runner.EXTRACT_SOURCES。
+    # 提取只在接口资产上维护（用例侧不存）。代价：同一接口在一条用例里引用两次会互相覆盖变量。
     extractors: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON 数组
-    # 接口级前置条件（纯脚本 setup）：该接口被用例步骤引用时，在发起本步请求前执行。
-    # 与用例 TestCase.pre_* 的区别：用例级前置整个用例只跑一次（编排层 setup），
-    # 接口级前置每次该接口被步骤引用时都跑一次（资产自带 setup）。
-    # 不设 pre_ref_case_id——让接口资产反向依赖用例属层级倒置且会成环，
-    # 「先跑另一个用例」由用例级 pre_ref_case_id 承担。
+    # 接口级前置（纯脚本 setup）：该接口每次被步骤引用、发起请求前执行一次。
+    # 与用例级 pre_（整个用例只跑一次）不同。不设 pre_ref_case_id（会层级倒置且成环）。
     pre_language: Mapped[str] = mapped_column(String(16), default="python")
     pre_script: Mapped[str | None] = mapped_column(Text, nullable=True)
     pre_dependencies: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON，仅记录不自动安装
@@ -79,8 +67,16 @@ class Element(IDMixin, TimestampMixin, Base):
     # title / alt / playwright（完整选择器串，可含 " >> " 链式）。
     # 各类型如何转成 Playwright 选择器见 runner/ui_runner.py::_build_locator。
     locator_type: Mapped[str] = mapped_column(String(16), default="xpath")
-    locator_value: Mapped[str] = mapped_column(String(1024))
+    locator_value: Mapped[str] = mapped_column(String(1024), default="")
     description: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    # 元素种类：'element'=普通 UI 元素（locator_*）；'api'=抓取接口（api_match + api_extractors）。
+    # 老数据默认 element，接口类型的 locator_value 可留空。
+    element_kind: Mapped[str] = mapped_column(String(16), default="element")
+    # 接口匹配条件（element_kind='api' 时）：JSON {"url_pattern": "**/api/v1/search*", "method": "POST"|""}
+    api_match: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 接口提取规则：JSON [{"name": "firstId", "jsonpath": "$.data.list[0].id"}]，抓到后写进执行变量供 ${name} 用
+    api_extractors: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     page: Mapped["ElementPage"] = relationship(back_populates="elements")
 
@@ -95,38 +91,26 @@ class TestScript(IDMixin, TimestampMixin, Base):
     content: Mapped[str] = mapped_column(Text, default="")
     # 依赖，JSON 数组字符串，如 [{"name":"requests","version":"2.31"}]
     dependencies: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # 来源：manual = 人写的前置脚本；recording = UI 录制落下的 codegen 产物。
-    # 两者同居一张表但用途不交：前置条件面板要的是前者，后者只是录制回放的
-    # 正文存档。没这一列时脚本库列表把录制产物一并摆出来，真正能引用的
-    # 那几条反而被淡化。默认 manual：旧行与新建脚本行为不变。
+    # 来源：manual = 人写的前置脚本；recording = UI 录制的 codegen 产物存档。
+    # 用来把两者在脚本库列表里分开。默认 manual。
     source: Mapped[str] = mapped_column(String(16), default="manual", server_default="manual")
 
 
 class ApiFixture(IDMixin, TimestampMixin, Base):
-    """接口夹具（§5.39）：pytest `conftest.py` 那种**共享 + 隐式生效 + 按作用域只跑一次**的前后置。
+    """接口夹具（§5.39）：conftest.py 式的共享、autouse、按作用域只跑一次的前后置。
 
-    与既有三层前后置的分工（三者并存，各管一段）：
-    - ``TestCase.pre_*`` / ``post_*``：单条用例自己的 setup/teardown，每个用例各写一份。
-    - ``Api.pre_script``：接口资产自带 setup，该接口**每次被步骤引用**都跑一次。
-    - ``TestScript``：脚本模板库，引用即拷贝，拷完与模板脱钩。
-    夹具补的是这三层都没有的那两件事：装载后不用在用例里显式引用（autouse），
-    且按作用域只跑一次并自动收尾（teardown 倒序）。
-
-    **为什么是独立表、不是 Api 上加一个 is_fixture 标记**：接口是资产（§3.9），夹具是执行
-    编排。同一个接口完全可能既被夹具当 setup 用、又被普通用例当步骤引用；加标记会让这两种
-    身份共用一行、互相污染，而"这次到底按哪种身份跑"只存在于代码里、界面上看不见——同
-    §5.35 摘掉用例级提取器的那个理由。
-
-    setup 体二选一（``setup_kind``）、teardown 体三选一（``teardown_kind``），
-    执行时全部复用现成能力，见 ``app/runner/fixtures.py``。
+    与三层前后置的分工：TestCase.pre_/post_（每用例一份）、Api.pre_script（接口每次被引用跑）、
+    TestScript（引用即拷贝）。夹具补的是 autouse + 按作用域只跑一次并自动收尾（teardown 倒序）。
+    独立表而非 Api 加 is_fixture 标记：避免同一接口的资产/夹具两种身份共用一行互相污染。
+    setup 体二选一（setup_kind）、teardown 体三选一（teardown_kind），执行见 app/runner/fixtures.py。
     """
     __tablename__ = "api_fixtures"
 
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(128))
     description: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    # 作用域：session=整次执行只跑一次；case=每个**执行项**跑一次（参数化 N 行就是 N 次）。
-    # 刻意只有这两档：一次执行恰好对应一个套件，再分 module/class 是假分层（§5.23 的教训）。
+    # 作用域：session=整次执行只跑一次；case=每个执行项跑一次（参数化 N 行就是 N 次）。
+    # 只有这两档：再分 module/class 是假分层。
     scope: Mapped[str] = mapped_column(String(16), default="session")
     # setup 体：api=跑一个接口资产（当合成单步用例执行，断言/提取/渲染全继承）；script=跑一段脚本
     setup_kind: Mapped[str] = mapped_column(String(16), default="api")
@@ -142,8 +126,7 @@ class ApiFixture(IDMixin, TimestampMixin, Base):
     teardown_db_conn_id: Mapped[int | None] = mapped_column(
         ForeignKey("db_connections.id"), nullable=True, index=True
     )
-    # 生效范围：project=该项目任何一次执行都装载；suite=只在 suite_ids 里那些套件的执行里装载。
-    # 这是 Phase 1 唯一的豁免出口（配合 enabled）——不做逐用例 opt-out。
+    # 生效范围：project=该项目任何执行都装载；suite=只在 suite_ids 的套件执行里装载。
     apply_to: Mapped[str] = mapped_column(String(16), default="project")
     suite_ids: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON int 数组
     # setup 按 order_no 正序；teardown 一律倒序（LIFO，conftest 语义）
@@ -151,11 +134,22 @@ class ApiFixture(IDMixin, TimestampMixin, Base):
     enabled: Mapped[int] = mapped_column(Integer, default=1)
 
 
+class CaseFolder(IDMixin, TimestampMixin, Base):
+    """项目内可嵌套的用例目录；关键词用于新用例自动归类。"""
+    __tablename__ = "case_folders"
+
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    parent_id: Mapped[int | None] = mapped_column(ForeignKey("case_folders.id", ondelete="SET NULL"), nullable=True, index=True)
+    name: Mapped[str] = mapped_column(String(128))
+    keywords: Mapped[str] = mapped_column(Text, default="[]")
+
+
 class TestCase(IDMixin, TimestampMixin, Base):
     """测试用例（参考 ApiFox）。"""
     __tablename__ = "test_cases"
 
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    folder_id: Mapped[int | None] = mapped_column(ForeignKey("case_folders.id", ondelete="SET NULL"), nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(255), index=True)
     case_type: Mapped[str] = mapped_column(String(16), default="api")  # api / ui
     method: Mapped[str | None] = mapped_column(String(16), nullable=True)
@@ -171,6 +165,11 @@ class TestCase(IDMixin, TimestampMixin, Base):
     # 接口步骤（多选）：JSON 数组，每元素 {api_ids:[int], title?:str}。
     # 一个用例由有序步骤序列组成，单步可批量引用多条「接口管理」接口。
     api_steps: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 用例来源。manual=人工创建，ai=AI 测试工坊发布；source_ref 用于追溯草稿。
+    source: Mapped[str] = mapped_column(
+        String(16), default="manual", server_default="manual", index=True
+    )
+    source_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     # 前置条件
     pre_language: Mapped[str] = mapped_column(String(16), default="python")
@@ -232,16 +231,9 @@ class SuiteItem(IDMixin, Base):
 class RecordingSession(TimestampMixin, Base):
     """一次服务端录制会话的留档。
 
-    录制的**实时**状态在 `browser_recorder._sessions`（进程句柄、最新帧、已收动作）里，
-    落库只为一件事：后端在录制期间重启过（dev 的 --reload、生产的滚更）时，内存态一丢
-    进程句柄就没了，但库里这行还在 —— 于是接口能说清「这场录制丢了，请重开」，而不是回一句
-    「会话不存在」让用户以为是自己点错了。
-
-    `origin` 恒为 "server"（"local" 是已删除的「本机 helper 回传脚本」那条路留下的历史值，
-    那些行的 `token_hash` / `client_version` / `error` 只在它们身上有意义）。
-
-    id 是 uuid hex 字符串而不是自增整数：与 `browser_recorder.Session.id` 同形，
-    前端那几个端点的路径参数（`/recordings/{id}`）两边共用一套，不用分流。
+    实时状态在 browser_recorder._sessions；落库是为在录制期间进程重启后，接口仍能说清
+    「这场录制丢了，请重开」而非「会话不存在」。origin 恒为 "server"（"local" 是历史值）。
+    id 用 uuid hex 而非自增整数，与 browser_recorder.Session.id 同形，路径参数两边共用。
     """
     __tablename__ = "recording_sessions"
 
@@ -250,18 +242,15 @@ class RecordingSession(TimestampMixin, Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     name: Mapped[str] = mapped_column(String(128), default="录制 UI 用例")
     url: Mapped[str] = mapped_column(String(2048), default="")
-    # server = 后端机器上的 bridge 子进程（唯一在用的值）；local = 已删除的「本机 helper
-    # 回传脚本」那条路的历史值。列默认值仍是 local（历史列，不动 DDL），新行一律显式写 server。
+    # server = bridge 子进程（唯一在用）；local = 历史值。默认值仍是 local，新行一律显式写 server。
     origin: Mapped[str] = mapped_column(String(16), default="local")
-    # pending（已起录制）→ materialized（已生成用例）；uploaded / expired 是旧的「本机录制」
-    # 留下的历史状态，新行不会再出现。
+    # pending（已起录制）→ materialized（已生成用例）；uploaded / expired 是历史状态。
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
-    # 一次性回传 token 的 sha256（历史列：本机 helper 回传那条路删掉后不再写入）
+    # 一次性回传 token 的 sha256（历史列，不再写入）
     token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     script: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # 客户端自报的 playwright 版本（历史列：本机 helper 回传那条路删掉后不再写入）。
-    # 老行仍有用：录制端与服务端版本不一致时，脚本形态可能与 codegen_parser 不匹配。
+    # 客户端自报的 playwright 版本（历史列，不再写入）。
     client_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # 回传时的错误/告警原文（客户端脚本失败也会 POST 上来，便于用户自查）
     error: Mapped[str | None] = mapped_column(Text, nullable=True)

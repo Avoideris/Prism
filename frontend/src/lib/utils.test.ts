@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   TRIGGER_LABEL,
+  cn,
   formatDate,
   formatDateTime,
   formatRelativeTime,
@@ -124,5 +125,26 @@ describe("triggerLabel", () => {
     expect(triggerLabel(undefined)).toBe("—");
     expect(triggerLabel("")).toBe("—");
     expect(triggerLabel(null, "")).toBe("");
+  });
+});
+
+
+describe("cn", () => {
+  it("自定义字号类不覆盖前景色（主色/危险按钮文字不能丢）", () => {
+    expect(cn("bg-primary text-primary-foreground", "text-body")).toContain(
+      "text-primary-foreground"
+    );
+    expect(cn("bg-primary text-primary-foreground", "text-body")).toContain("text-body");
+    expect(cn("bg-destructive text-destructive-foreground", "text-small")).toContain(
+      "text-destructive-foreground"
+    );
+    expect(cn("text-caption text-muted-foreground")).toContain("text-muted-foreground");
+  });
+
+  it("相同语义类取后值、不同语义类共存", () => {
+    expect(cn("p-2 p-4")).toBe("p-4");
+    expect(cn("text-primary-foreground text-muted-foreground")).toBe(
+      "text-muted-foreground"
+    );
   });
 });

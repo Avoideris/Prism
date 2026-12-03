@@ -1,26 +1,47 @@
 """分布式压测的 worker 常驻守护（容器入口，见 docker-compose 的 perf-worker 服务）。
 
 生命周期：
-    连 master（backend:<PERF_MASTER_BIND_PORT>）→ 阻塞等 ``prism_config`` 消息
-    → ack（``prism_ready``）→ 在 worker_report 事件里监控 master 存活
+    等 master（backend:<PERF_MASTER_BIND_PORT>）能连上 → 连 master → 阻塞等 ``prism_config``
+    消息 → ack（``prism_ready``）→ 在 worker_report 事件里监控 master 存活
     → master 发原生 spawn/stop 消息 → 本地重建同名 ApiUser 施压
     → 收到 quit 消息退出本进程（容器 restart 兜底重连）。
 
-worker 侧没有本地 runner、没有本地 Environment.start——用户完全由 master 的
-spawn 消息驱动（runners.py:232 按类名解析 user_classes_by_name）。本地重建的
-类与单机引擎共用同一个工厂（locust_runner.build_api_user_class），断言/提取器/
-数据集行绑定/RPS 节流全部同源。
+master 不在时本进程**不退出**，先 TCP 探活再连（见 ``_wait_for_master``）。locust 自己的
+``connect_to_master`` 连不上时会阻塞 60×5s 才抛 ``ConnectionError``；异常冒出去就等于容器退出，
+被 ``restart: unless-stopped`` 每 5 分钟白拉起一次——``PERF_ENGINE=agent`` 时 backend 根本没有
+locust master，这会变成永久崩溃环（真机取证：05:45:13 抛错 → 05:45:14 重启 → restarts 一路涨）。
 
-**为什么不用 `locust -f` 命令行**：那要求把 targets 写成用户脚本文件（配置落盘、
-且动态闭包类没法序列化成 .py）；常驻守护 + 自定义消息分发让配置全程走内存，
-child_env 的 REDIS_URL/SECRET_KEY 剥离约定也不用破坏。
+worker 侧没有本地 runner/Environment.start，完全由 master 的 spawn 消息驱动（按类名解析）；
+本地重建的类与单机引擎共用 `locust_runner.build_api_user_class`，断言/提取/数据集/RPS 全部同源。
+
+不用 `locust -f`：那要求 targets 落盘成脚本文件（动态闭包类没法序列化）；常驻守护 + 自定义消息
+让配置全程走内存，也不破坏 child_env 的 REDIS_URL/SECRET_KEY 剥离约定。
 """
 from __future__ import annotations
 
 import os
+import socket
 import sys
 import time
 from typing import Any
+
+# master 不在时的探活间隔（秒）。locust 内部一次连接尝试要阻塞 60×5s，所以这里先用
+# TCP 探活把「master 何时上线」的判定从 5 分钟缩到秒级，同时不再打 60 条 WARNING。
+_RETRY_SEC = 5.0
+
+
+def _wait_for_master(host: str, port: int) -> None:
+    """阻塞到 master 端口可连为止，期间不退出进程（供容器常驻）。"""
+    announced = False
+    while True:
+        try:
+            socket.create_connection((host, port), timeout=3).close()
+            return
+        except OSError:
+            if not announced:
+                print(f"[perf-worker] waiting for master at {host}:{port}", flush=True)
+                announced = True
+            time.sleep(_RETRY_SEC)
 
 
 def main() -> int:
@@ -38,8 +59,17 @@ def main() -> int:
     # 跨轮持有：worker 是常驻进程，一轮压测结束后接着等 master 的下一条配置。
     pre_pool = None
     while True:
+        _wait_for_master(master_host, master_port)
+
         env = Environment(user_classes=[])
-        runner = env.create_worker_runner(master_host, master_port)
+        try:
+            runner = env.create_worker_runner(master_host, master_port)
+        except OSError:
+            # 探活通过后 master 又没了（TOCTOU），或握手被拒。异常冒出去 = 容器退出 =
+            # 被 restart 拉起，所以这里吞掉后退避重试。
+            print("[perf-worker] connect to master failed; retrying", flush=True)
+            time.sleep(_RETRY_SEC)
+            continue
 
         cfg_box: dict[str, Any] = {}
         got_config = {"flag": False}
@@ -61,7 +91,7 @@ def main() -> int:
         runner.register_message("prism_config", _on_prism_config)
 
         print(
-            f"[perf-worker] waiting for master at {master_host}:{master_port}",
+            f"[perf-worker] connected to master {master_host}:{master_port}; waiting for config",
             flush=True,
         )
         # 等 master 分发配置（master 在所有 worker 连入后才发；这里无限等——

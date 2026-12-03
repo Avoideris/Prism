@@ -342,6 +342,7 @@ export function GroupFormModal({
                   </label>
                   {form.api_ids.includes(a.id) && (
                     <input
+                      data-ui-control="field"
                       type="number"
                       min={1}
                       value={form.api_weights[a.id] ?? 1}

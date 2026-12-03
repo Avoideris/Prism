@@ -82,12 +82,11 @@ export function MessageList({
   return (
     <>
       {/* 消息 */}
-      <div ref={scrollRef} className="flex-1 space-y-4 overflow-y-auto p-5">
+      <div ref={scrollRef} className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-5 sm:px-6">
           {visibleMessages.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center text-center text-muted-foreground">
-              <Bot className="mb-3 h-12 w-12 text-faint-foreground" />
-              <p className="text-body">我是 AI 测试助手,可以帮你设计测试用例、分析接口、编写断言。</p>
-              <p className="mt-1 text-small text-faint-foreground">在下方输入你的问题开始对话</p>
+              <Bot className="mb-3 h-9 w-9 text-muted-foreground" />
+              <p className="text-body font-medium text-foreground">新对话</p>
             </div>
           ) : (
             visibleMessages.map((m, i) => {
@@ -111,9 +110,8 @@ export function MessageList({
                 </div>
                 <div
                   className={
-                    /* 对话气泡保留 rounded-2xl 软丸,与全站 rounded-lg 不同——可读性优先,本页例外 */
-                    "max-w-[75%] rounded-2xl px-4 py-2.5 text-small leading-relaxed " +
-                    (m.role === "user" ? "bg-foreground text-background" : "bg-muted text-foreground")
+                    "min-w-0 max-w-[calc(100%-2.75rem)] break-words rounded-md px-4 py-3 text-small leading-relaxed sm:max-w-[min(80%,860px)] " +
+                    (m.role === "user" ? "bg-foreground text-background" : "border border-border bg-muted/30 text-foreground")
                   }
                 >
                   {/* 已上传附件 chips（来自用户消息 meta.files） */}
@@ -404,6 +402,18 @@ export function MessageList({
                     : "没有任何模型配置连接成功，返回的是本地降级文案"}
                 {` · 输出 ${activeDiag.chars} 字 · 耗时 ${(activeDiag.duration_ms / 1000).toFixed(1)}s`}
               </p>
+              {(activeDiag.mcp_calls?.length ?? 0) > 0 ? (
+                <div className="mt-1">
+                  <p>MCP：{activeDiag.mcp_servers?.join("、")}</p>
+                  <ul className="mt-0.5 space-y-0.5">
+                    {activeDiag.mcp_calls?.map((call, index) => (
+                      <li key={`${call.server}-${call.tool}-${index}`} className={call.status === "completed" ? "text-success" : "text-destructive"}>
+                        {call.server} / {call.tool} → {call.status === "completed" ? "完成" : "失败"} · {(call.duration_ms / 1000).toFixed(1)}s
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
               {activeDiag.attempts.length > 1 || !activeDiag.succeeded ? (
                 <ul className="mt-1 space-y-0.5">
                   {activeDiag.attempts.map((a, i) => (

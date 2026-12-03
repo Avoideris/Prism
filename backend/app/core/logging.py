@@ -1,38 +1,17 @@
 """结构化日志与请求链路（§1.12a · PRD `OBS-01`）。
 
-## 为什么要有这个模块
+三件事：
+1. 结构化输出：StructuredFormatter 把每条记录渲染成 logfmt 或 json，固定字段 ts/level/logger/event。
+2. 上下文自动注入：request_id/user_id/trace_id 存 contextvars，formatter 自动读，无需一路传参。
+3. 请求链路：RequestContextMiddleware 分配/沿用 request id，写响应头 X-Request-Id，响应时打访问日志。
 
-改动前整个后端**没有配置过 logging**：root logger 没有 handler，全仓只有
-`core/exceptions.py` 一处 `logger.error`；uvicorn 自带的 access log 是纯文本、且不带请求 id。
-后果是 PRD「可观测性」那一行（统一日志、执行状态、报告来源、AI 候选尝试可追溯）里，
-**第一件就没落地**：一次请求跨了 auth → service → runner 三个模块时，
-日志里没有任何东西能把它们串成"同一次"。
+两个坑：
+- 必须是纯 ASGI 中间件，不能用 BaseHTTPMiddleware：后者把下游丢进独立 anyio 子任务，
+  contextvar 写入传不回，user_id 永远为空。纯 ASGI 与下游同 task，contextvar 双向可见。
+- user_id 靠依赖写、中间件在 await self.app 之后读；前提是认证依赖是 async（def 会被丢进线程池写不回）。
 
-## 三件事
-
-1. **结构化输出**：`StructuredFormatter` 把每条记录渲染成 `logfmt` 或 `json`。
-   固定字段 `ts` / `level` / `logger` / `event`，加上下文与事件自定义字段。
-2. **上下文自动注入**：`request_id` / `user_id` / `trace_id` 存在 `contextvars` 里，
-   formatter 自动读。**因此不需要**把 request_id 一路当参数传进 service 层。
-3. **请求链路**：`RequestContextMiddleware` 给每个请求分配（或沿用上游传来的）
-   request id，写进响应头 `X-Request-Id`，并在响应结束时打一行访问日志。
-
-## 两个必须知道的坑
-
-- **必须是纯 ASGI 中间件，不能用 `BaseHTTPMiddleware`**：后者把下游 app 丢进独立的
-  anyio 子任务里跑，`contextvars` 的写入**传不回**中间件 —— 于是 `user_id`
-  （由 `get_current_user_dep` 这个 async 依赖写入）永远是空的，日志里只有"有人访问了"
-  却不知道是谁。纯 ASGI 中间件与下游同一个 task，contextvar 双向可见。
-- **`user_id` 靠依赖写、中间件读**：中间件在 `await self.app(...)` **之后**才读
-  contextvar，拿到的是本次请求最终认证出的用户。前提是认证依赖是 `async`
-  （本仓 `get_current_user_dep` 是）；`def` 形式的依赖会被 FastAPI 丢进线程池，
-  contextvar 写不回请求上下文。
-
-## 安全：入站 `X-Request-Id` 必须清洗
-
-这个头是请求方随手就能填的。原样写进日志等于开了**日志注入**（塞 `\n` 就能伪造整行
-`level=ERROR`），原样回写到响应头还有**响应头注入**风险。`sanitize_request_id()`
-只放行 `[A-Za-z0-9._-]`、截到 64 字符，不合格就丢弃并自己生成一个。
+入站 X-Request-Id 必须清洗：原样写日志/响应头会开日志注入/响应头注入。sanitize_request_id
+只放行 [A-Za-z0-9._-]、截到 64 字符。
 """
 from __future__ import annotations
 
@@ -72,10 +51,7 @@ request_id_var: ContextVar[str] = ContextVar("atp_request_id", default="")
 user_id_var: ContextVar[str] = ContextVar("atp_user_id", default="")
 trace_id_var: ContextVar[str] = ContextVar("atp_trace_id", default="")
 
-#: 当前用户名（§1.12b）。**刻意不在 `_CONTEXT_FIELDS` 里**：日志行只放 id
-#: （id 是稳定主键，改名后仍对得上），而审计表要的是**当时的名字快照** ——
-#: 用户改名或删号之后，那条审计记录仍得让人读得懂。两个消费者要的东西不同，
-#: 所以同一个值在日志里不出现、在审计里落库。
+#: 当前用户名（§1.12b）。不在 _CONTEXT_FIELDS 里：日志行只放 id，审计表要当时的名字快照。
 user_name_var: ContextVar[str] = ContextVar("atp_user_name", default="")
 
 _CONTEXT_FIELDS: tuple[tuple[str, ContextVar[str]], ...] = (
@@ -106,11 +82,9 @@ def new_request_id() -> str:
 
 
 def sanitize_request_id(raw: str | None) -> str:
-    """清洗入站 `X-Request-Id`：不合格返回空串（调用方据此改用新生成的）。
+    """清洗入站 X-Request-Id：不合格返回空串（调用方据此改用新生成的）。
 
-    只放行 `[A-Za-z0-9._-]` 且长度 ≤64。**不能用"去掉换行"这种黑名单做法** ——
-    日志注入不只有换行（`\\r`、制表符、ANSI 转义序列都能把一行搅乱），
-    白名单是唯一稳的。
+    只放行 [A-Za-z0-9._-] 且长度 ≤64。用白名单而非"去换行"黑名单：注入手段不止换行。
     """
     if not raw:
         return ""
@@ -137,10 +111,9 @@ def unbind_trace(token: Token[str]) -> None:
 
 
 def log_event(logger: logging.Logger, level: int, event: str, **fields: Any) -> None:
-    """打一条结构化事件：`event` 是稳定的机器可读名字，`fields` 是它的字段。
+    """打一条结构化事件：event 是稳定的机器可读名字，fields 是它的字段。
 
-    **事件名不要拼进变量**（`f"执行 {id} 失败"` 这种在日志系统里没法按事件聚合），
-    变量一律走 `fields`。这样 `event=http.request status=500` 可以直接做告警规则。
+    事件名别拼进变量（无法按事件聚合），变量一律走 fields，便于做告警规则。
     """
     logger.log(level, event, extra={FIELDS_ATTR: fields})
 
@@ -172,8 +145,7 @@ class StructuredFormatter(logging.Formatter):
             if value:
                 out[name] = value
         out["event"] = record.getMessage()
-        # 显式事件字段优先；`extra={"k": "v"}` 形式写的普通字段作为补充
-        # （上游/第三方代码用标准 `extra=` 时不该被丢掉）。
+        # 显式事件字段优先；标准 extra= 写的普通字段作为补充。
         for key, value in getattr(record, FIELDS_ATTR, {}).items():
             out[key] = value
         for key, value in record.__dict__.items():
@@ -206,11 +178,7 @@ def setup_logging(
     level: str | None = None,
     stream: Any = None,
 ) -> logging.Logger:
-    """装配 root logger。**幂等**：重复调用只替换自己那一个 handler。
-
-    幂等是必须的 —— 这个方法会被调两次：一次在 `main` 导入期（覆盖导入期的日志），
-    一次在 lifespan 启动时（此时 uvicorn 已经配好自己的 logging，后调的一次才压得住）。
-    """
+    """装配 root logger。幂等：重复调用只替换自己那一个 handler（会被 main 导入期与 lifespan 各调一次）。"""
     from app.config import get_settings
 
     settings = get_settings()
@@ -225,10 +193,8 @@ def setup_logging(
     root.addHandler(handler)
     root.setLevel((level or settings.LOG_LEVEL).upper())
 
-    # uvicorn 给自己的 logger 挂了 handler 且 `propagate=False`，记录根本冒不到 root，
-    # 格式也就统一不了。摘掉它们、放行冒泡；再把 `uvicorn.access` 压到 WARNING ——
-    # 访问日志由 RequestContextMiddleware 统一打（带 request_id），不压掉就是
-    # 一次请求两行、其中一行没有链路。
+    # uvicorn 自己的 logger 挂了 handler 且 propagate=False，冒不到 root。摘掉、放行冒泡；
+    # uvicorn.access 压到 WARNING：访问日志由 RequestContextMiddleware 统一打（带 request_id）。
     for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
         lg = logging.getLogger(name)
         lg.handlers = []
@@ -263,16 +229,11 @@ class RequestContextMiddleware:
         incoming = Headers(scope=scope).get("x-request-id", "")
         request_id = sanitize_request_id(incoming) or new_request_id()
         request_token = request_id_var.set(request_id)
-        # user_id 每请求清空：同一 task 复用 context 时不会串上一个请求的用户。
-        # `user_name_var` 同理 —— 它比 id 更危险，串了就是"字段真、人错"。
+        # user_id/user_name 每请求清空：同一 task 复用 context 时不串上一个请求的用户。
         user_token = user_id_var.set("")
         user_name_token = user_name_var.set("")
-        # **同时写进 `scope["state"]`**（= `request.state`）。contextvar 只在"本中间件
-        # 以内"可见，而 500 是由 `ServerErrorMiddleware` 处理的 —— 它在中间件栈的**更外层**
-        # （Starlette 把它固定放在最外面，`add_middleware` 挤不进去），读不到这里的
-        # contextvar。scope 是同一个对象，写这里两边都看得到，兜底异常处理器
-        # （core/exceptions.py）才能把 id 回写到 500 响应头上。
-        # 不写这一句的现场：恰恰是最需要 id 的 500 响应上没有 id。
+        # 同时写进 scope["state"]（= request.state）：contextvar 只在本中间件内可见，而 500 由
+        # 更外层的 ServerErrorMiddleware 处理，读不到。写 scope 让兜底处理器能把 id 回写 500 响应头。
         scope.setdefault("state", {})["request_id"] = request_id
         status_code = 500
         started = time.perf_counter()
@@ -281,8 +242,7 @@ class RequestContextMiddleware:
             nonlocal status_code
             if message["type"] == "http.response.start":
                 status_code = message["status"]
-                # 用 `=` 而不是 `append`：兜底处理器可能已经写过同一个头
-                # （见上面那段），append 会得到两个 X-Request-Id。
+                # 用 = 而非 append：兜底处理器可能已写过同一个头，append 会得到两个。
                 MutableHeaders(scope=message)[REQUEST_ID_HEADER] = request_id
             await send(message)
 
@@ -292,8 +252,7 @@ class RequestContextMiddleware:
             duration_ms = round((time.perf_counter() - started) * 1000, 1)
             path = scope.get("path", "")
             if path not in self.skip_paths:
-                # user_id 不显式传：formatter 从 contextvar 读，那里是
-                # `get_current_user_dep` 刚写进去的值（见模块 docstring 第二个坑）。
+                # user_id 不显式传：formatter 从 contextvar 读（get_current_user_dep 刚写的值）。
                 log_event(
                     self.logger,
                     logging.INFO,

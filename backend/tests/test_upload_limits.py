@@ -155,8 +155,8 @@ def _route(method: str, path: str):
     import app.main as main_module
     from fastapi.routing import APIRoute
 
-    for r in main_module.app.routes:
-        if isinstance(r, APIRoute) and r.path == path and method in r.methods:
+    for r in _effective_routes(main_module.app):
+        if isinstance(getattr(r, "original_route", r), APIRoute) and r.path == path and method in r.methods:
             return r
     return None
 
@@ -222,3 +222,22 @@ def test_frontend_actually_reads_the_limit_from_the_backend():
     ).read_text(encoding="utf-8")
     assert "useUploadLimits" in chat, "AI 对话页没有从后端读上传上限（预检失效）"
     assert "max_upload_size_bytes" in chat, "AI 对话页读到了上限却没用于预检"
+
+def _effective_routes(router):
+    from types import SimpleNamespace
+    router = getattr(router, "router", router)
+    result = []
+    for route in router.routes:
+        if hasattr(route, "effective_route_contexts"):
+            result.extend(
+                SimpleNamespace(
+                    path=context.path_format,
+                    methods=context.methods,
+                    dependant=context.dependant,
+                    original_route=context.original_route,
+                )
+                for context in route.effective_route_contexts()
+            )
+        else:
+            result.append(route)
+    return result

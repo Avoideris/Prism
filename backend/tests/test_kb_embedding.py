@@ -395,21 +395,17 @@ async def test_revectorize_recovers_failed_document_from_disk(db, tmp_path, monk
 # ==================== 上传失败必须留痕 ====================
 @pytest.mark.asyncio
 async def test_upload_failure_persists_failed_doc(maker, tmp_path, monkeypatch):
-    """向量化失败要留下 failed 记录。
-
-    get_db 只在无异常时提交，所以路由必须**自己先 commit 再抛**；否则整个请求回滚，
-    库里连"这份文档传过且失败了"都查不到，用户只看到一次报错和一个空知识库。
-    这里刻意换一条独立 session 去读，才能真正验出那次 commit（同 session 读不出来）。
-    """
+    """Accepted upload stays visible after the background embedding fails."""
     import io
 
     from fastapi import UploadFile
 
     from app.api.v1.knowledge import upload_document
     from app.config import settings
-    from app.core.exceptions import BadRequestError
+    from app.services import kb_ingest
 
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path / "uploads"))
+    monkeypatch.setattr(kb_ingest, "async_session_maker", maker)
     fake, _ = _fake_remote(fail_on_call=1)
     monkeypatch.setattr(emb, "_embed_remote_batch", fake)
 
@@ -420,16 +416,20 @@ async def test_upload_failure_persists_failed_doc(maker, tmp_path, monkeypatch):
         kb_id = kb.id
 
     async with maker() as db:
-        upload = UploadFile(filename="规范.md", file=io.BytesIO("回撤口径".encode("utf-8")))
-        with pytest.raises(BadRequestError) as ei:
-            await upload_document(kb_id, file=upload, _=None, db=db)
-        assert "向量化失败" in str(ei.value.detail if hasattr(ei.value, "detail") else ei.value)
+        upload = UploadFile(filename="guide.md", file=io.BytesIO(b"indexed text"))
+        response = await upload_document(kb_id, file=upload, _=None, db=db)
+        assert response["data"]["status"] == "pending"
+        doc_id = response["data"]["id"]
+
+    async with maker() as db:
+        assert await kb_ingest.claim_next(db) == doc_id
+    await kb_ingest.process_document(doc_id)
 
     async with maker() as db:
         docs = (await db.execute(select(KBDocument).where(KBDocument.kb_id == kb_id))).scalars().all()
         assert len(docs) == 1
         assert docs[0].status == "failed"
-        # 失败的文档不许留半截切片
+        assert "500 Internal Server Error" in docs[0].ingest_error
         chunks = (await db.execute(select(KBChunk).where(KBChunk.kb_id == kb_id))).scalars().all()
         assert chunks == []
 
@@ -598,3 +598,50 @@ async def test_get_document_route_rejects_kb_mismatch(db):
     doc = await _mk_chunks(db, kb, [(EMBED_DIM, 1, "local-hash")])
     with pytest.raises(NotFoundError):
         await get_document(other.id, doc.id, _=None, db=db)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tags", [["remote:old.example.com:other"], [REMOTE_TAG, "remote:old.example.com:other", None]])
+async def test_search_rejects_same_dimension_vectors_from_other_models(db, monkeypatch, tags):
+    fake, _ = _fake_remote(dim=8)
+    monkeypatch.setattr(emb, "_embed_remote_batch", fake)
+    cfg = await _mk_cfg(db)
+    kb = await _mk_kb(db, model=EMBED_NAME, cfg_id=cfg.id)
+    await _mk_chunks(db, kb, [(8, 0, tag) for tag in tags])
+    if REMOTE_TAG not in tags:
+        with pytest.raises(EmbeddingError, match="重新向量化"):
+            await search_kb(db, kb.id, "q", mode="semantic")
+    else:
+        result = await search_kb(db, kb.id, "q", mode="semantic")
+        assert len(result.hits) == 1
+        assert result.stale_count == 2
+        assert result.scanned == 3
+        assert "来源或维度" in result.warning
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["search", "revectorize", "update"])
+async def test_async_knowledge_operations_run_embedding_off_event_loop(db, monkeypatch, operation):
+    import threading
+    import app.services.knowledge as service
+
+    loop_thread = threading.get_ident()
+    worker_threads = []
+    original = service.embed_batch
+
+    def record_thread(provider, texts):
+        worker_threads.append(threading.get_ident())
+        return original(provider, texts)
+
+    monkeypatch.setattr(service, "embed_batch", record_thread)
+    kb = await _mk_kb(db)
+    doc = await _mk_chunks(db, kb, [(EMBED_DIM, 0, "local-hash")])
+    if operation == "search":
+        await search_kb(db, kb.id, "q", mode="semantic")
+    elif operation == "revectorize":
+        await revectorize_kb(db, kb.id)
+    else:
+        monkeypatch.setattr(service, "_persist_edited_text", lambda *args: None)
+        await update_document_content(db, doc.id, "new content")
+    assert worker_threads
+    assert all(thread != loop_thread for thread in worker_threads)

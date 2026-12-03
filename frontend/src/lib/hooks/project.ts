@@ -1,6 +1,6 @@
-// 从 lib/hooks.ts 拆分（2026-09-06）：项目配置：项目 / 环境 / 变量 / 参数化 / 数据库连接。
+// 项目配置：项目 / 环境 / 变量 / 参数化 / 数据库连接。
 import { mutate } from "swr";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import api from "../api";
 import { useApi } from "../swr";
 import { Environment, Project } from "./types";
@@ -11,12 +11,23 @@ export function useProjects() {
   return useApi<Project[]>("/projects");
 }
 
-export async function createProject(data: { name: string; description?: string }) {
+/** 新建项目。
+ *  `department_id` 只有**超管**能显式指定；普通用户带了会被后端 403，所以调用方
+ *  （项目列表页）仅在 `user.is_superuser` 为真时才把这个字段放进 body。
+ *  不传时后端自动继承创建者部门。 */
+export async function createProject(data: {
+  name: string;
+  description?: string;
+  department_id?: number | null;
+}) {
   await api.post("/projects", data);
   await mutate("/projects");
 }
 
-export async function updateProject(id: number, data: { name?: string; description?: string }) {
+export async function updateProject(
+  id: number,
+  data: { name?: string; description?: string; department_id?: number | null }
+) {
   await api.put(`/projects/${id}`, data);
   await mutate("/projects");
 }
@@ -36,6 +47,15 @@ export interface ProjectDeleteImpact {
   items: DeleteImpactItem[];
 }
 
+export function createProjectDeleteImpactRequestGuard() {
+  let latestRequest = 0;
+  return {
+    begin: () => ++latestRequest,
+    isCurrent: (requestId: number) => requestId === latestRequest,
+    invalidate: () => { latestRequest += 1; },
+  };
+}
+
 /** 拉取删除影响预览。删除弹窗要显示真实数量，而不是一句"将删除相关数据"。 */
 export async function fetchProjectDeleteImpact(id: number): Promise<ProjectDeleteImpact> {
   const res = (await api.get(`/projects/${id}/delete-impact`)) as {
@@ -53,32 +73,58 @@ export async function deleteProject(id: number): Promise<ProjectDeleteImpact> {
 
 // ==================== 环境 ====================
 export function useEnvironments(projectId: number | null) {
-  return useApi<Environment[]>(projectId ? `/projects/${projectId}/environments` : null);
+  return useApi<Environment[]>(
+    projectId ? `/projects/${projectId}/environments` : null,
+    { keepPreviousData: false }
+  );
 }
 
-/**
- * 「选执行环境」的下拉状态，**默认选中第一个环境**。三处执行入口（执行记录 / 用例套件 /
- * 性能计划）共用这一份，否则默认值会各写一遍、以后有一处漏改。
- *
- * 为什么不默认「不指定」：base_url 只有选了环境才有值（后端 `build_plan` 里是
- * `base_url = ""`，仅 env_id 非空时才填），而接口资产存的是相对路径。两者一撞，
- * 执行侧压根拼不出完整 URL——报障时报告首屏只有一句 missing protocol。
- *
- * envs 是 SWR 数组、每次重新校验都是新引用，所以用 ref 记住"已经为哪个项目定过默认值"：
- * 只按 envs 做依赖会在人手动改成「不指定」之后又把选择覆盖回去。切项目要重新定。
- */
+/** 切换项目后重新选择默认环境，保留用户明确选择的“不指定”。 */
+export interface DefaultEnvSelection {
+  projectId: number | null;
+  id: number | null;
+  initialized: boolean;
+  manuallySelected: boolean;
+}
+
+export function reconcileDefaultEnv(
+  selection: DefaultEnvSelection,
+  projectId: number | null,
+  envs: Environment[] | undefined
+): DefaultEnvSelection {
+  let next = selection;
+  if (selection.projectId !== projectId) {
+    next = { projectId, id: null, initialized: false, manuallySelected: false };
+  }
+  if (projectId === null || envs === undefined) return next;
+  if (!next.initialized || (!next.manuallySelected && next.id === null)) {
+    return { ...next, id: envs[0]?.id ?? null, initialized: true };
+  }
+  if (next.id !== null && !envs.some((env) => env.id === next.id)) {
+    return {
+      ...next,
+      id: next.manuallySelected ? null : envs[0]?.id ?? null,
+    };
+  }
+  return next;
+}
+
 export function useDefaultEnv(
   projectId: number | null,
   envs: Environment[] | undefined
 ): [number | null, (id: number | null) => void] {
-  const [envId, setEnvId] = useState<number | null>(null);
-  const defaultedFor = useRef<number | null>(null);
+  const [selection, setSelection] = useState<DefaultEnvSelection>({
+    projectId: null,
+    id: null,
+    initialized: false,
+    manuallySelected: false,
+  });
   useEffect(() => {
-    if (!envs || projectId === null) return;
-    if (defaultedFor.current === projectId) return;
-    defaultedFor.current = projectId;
-    setEnvId(envs.length ? envs[0].id : null);
+    setSelection((current) => reconcileDefaultEnv(current, projectId, envs));
   }, [projectId, envs]);
+  const envId = selection.projectId === projectId ? selection.id : null;
+  const setEnvId = (id: number | null) =>
+    setSelection({ projectId, id, initialized: true, manuallySelected: true });
   return [envId, setEnvId];
 }
 
@@ -363,8 +409,7 @@ function unwrap<T>(res: { code: number; message: string; data: T }): T {
 export interface RecordedStep {
   /** 动作名（goto / click / fill / press / set_checked / select / hover / scroll / popup）。 */
   action: string;
-  /** 展示标题。与「停止」生成后的步骤标题**同源**（后端两步用同一个函数算），
-   *  所以面板上的字与落库的字一字不差，用户点完不会发现名字变了。 */
+  /** 展示标题。与「停止」生成后的步骤标题同源（后端两步用同一函数算）。 */
   title: string;
   /** 输入类动作的内容；其余为空串。 */
   value: string;
@@ -375,6 +420,8 @@ export interface RecordedStep {
 /** 录制会话快照。`starting` / `ready` 才算「浏览器还活着」，其余是已经结束的成因。 */
 export interface BrowserRecordingInfo {
   id: string;
+  /** 录制归属的项目：录制面板「存为接口元素」时需要知道落到哪个项目的页面下。 */
+  project_id?: number;
   status: "starting" | "ready" | "stopped" | "error";
   duration_seconds: number;
   /** 浏览器当前地址：用户点了链接会跟着变，用来确认「操作真的进去了」。 */
@@ -393,9 +440,13 @@ export interface BrowserRecordingInfo {
   steps: RecordedStep[];
   /** 采集阶段的告警（如 iframe 里的点击没法定位），与停止后的 warnings 同源。 */
   warnings: string[];
+  /** 录制期间抓到的接口（去重）：url + method + 最近状态码。可一键存为接口元素。 */
+  apis?: { url: string; method: string; status: number | null }[];
   /** 「这场录制为什么结束了」的原因；进行中为空。后端重启过时也在这里说明，
    *  否则用户会一直看着「正在录制」转圈。 */
   error: string;
+  /** false=浏览器在后端机器上开了可见窗口（用户直接操作那个窗口，前端不渲染可交互画布）。 */
+  headless?: boolean;
 }
 
 /** 起一场录制后的回执。**只有起录时这几个字段**，实时状态要 `fetchBrowserRecording` 拉。 */
@@ -406,6 +457,25 @@ export interface StartedRecording {
   viewport: { width?: number; height?: number };
   /** 起录时刻（秒级 unix 时间戳）。 */
   started_at: number;
+  /** false=浏览器在后端机器上开了可见窗口，前端不渲染可交互画布，改为提示用户去操作那个窗口。 */
+  headless?: boolean;
+}
+
+/** 后端录制环境的能力位。 */
+export interface RecorderCapabilities {
+  /** true=后端那台机器能开出可见窗口（有桌面），「在本机弹出真实浏览器窗口」才可行。
+   *  容器/无桌面服务器为 false —— 此时勾它必然失败，前端据此把默认值定成不勾。 */
+  visible_window: boolean;
+}
+
+/** 取录制环境能力：只用来定默认值，判定权在后端（`browser_recorder.can_open_visible_window`）。 */
+export async function fetchRecorderCapabilities(): Promise<RecorderCapabilities> {
+  const res = (await api.get("/design/recordings/capabilities")) as {
+    code: number;
+    message: string;
+    data: RecorderCapabilities;
+  };
+  return unwrap(res);
 }
 
 /** 起一场录制：浏览器由后端在它自己那台机器上开（headless chromium），
@@ -414,6 +484,9 @@ export async function startBrowserRecording(data: {
   project_id: number;
   name: string;
   url: string;
+  /** true=在后端所在机器上弹一个可见浏览器窗口，用户直接操作它（本地桌面部署 = 自己的屏幕）。
+   *  省略时后端取全局 RECORDER_HEADLESS（默认 headless）。 */
+  headless?: boolean;
 }): Promise<StartedRecording> {
   const res = (await api.post("/design/recordings/start", data)) as {
     code: number;
@@ -439,13 +512,9 @@ export interface RecordingFrame {
   blob: Blob;
 }
 
-/** 取一帧画面。
- *
- *  **刻意走 `fetch` 而不是 axios**（与 `_shared.ts::downloadCsv` 同一理由）：
- *  1. 响应拦截器统一 `return response.data`，`X-Frame-Seq` 这个响应头就没了 —— 而它是
- *     下一拍要带的 `since`，少了它就只能一直从 0 取，等于每拍重拉第一帧；
- *  2. `204 No Content` 走 axios 会进成功分支但 data 是空字符串，与「拿不到帧」的失败混在
- *     一起，而这两件事对轮询的含义完全相反（继续轮 vs 收工重开）。
+/** 取一帧画面。走 fetch 而非 axios：
+ *  1. 拦截器会吞掉 X-Frame-Seq 响应头（下一拍的 since，少了就一直从 0 取）；
+ *  2. 204 走 axios 会进成功分支且 data 为空串，与"拿不到帧"混在一起（对轮询含义相反）。
  */
 export async function fetchRecordingFrame(
   id: string,
@@ -536,4 +605,35 @@ export async function stopBrowserRecording(id: string): Promise<StopRecordingRes
   const data = unwrap(res);
   await mutate((key) => typeof key === "string" && key.startsWith("/design/cases"));
   return data;
+}
+
+/** 一场仍在进行的录制（起录弹窗列表用）。字段与后端 `GET /design/recordings` 的 `items[i]` 对应。 */
+export interface ActiveRecording {
+  id: string;
+  project_id: number;
+  name: string;
+  url: string;
+  current_url: string;
+  status: string;
+  /** 起录时刻（秒级 unix 时间戳）。 */
+  started_at: number;
+  /** 已录时长（秒）。 */
+  duration_seconds: number;
+  headless?: boolean;
+}
+
+/** 当前仍在进行的录制清单 + 并发上限。撞到上限时弹窗据此列出「谁在占着」并逐条停。 */
+export async function listActiveRecordings(): Promise<{ items: ActiveRecording[]; limit: number }> {
+  const res = (await api.get("/design/recordings")) as {
+    code: number;
+    message: string;
+    data: { items: ActiveRecording[]; limit: number };
+  };
+  return unwrap(res);
+}
+
+/** 丢弃一场录制：杀进程、释放浏览器，**不生成用例**。用于起录弹窗清名额、或全屏页主动关闭。
+ *  幂等——进程已不在也回成功。 */
+export async function abortRecording(id: string): Promise<void> {
+  await api.delete(`/design/recordings/${id}`);
 }

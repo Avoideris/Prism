@@ -1,4 +1,5 @@
 "use client";
+import { useBulkSelection, BulkToolbar, BulkCheckbox } from "@/components/ui/BulkActions";
 
 import { useMemo, useState } from "react";
 import dynamic from "next/dynamic";
@@ -30,6 +31,7 @@ import {
   EmptyState,
   ContextMenu,
   useContextMenu,
+  Textarea,
 } from "@/components/ui";
 import {
   useProjects,
@@ -46,6 +48,7 @@ import {
   type ApiItem,
   type ApiModuleItem,
 } from "@/lib/hooks";
+import { NoProjectGuide } from "@/components/project/NoProjectGuide";
 import {
   parseKV,
   serializeKV,
@@ -61,7 +64,7 @@ import {
   type PreconditionModel,
 } from "@/components/api-editor/model";
 import type { Assertion, Extractor } from "@/components/case-editor/types";
-import { apiErrorMessage } from "@/lib/api";
+import { success, error as toastError, apiError } from "@/lib/toast";
 
 const loadApiEditorModal = () => import("@/components/api-editor/ApiEditorModal");
 const ApiEditorModal = dynamic(
@@ -112,6 +115,8 @@ export default function ApiManagementPage() {
     return map;
   }, [fixtures]);
 
+  const bulk = useBulkSelection(apis ?? [], JSON.stringify([activePid, sel, keyword]));
+  const [bulkModuleId, setBulkModuleId] = useState(0);
   const menu = useContextMenu();
 
   // 弹窗
@@ -222,6 +227,16 @@ export default function ApiManagementPage() {
     return keep;
   }, [modKeyword, modules]);
 
+  const shownModules = (modules ?? []).filter((m) => {
+    if (visibleModules) return visibleModules.has(m.id);
+    let parent = m.parent_id; const seen = new Set<number>();
+    while (parent != null && !seen.has(parent)) {
+      if (collapsed.has(parent)) return false;
+      seen.add(parent); parent = modules?.find((n) => n.id === parent)?.parent_id ?? null;
+    }
+    return true;
+  });
+  const moduleBulk = useBulkSelection(shownModules, JSON.stringify([activePid, modKeyword, [...collapsed].sort()]));
   function toggle(id: number) {
     setCollapsed((prev) => {
       const next = new Set(prev);
@@ -271,9 +286,9 @@ export default function ApiManagementPage() {
 
   async function handleSave() {
     // 字段必填校验已前移到 ApiEditorModal 的保存按钮（红字提示），
-    // 这里只兜底项目未选中的情形（该提示在弹框外，用 alert）。
+    // 这里只兜底项目未选中的情形（该提示在弹框外，用 toast）。
     if (!form.name.trim() || !form.path.trim() || !activePid) {
-      if (!activePid) alert("请先选择一个项目");
+      if (!activePid) toastError("请先选择一个项目");
       return;
     }
     setSaving(true);
@@ -310,7 +325,7 @@ export default function ApiManagementPage() {
         pre_dependencies: [],
       });
     } catch (e) {
-      alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
+      apiError(e, "保存失败");
     } finally {
       setSaving(false);
     }
@@ -323,7 +338,7 @@ export default function ApiManagementPage() {
     } catch (e) {
       // 被夹具/用例引用时后端返 409 并点名是谁在引用，这句话必须原样弹出来——
       // 只说"删除失败"的话，用户没有任何线索去找那个引用方
-      alert(apiErrorMessage(e, "删除失败"));
+      apiError(e, "删除失败");
     }
   }
 
@@ -334,7 +349,7 @@ export default function ApiManagementPage() {
       return;
     }
     if (!activePid) {
-      alert("请先选择一个项目");
+      toastError("请先选择一个项目");
       return;
     }
     setModError("");
@@ -349,7 +364,7 @@ export default function ApiManagementPage() {
       setModName("");
       setModCtx({});
     } catch (e) {
-      alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
+      apiError(e, "保存失败");
     } finally {
       setModSaving(false);
     }
@@ -361,7 +376,7 @@ export default function ApiManagementPage() {
       await deleteApiModule(m.id);
       if (sel === m.id) setSel(null);
     } catch {
-      alert("删除失败");
+      toastError("删除失败");
     }
   }
 
@@ -370,15 +385,17 @@ export default function ApiManagementPage() {
     setImporting(true);
     try {
       const res = await importApis(activePid, importContent, importSrc);
-      alert(res.message);
       if (res.code === 200) {
+        success(res.message);
         setImportOpen(false);
         setImportContent("");
         setImportSrc("auto");
         setImportFileName("");
+      } else {
+        toastError(res.message);
       }
     } catch (e) {
-      alert("导入失败：" + (e instanceof Error ? e.message : "未知错误"));
+      apiError(e, "导入失败");
     } finally {
       setImporting(false);
     }
@@ -391,12 +408,12 @@ export default function ApiManagementPage() {
     const extension = file.name.toLowerCase().split(".").pop() ?? "";
     const supportedExtensions = new Set(["json", "yaml", "yml", "txt", "curl"]);
     if (!supportedExtensions.has(extension)) {
-      alert("暂不支持该文件类型，请选择 JSON、YAML、YML、TXT 或 cURL 文件");
+      toastError("暂不支持该文件类型，请选择 JSON、YAML、YML、TXT 或 cURL 文件");
       event.target.value = "";
       return;
     }
     if (file.size > 10 * 1024 * 1024) {
-      alert("导入文件不能超过 10MB");
+      toastError("导入文件不能超过 10MB");
       event.target.value = "";
       return;
     }
@@ -404,7 +421,7 @@ export default function ApiManagementPage() {
     try {
       const content = await file.text();
       if (!content.trim()) {
-        alert("导入文件为空");
+        toastError("导入文件为空");
         return;
       }
       setImportContent(content);
@@ -418,18 +435,15 @@ export default function ApiManagementPage() {
         setImportSrc("auto");
       }
     } catch {
-      alert("读取导入文件失败，请确认文件可正常打开");
+      toastError("读取导入文件失败，请确认文件可正常打开");
     } finally {
       // 允许再次选择同一个文件
       event.target.value = "";
     }
   }
 
-  /** 在指定模块下新建接口：树上的悬停 ＋、右键菜单、空态按钮共用这一个。
-   *
-   *  原先右键那条自己拼了一遍 `setEditApi/setForm/setOpen`，绕过了 `openApiModal`——
-   *  于是 headers/body/断言/提取器/前置这些状态**还留着上一个打开过的接口的值**，
-   *  「在此新建接口」建出来的新接口自带别人的请求体。少一个源就少一次这种事。 */
+  /** 在指定模块下新建接口：树上悬停 ＋、右键菜单、空态按钮共用这一个。
+   *  统一走 openApiModal，避免各自拼 set* 时漏重置 headers/body/断言等状态、把上个接口的值带进新接口。 */
   function newApiInModule(moduleId: number) {
     setSel(moduleId);
     openApiModal(undefined, moduleId);
@@ -498,6 +512,7 @@ export default function ApiManagementPage() {
               moduleMenu(m)(e);
             }}
           >
+            <span onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}><BulkCheckbox checked={moduleBulk.selected.has(m.id)} onChange={() => moduleBulk.toggle(m.id)} label={"选择" + m.name} disabled={moduleBulk.busy} /></span>
             {kids.length > 0 ? (
               <button
                 onClick={(e) => {
@@ -630,6 +645,7 @@ export default function ApiManagementPage() {
         actions={
           <>
             <Select
+              aria-label="选择项目"
               value={activePid ?? ""}
               onChange={(e) => {
                 setProjectId(Number(e.target.value));
@@ -645,6 +661,7 @@ export default function ApiManagementPage() {
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint-foreground" />
               <input
+                data-ui-control="field"
                 value={keyword}
                 onChange={(e) => setKeyword(e.target.value)}
                 placeholder="搜索接口"
@@ -684,6 +701,9 @@ export default function ApiManagementPage() {
         }
       />
 
+      {projects && projects.length === 0 ? (
+        <NoProjectGuide feature="接口管理" />
+      ) : (
       <div className="flex flex-col gap-4 lg:grid lg:grid-cols-[260px_1fr] lg:gap-6">
         {/* 左侧模块树：<lg 折为 Select */}
         <div>
@@ -710,7 +730,7 @@ export default function ApiManagementPage() {
             </Button>
           </div>
 
-          <Card className="hidden overflow-hidden lg:block">
+          <Card className="overflow-hidden">
             <div className="flex items-center gap-2 border-b border-border bg-muted/40 px-4 py-2.5">
               <FolderTree className="h-4 w-4 text-faint-foreground" />
               <span className="text-small font-medium text-foreground">模块</span>
@@ -727,6 +747,7 @@ export default function ApiManagementPage() {
             <div className="relative border-b border-border px-3 py-2">
               <Search className="pointer-events-none absolute left-5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint-foreground" />
               <input
+                data-ui-control="field"
                 value={modKeyword}
                 onChange={(e) => setModKeyword(e.target.value)}
                 placeholder="搜索模块"
@@ -734,12 +755,21 @@ export default function ApiManagementPage() {
                 className="h-8 w-full rounded-md border border-input bg-card pl-7 pr-3 text-small text-foreground outline-none transition-colors placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
               />
             </div>
+            <BulkToolbar selection={moduleBulk} actions={[{ label: "删除模块", danger: true, confirm: "删除所选模块？其下接口会移到未分组，不会被删除；不会自动删除子模块；存在子模块时可能因外键限制删除失败，请先处理子模块。", run: async (m) => { await deleteApiModule(m.id); if (sel === m.id) setSel(null); } }]} />
             {treeBody}
           </Card>
         </div>
 
         {/* 右侧接口列表 */}
         <div>
+          <Select aria-label="批量移动接口到模块" value={bulkModuleId} onChange={(e) => setBulkModuleId(Number(e.target.value))} disabled={bulk.busy}><option value={0}>未分组</option>{(modules ?? []).map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}</Select>
+          <BulkToolbar selection={bulk} actions={[
+            { label: "移动到模块", confirm: () => `将所选接口移动到「${bulkModuleId ? modules?.find((m) => m.id === bulkModuleId)?.name ?? "已失效模块（请重新选择）" : "未分组"}」？`, run: (a) => {
+              if (bulkModuleId && !modules?.some((m) => m.id === bulkModuleId)) return Promise.reject(new Error("目标模块已失效，请重新选择"));
+              return updateApi(a.id, { module_id: bulkModuleId || null });
+            } },
+            { label: "批量删除", danger: true, confirm: "删除所选接口？引用限制由服务端校验，失败原因将保留。", run: (a) => deleteApiItem(a.id) },
+          ]} />
           {isLoading ? (
             <div className="flex items-center justify-center py-20 text-muted-foreground">
               <Loader2 className="mr-2 h-5 w-5 animate-spin" />
@@ -782,6 +812,7 @@ export default function ApiManagementPage() {
                 <table className="w-full text-body">
                   <thead>
                     <tr className="border-b border-border text-left text-caption font-medium tracking-[0.04em] text-muted-foreground">
+                      <th className="px-4 py-3">选择</th>
                       <th className="px-4 py-3">方法</th>
                       <th className="px-4 py-3">路径</th>
                       <th className="px-4 py-3">名称</th>
@@ -808,6 +839,9 @@ export default function ApiManagementPage() {
                           },
                         ])}
                       >
+                        <td className="px-4 py-3">
+                          <BulkCheckbox checked={bulk.selected.has(a.id)} onChange={() => bulk.toggle(a.id)} label={"选择" + a.name} disabled={bulk.busy} />
+                        </td>
                         <td className="px-4 py-3">
                           <MethodBadge method={a.method} />
                         </td>
@@ -860,6 +894,7 @@ export default function ApiManagementPage() {
           )}
         </div>
       </div>
+      )}
 
       {open ? (
         <ApiEditorModal
@@ -978,7 +1013,7 @@ export default function ApiManagementPage() {
             <label className="mb-1.5 block text-small text-muted-foreground">内容</label>
             <div className="mb-2 flex items-center justify-between gap-2">
               <span className="text-caption text-muted-foreground">也可以从文件导入</span>
-              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-input px-2.5 py-1.5 text-small text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/20">
+              <label data-ui-control="segmented" className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-input px-2.5 py-1.5 text-small text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/20">
                 <Upload className="h-3.5 w-3.5" />
                 选择文件
                 <input
@@ -994,8 +1029,8 @@ export default function ApiManagementPage() {
                 已选择：{importFileName}
               </p>
             )}
-            <textarea
-              className="h-48 w-full rounded-md border border-input bg-card p-2 font-mono text-small text-foreground outline-none transition-colors placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/20"
+            <Textarea
+              className="h-48 w-full p-2 font-mono text-small"
               value={importContent}
               onChange={(e) => {
                 setImportContent(e.target.value);

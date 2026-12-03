@@ -99,4 +99,4 @@ def test_app_exception_still_wins_over_the_catch_all():
 def test_validation_error_still_422():
     res = _app().post("/validate", json={"n": "不是数字"})
     assert res.status_code == 422
-    assert res.json()["message"] == "参数校验失败"
+    assert res.json()["message"] == "n格式有误"

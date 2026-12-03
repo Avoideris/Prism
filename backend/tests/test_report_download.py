@@ -138,6 +138,30 @@ async def test_native_html_download_returns_the_single_file(db):
     assert resp.filename.endswith(".html")
 
 
+async def test_old_html_download_inlines_legacy_screenshot_urls(db):
+    rec = await _mk_record(db)
+    screenshot_dir = os.path.join(settings.UPLOAD_DIR, "ui-screenshots")
+    os.makedirs(screenshot_dir, exist_ok=True)
+    with open(os.path.join(screenshot_dir, "legacy.png"), "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\nlegacy")
+    path = _write(
+        os.path.join(HTML_ROOT, f"record-{rec.id}", "native.html"),
+        "<html><img src='/uploads/ui-screenshots/legacy.png'></html>",
+    )
+    rep = await _mk_report(
+        db, rec.id, "native_html", report_path=f"/html-reports/record-{rec.id}/native.html"
+    )
+    await db.commit()
+
+    resp = await download_report(report_id=rep.id, _=None, db=db)
+
+    assert resp.body.startswith(b"<html>")
+    assert b"data:image/png;base64," in resp.body
+    assert b"/uploads/ui-screenshots/" not in resp.body
+    assert resp.headers["content-disposition"].startswith("attachment")
+    assert os.path.isfile(path)
+
+
 async def test_allure_download_refused_and_names_the_package_route(db):
     """allure 单文件下载**必须拒绝**，且话术要点名「打包下载」——不能只说"不支持"。"""
     rec = await _mk_record(db)
@@ -392,6 +416,26 @@ async def test_package_of_json_report_is_summary_plus_readme(db):
     assert "没有 HTML 产物" in _zip_text(resp.body, report_package.README_NAME)
 
 
+async def test_package_asset_bytes_count_toward_limit(db, monkeypatch):
+    rec = await _mk_record(db)
+    asset = os.path.join(settings.UPLOAD_DIR, "ui-screenshots", "large.png")
+    _write_bytes(asset, b"x" * 2048)
+    html = f"<img src='{report_package._UPLOAD_PREFIX}/ui-screenshots/large.png'>"
+    _write(os.path.join(HTML_ROOT, f"record-{rec.id}", "native.html"), html)
+    rep = await _mk_report(
+        db, rec.id, "native_html", report_path=f"/html-reports/record-{rec.id}/native.html"
+    )
+    await db.commit()
+    monkeypatch.setattr(report_package, "MAX_PACKAGE_BYTES", 1024)
+    assert os.path.isfile(asset), asset
+
+    resp = await package_report(report_id=rep.id, _=None, db=db)
+
+    assert "assets/uploads/ui-screenshots/large.png" not in _zip_names(resp.body)
+    assert _zip_text(resp.body, "native.html") == html
+    assert resp.headers["x-prism-shots-missing"] == "1"
+
+
 async def test_oversized_artifact_is_refused_before_zipping(db, monkeypatch):
     """体积超限先按文件大小求和判定，不许压完再说"太大了"（那已吃掉一份内存）。"""
     rec = await _mk_record(db)
@@ -405,3 +449,22 @@ async def test_oversized_artifact_is_refused_before_zipping(db, monkeypatch):
     with pytest.raises(BadRequestError) as ei:
         await package_report(report_id=rep.id, _=None, db=db)
     assert "打包上限" in ei.value.message
+
+def _effective_routes(router):
+    from types import SimpleNamespace
+    router = getattr(router, "router", router)
+    result = []
+    for route in router.routes:
+        if hasattr(route, "effective_route_contexts"):
+            result.extend(
+                SimpleNamespace(
+                    path=context.path_format,
+                    methods=context.methods,
+                    dependant=context.dependant,
+                    original_route=context.original_route,
+                )
+                for context in route.effective_route_contexts()
+            )
+        else:
+            result.append(route)
+    return result

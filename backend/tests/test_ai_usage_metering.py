@@ -708,9 +708,10 @@ async def test_real_failover_fills_diag_for_the_nonstream_path(maker, db, monkey
         "completion_tokens": 30,
         "total_tokens": 150,
     }
-    assert diag["attempts"] == [
-        {"name": "计量候选", "provider": "custom", "ok": True, "error": ""}
-    ]
+    assert [
+        {key: attempt[key] for key in ("name", "provider", "ok", "error")}
+        for attempt in diag["attempts"]
+    ] == [{"name": "计量候选", "provider": "custom", "ok": True, "error": ""}]
 
     # 真 diag → 唯一来源 → 要落库的那几个值，全程没有一处手写
     stats = _reply_stats(diag, 12)
@@ -868,6 +869,7 @@ async def test_stream_persists_the_tokens_end_to_end(maker, ids, monkeypatch):
         session_id=ids["session"],
         cfg=None,
         payload=ai.ChatIn(session_id=ids["session"], content="问题", stream=True),
+        user_id=ids["user_id"],
     )
     await _collect(run)
 
@@ -1237,3 +1239,44 @@ def test_large_list_instruction_kicks_in_at_forty():
     assert ai_chat_mod._large_list_instruction("输出39条") == ""
     assert ai_chat_mod._large_list_instruction("请输出40条测试用例") == ai_chat_mod._BATCH_HINT
     assert ai_chat_mod._large_list_instruction("帮我生成1000条") == ai_chat_mod._BATCH_HINT
+
+@pytest.mark.asyncio
+async def test_stream_failover_does_not_attribute_failed_candidate_usage_to_successful_candidate(
+    maker, db, monkeypatch
+):
+    """An output-less candidate's usage must not be charged to a later answer."""
+    await _add_cfg(maker, "有用量但无正文", priority=0, model="usage-only-model")
+    await _add_cfg(maker, "有正文但无用量", priority=1, model="text-only-model")
+
+    def handler(req: httpx.Request):
+        sse = {"content-type": "text/event-stream"}
+        model = json.loads(req.content)["model"]
+        if model == "usage-only-model":
+            return httpx.Response(
+                200,
+                content=_sse({"choices": [], "usage": {
+                    "prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105,
+                }}),
+                headers=sse,
+            )
+        return httpx.Response(
+            200,
+            content=_sse({"choices": [{"delta": {"content": "最终答案。"}}]}),
+            headers=sse,
+        )
+
+    _mock_async_client(monkeypatch, handler)
+    diag: dict = {}
+    pieces = await _collect(
+        _call_llm_stream_failover(db, None, [{"role": "user", "content": "问题"}], diag)
+    )
+
+    assert "".join(pieces) == "最终答案。"
+    assert diag["succeeded"] == "有正文但无用量"
+    assert "usage" not in diag
+    assert diag["usage_note"] == USAGE_NOTE_SILENT
+    assert [attempt["ok"] for attempt in diag["attempts"]] == [False, True]
+    stats = _reply_stats(diag, 12)
+    assert stats["total_tokens"] is None
+    assert stats["usage_note"] == USAGE_NOTE_SILENT
+

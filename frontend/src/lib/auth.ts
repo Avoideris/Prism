@@ -41,6 +41,19 @@ export function hasPerm(user: AuthUser | null, perm: string): boolean {
   return !!user.permissions?.includes(perm);
 }
 
+/**
+ * 修改自己的密码 —— 必须带上原密码，后端拿去跟库里的哈希比对。
+ *
+ * 放这里而不是 hooks 里：它不是 SWR 数据查询，改完也不需要重取任何列表。
+ * 成功之后由调用方主动登出，清理本地会话。
+ */
+export async function changePassword(oldPassword: string, newPassword: string) {
+  await api.post("/auth/change-password", {
+    old_password: oldPassword,
+    new_password: newPassword,
+  });
+}
+
 /** 把角色的逗号分隔 permissions 拍平成权限并集。 */
 function flattenPermissions(roles?: AuthRoleBrief[] | null): string[] {
   if (!roles) return [];
@@ -81,11 +94,13 @@ export const useAuth = create<AuthState>((set) => ({
       access_token: string;
     };
     const token = res.access_token;
-    localStorage.setItem(TOKEN_KEY, token);
 
     // 拉取当前用户信息（后端 /auth/me 返回完整 UserOut 含 roles[].permissions）
-    const me = (await api.get("/auth/me")) as AuthUser;
+    const me = (await api.get("/auth/me", {
+      headers: { Authorization: `Bearer ${token}` },
+    })) as AuthUser;
     me.permissions = flattenPermissions(me.roles);
+    localStorage.setItem(TOKEN_KEY, token);
     localStorage.setItem(USER_KEY, JSON.stringify(me));
     set({ token, user: me, ready: true });
   },

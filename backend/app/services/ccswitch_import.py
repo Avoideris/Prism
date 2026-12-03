@@ -1,22 +1,13 @@
 """cc-switch 供应商导入的解析层（纯函数：无 DB、无 HTTP、无文件 IO）。
 
-放在 services 而不是路由里的理由同 `llm_presets.py`：解析规则要能被单测直接喂假数据，
-不该为了测一个字段映射去起 FastAPI。文件 IO（开 SQLite、路径校验）留在 `ai.py`。
+放在 services 而非路由里，便于单测喂假数据；文件 IO 留在 `ai.py`。
 
-只有两类 app_type 能一比一落到 Prism 的大模型配置上，因为两者都是 Anthropic Messages 形态：
-
-  claude    settings_config = {"env": {ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_MODEL, …}}
+只有两类 app_type 能一比一落到 Prism 的大模型配置（都是 Anthropic Messages 形态）：
+  claude    settings_config = {"env": {ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN, ...}}
   openclaw  settings_config = {"baseUrl", "apiKey", "api": "anthropic-messages", "models": [...]}
 
-其余的**列出来并写明原因**，不静默丢（静默丢会让"导入了 9 条"读起来像"全都导了"）：
-
-  codex          settings_config.config 是 TOML，且 wire_api="responses" —— 那是 OpenAI
-                 Responses API，Prism 只有 /chat/completions 与 /v1/messages 两条分支
-  gemini         Prism 无 Gemini 协议分支
-  claude-desktop 与 claude 条目是同一批中转的桌面端副本，导进来只是重复项
-
-按"字段存在性"读，不按 schema 版本读：cc-switch 自己就带 `common_config_legacy_migrated_v1`
-这类迁移标记，说明它的 schema 变过、以后还会变。缺字段就跳过并记原因，不抛异常。
+其余的列出来并写明原因、不静默丢（codex 是 OpenAI Responses API、gemini 无协议分支、
+claude-desktop 是重复项）。按字段存在性读而非 schema 版本读，缺字段就跳过并记原因、不抛异常。
 """
 from __future__ import annotations
 
@@ -226,13 +217,9 @@ def parse_rows(rows: Iterable[dict], app_types: Iterable[str] | None = None) -> 
 def parse_legacy_json(text: str) -> list[dict]:
     """老版 cc-switch 的 `config.json` → 伪 providers 行集。
 
-    老版本的层级结构在不同版本间变过（v2/v3 的 key 都不一样），所以这里**不认结构、
-    只认形态**：递归走一遍 JSON，凡是长得像供应商的对象就收下——
-      - 带 `settings_config`（新形态的导出）
-      - 或 `env.ANTHROPIC_BASE_URL`（claude 形态）
-      - 或 `baseUrl` + `apiKey`（openclaw 形态）
-    app_type 从所在层级的 key 推断（claude / codex / gemini …），推不出来按 claude 处理
-    ——老版 cc-switch 只管 Claude Code，这是它唯一的形态。
+    层级结构在版本间变过，故不认结构只认形态：递归走 JSON，凡长得像供应商的对象就收下
+    （带 `settings_config`、或 `env.ANTHROPIC_BASE_URL`、或 `baseUrl`+`apiKey`）。
+    app_type 从所在层级 key 推断，推不出按 claude 处理（老版只管 Claude Code）。
     """
     try:
         root = json.loads(text)

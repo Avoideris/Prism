@@ -1,26 +1,33 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { Download, Github, Upload, Trash2, Pencil, Star, Cpu, Plus, Loader2, CheckCircle2, RefreshCw, ArrowUp, ArrowDown, AlertTriangle, Shuffle, ArrowUpCircle, ExternalLink, FileDown } from "lucide-react";
+import { useBulkSelection, BulkToolbar, BulkCheckbox } from "@/components/ui/BulkActions";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Download, Github, Upload, Trash2, Pencil, Star, Cpu, Plus, Loader2, CheckCircle2, RefreshCw, ArrowUp, ArrowDown, AlertTriangle, Shuffle, ArrowUpCircle, ExternalLink, FileDown, ChevronDown, ChevronRight, FilePen } from "lucide-react";
 import { LlmConfigSection } from "@/components/skills/LlmConfigSection";
+import { McpConfigSection } from "@/components/skills/McpConfigSection";
+import { hasPerm, useAuth } from "@/lib/auth";
 import { CcSwitchImportDialog } from "@/components/skills/CcSwitchImportDialog";
 import { GithubImportDialog } from "@/components/skills/GithubImportDialog";
 import { SkillEditDialog } from "@/components/skills/SkillEditDialog";
-import { PageHeader, Button, Modal, Input, Select, Switch, Tabs, StatusBadge, EmptyState, SectionLabel, Table, type Column } from "@/components/ui";
+import { PageHeader, Button, Modal, Input, Select, Switch, Tabs, StatusBadge, EmptyState, SectionLabel, Table, Textarea, type Column } from "@/components/ui";
 import {
   useSkills,
   importSkillFromGithub,
   importSkillLocal,
   deleteSkill,
-  batchDeleteSkills,
   checkSkillUpdates,
   updateSkill,
   renameSkill,
   EXPORT_FORMAT_OPTIONS,
   useExportDefaultFormats,
   saveExportDefaultFormats,
+  getSkillSourceNote,
+  saveSkillSourceNote,
   type SkillItem,
 } from "@/lib/hooks";
+import { success, error as toastError } from "@/lib/toast";
+import { apiErrorMessage } from "@/lib/api";
+import { skillSourceKey, skillSourceName, isGithubSourceKey, skillSourceUrl } from "@/lib/utils";
 
 /** 检查时间只显示到分钟。后端给的是 UTC ISO 串，交给浏览器按本地时区渲染。 */
 function formatCheckedAt(iso: string): string {
@@ -74,6 +81,10 @@ function sameProbeOrigin(candidate: string, stored: string): boolean {
 
 /** Skills 市场:GitHub/本地导入 + 已安装 skills + 大模型配置。表格走 Table 原语,无 slate/indigo 字面量。 */
 export default function SkillsMarketPage() {
+  const { user } = useAuth();
+  // §3.3「大模型配置」页签按 llm:manage 收口：后端已断 ai:manage 别名，两边判据一致。
+  const canManageLlm = hasPerm(user, "llm:manage");
+  const canManageMcp = hasPerm(user, "mcp:manage");
   const [tab, setTab] = useState("installed");
   const [ghOpen, setGhOpen] = useState(false);
 
@@ -84,7 +95,6 @@ export default function SkillsMarketPage() {
   const [editingSkill, setEditingSkill] = useState<SkillItem | null>(null);
   const [importProgress, setImportProgress] = useState<{ percent: number; label: string } | null>(null);
   const importTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const [selected, setSelected] = useState<Set<number>>(new Set());
   const localFileRef = useRef<HTMLInputElement>(null);
 
   // 故障转移顺序调整中 / pending 技能重试导入中
@@ -99,6 +109,32 @@ export default function SkillsMarketPage() {
 
   // §3.1 从 cc-switch 导入：弹窗已抽到 components/skills/CcSwitchImportDialog（open 控制挂载）
   const [ccOpen, setCcOpen] = useState(false);
+  // 来源备注编辑弹窗：{来源分组键, 展示名}；保存走 saveSkillSourceNote
+  const [noteEdit, setNoteEdit] = useState<{ key: string; name: string } | null>(null);
+  const [noteDraft, setNoteDraft] = useState("");
+  const [noteSaving, setNoteSaving] = useState(false);
+
+  function openNoteEdit(key: string, name: string) {
+    setNoteEdit({ key, name });
+    setNoteDraft("");
+    getSkillSourceNote(key)
+      .then(setNoteDraft)
+      .catch(() => setNoteDraft(""));
+  }
+
+  async function handleSaveNote() {
+    if (!noteEdit) return;
+    setNoteSaving(true);
+    try {
+      await saveSkillSourceNote(noteEdit.key, noteDraft.trim());
+      success("来源备注已保存");
+      setNoteEdit(null);
+    } catch (e) {
+      toastError(apiErrorMessage(e, "保存备注失败"));
+    } finally {
+      setNoteSaving(false);
+    }
+  }
 
   // 运行期真正生效的形态：认证字段 / api 格式两个下拉都**不入库**，请求怎么发只看选中的供应商预设。
   // 所以这里把预设的形态显式回显出来——用户选了 x-api-key 却落到一个发 Bearer 的供应商上时，
@@ -176,7 +212,7 @@ export default function SkillsMarketPage() {
       finishImportProgress();
     } catch (e) {
       failImportProgress();
-      alert("本地导入失败:" + (e instanceof Error ? e.message : "未知错误"));
+      toastError("本地导入失败:" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
       e.target.value = "";
     }
@@ -186,25 +222,12 @@ export default function SkillsMarketPage() {
     if (!confirm(`删除技能「${s.name}」?`)) return;
     try {
       await deleteSkill(s.id);
-      setSelected((prev) => {
-        const n = new Set(prev);
-        n.delete(s.id);
-        return n;
-      });
     } catch {
-      alert("删除失败");
+      toastError("删除失败");
     }
   }
 
-  async function handleBatchDelete() {
-    if (selected.size === 0 || !confirm(`删除选中的 ${selected.size} 个技能?`)) return;
-    try {
-      await batchDeleteSkills(Array.from(selected));
-      setSelected(new Set());
-    } catch {
-      alert("批量删除失败");
-    }
-  }
+
 
 
 
@@ -221,15 +244,15 @@ export default function SkillsMarketPage() {
   /** 重试导入（pending 技能）：同 URL 再跑一次导入，后端就地更新记录不产生重复条目。 */
   async function handleRetryImport(s: SkillItem) {
     if (!s.source_url) {
-      alert("该技能没有记录来源地址，无法重试；请用「本地导入」上传技能包。");
+      toastError("该技能没有记录来源地址，无法重试；请用「本地导入」上传技能包。");
       return;
     }
     setRetryingSkillId(s.id);
     try {
       const res = await importSkillFromGithub(s.source_url, s.description ?? undefined);
-      alert(res.message || "已重试");
+      success(res.message || "已重试");
     } catch (e) {
-      alert("重试失败：" + (e instanceof Error ? e.message : "未知错误"));
+      toastError("重试失败：" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
       setRetryingSkillId(null);
     }
@@ -283,10 +306,10 @@ export default function SkillsMarketPage() {
         : "";
       if (data.updated) {
         const short = (v: string | null) => (v ? v.slice(0, 7) : "未知");
-        alert(`已更新：${short(data.from)} → ${short(data.to)}${extra}`);
+        success(`已更新：${short(data.from)} → ${short(data.to)}${extra}`);
       } else {
         // 重装成功但 sha 没变：说明本来就是最新的，不能报"已更新"骗人
-        alert(`${message || "已重新安装"}（版本没有变化，本来就是最新的）${extra}`);
+        success(`${message || "已重新安装"}（版本没有变化，本来就是最新的）${extra}`);
       }
       setProbeErrors((prev) => {
         const next = { ...prev };
@@ -294,7 +317,7 @@ export default function SkillsMarketPage() {
         return next;
       });
     } catch (e) {
-      alert("更新失败：" + (e instanceof Error ? e.message : "未知错误"));
+      toastError("更新失败：" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
       setUpdatingSkillId(null);
     }
@@ -450,10 +473,37 @@ export default function SkillsMarketPage() {
     },
   ];
 
-  const skillsWithId = (skills ?? []).map((s) => ({ ...s, id: s.id }));
+
+  // ---- 来源分组树：按 source_url（GitHub 仓库）分组，本地导入单组 ----
+  const sourceGroups = useMemo(() => {
+    const map = new Map<string, SkillItem[]>();
+    for (const s of skills ?? []) {
+      const key = skillSourceKey(s.source_url, s.source);
+      const list = map.get(key);
+      if (list) list.push(s);
+      else map.set(key, [s]);
+    }
+    // 组按来源名排序，组内按名称排序：树形展示要有稳定顺序
+    return Array.from(map.entries())
+      .map(([key, items]) => ({
+        key,
+        name: skillSourceName(key),
+        isGithub: isGithubSourceKey(key),
+        repoUrl: skillSourceUrl(key),
+        updates: items.filter((x) => x.update_available).length,
+        items: [...items].sort((a, b) => a.name.localeCompare(b.name)),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [skills]);
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  /** 单技能组不折叠直接平铺（避免"点开树只有一行"的噪音），多技能组才可折叠。 */
+  const isGroupCollapsed = (g: (typeof sourceGroups)[number]) =>
+    g.items.length > 1 && collapsed.has(g.key);
 
 
 
+  const visibleSkills = tab === "installed" ? sourceGroups.filter((g) => !isGroupCollapsed(g)).flatMap((g) => g.items) : [];
+  const bulk = useBulkSelection(visibleSkills, `skills-market:${tab}:${[...collapsed].sort().join(",")}`);
   return (
     <div className="space-y-10">
       <PageHeader
@@ -484,13 +534,15 @@ export default function SkillsMarketPage() {
       <Tabs
         tabs={[
           { key: "installed", label: "已安装 Skills" },
-          { key: "models", label: "大模型配置" },
+          ...(canManageLlm ? [{ key: "models", label: "大模型配置" }] : []),
+          ...(canManageMcp ? [{ key: "mcp", label: "MCP 服务" }] : []),
         ]}
         active={tab}
         onChange={setTab}
       />
 
-      {tab === "models" && <LlmConfigSection onOpenCcImport={openCcImport} />}
+      {tab === "models" && canManageLlm && <LlmConfigSection onOpenCcImport={openCcImport} />}
+      {tab === "mcp" && canManageMcp && <McpConfigSection />}
 
       {tab === "installed" && (
         <div className="space-y-5">
@@ -556,17 +608,10 @@ export default function SkillsMarketPage() {
               </div>
             </div>
           )}
-          {selected.size > 0 && (
-            <SectionLabel
-              index="管理"
-              title={`已选 ${selected.size} 项`}
-              action={
-                <Button variant="danger" size="sm" onClick={handleBatchDelete}>
-                  <Trash2 className="h-3.5 w-3.5" /> 批量删除
-                </Button>
-              }
-            />
-          )}
+          <BulkToolbar selection={bulk} actions={[
+            { label: "批量删除技能", danger: true, confirm: "删除所选技能？技能安装文件也将移除，此操作不可恢复。", run: (s) => deleteSkill(s.id) },
+            { label: "批量更新", eligible: (s) => Boolean(s.update_available) && updatingSkillId !== s.id && s.source === "github", confirm: "更新所选技能？将重装整个来源仓库，连带重装同仓库技能，原目录先备份为 .backup。", run: (s) => updateSkill(s.id) },
+          ]} />
           {isLoading ? (
             <div className="flex items-center justify-center py-20 text-muted-foreground">
               <Loader2 className="mr-2 h-5 w-5 animate-spin" /> 加载中…
@@ -574,7 +619,70 @@ export default function SkillsMarketPage() {
           ) : !skills || skills.length === 0 ? (
             <EmptyState title="暂无已安装 Skills,点击右上角导入" />
           ) : (
-            <Table columns={skillColumns} data={skillsWithId} />
+            <div className="space-y-2">
+              {sourceGroups.map((g) => {
+                const collapsedGroup = isGroupCollapsed(g);
+                const multi = g.items.length > 1;
+                return (
+                  <div key={g.key} data-surface="panel" data-lift className="overflow-hidden rounded-lg border border-border bg-card">
+                    <div className="flex items-center gap-2 border-b border-border bg-muted/40 px-3 py-2">
+                      {multi ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCollapsed((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(g.key)) next.delete(g.key);
+                              else next.add(g.key);
+                              return next;
+                            })
+                          }
+                          className="rounded p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                          aria-label={collapsedGroup ? "展开来源" : "折叠来源"}
+                          aria-expanded={!collapsedGroup}
+                        >
+                          {collapsedGroup ? <ChevronRight className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                        </button>
+                      ) : (
+                        <span className="w-[21px]" />
+                      )}
+                      <span className="text-small font-medium text-foreground">{g.name}</span>
+                      <span className="text-caption text-faint-foreground">
+                        {multi ? `${g.items.length} 个技能` : ""}
+                        {g.updates > 0 ? ` · ${g.updates} 待更新` : ""}
+                      </span>
+                      <span className="flex-1" />
+                      {g.repoUrl ? (
+                        <a
+                          href={g.repoUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-caption text-muted-foreground transition-colors hover:text-foreground"
+                          title={g.repoUrl}
+                        >
+                          <Github className="h-3.5 w-3.5" />
+                        </a>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => openNoteEdit(g.key, g.name)}
+                        className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-caption text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                        title="编辑来源备注"
+                        aria-label="编辑来源备注"
+                      >
+                        <FilePen className="h-3.5 w-3.5" />
+                        备注
+                      </button>
+                    </div>
+                    {!collapsedGroup && (
+                      <div className={multi ? "pl-6" : ""}>
+                        <Table columns={skillColumns} data={g.items.map((s) => ({ ...s }))} selection={bulk} />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           )}
           <p className="text-caption text-muted-foreground">共 {skills?.length ?? 0} 个技能</p>
         </div>
@@ -591,6 +699,34 @@ export default function SkillsMarketPage() {
 
       <SkillEditDialog skill={editingSkill} onClose={() => setEditingSkill(null)} />
       <CcSwitchImportDialog open={ccOpen} onClose={() => setCcOpen(false)} />
+
+      {/* 来源备注编辑弹窗 */}
+      <Modal
+        open={noteEdit != null}
+        onClose={() => setNoteEdit(null)}
+        title={`来源备注 · ${noteEdit?.name ?? ""}`}
+        footer={
+          <>
+            <Button variant="default" onClick={() => setNoteEdit(null)}>
+              取消
+            </Button>
+            <Button onClick={handleSaveNote} disabled={noteSaving}>
+              {noteSaving ? "保存中…" : "保存"}
+            </Button>
+          </>
+        }
+      >
+        <Textarea
+          value={noteDraft}
+          onChange={(e) => setNoteDraft(e.target.value)}
+          rows={6}
+          placeholder="这个仓库是干嘛的、装了哪些技能、注意事项……（选填）"
+          className="w-full"
+        />
+        <p className="mt-1.5 text-caption text-faint-foreground">
+          备注按「来源」保存（同一 GitHub 仓库的所有技能共享一条）；AI 对话的技能下拉里，鼠标悬停来源名可看到这条备注。
+        </p>
+      </Modal>
     </div>
   );
 }

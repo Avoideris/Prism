@@ -1,39 +1,24 @@
-"""语义检索的向量打分：**可切换后端**的接缝。
+"""语义检索的向量打分：可切换后端的接缝。
 
-## 这个模块负责什么
+职责：给定知识库 + 查询向量 → 按余弦分排序的切片，并由后端自己决定怎么取切片。
+`chunks` 是可选提示：传了就用（调用方为跑 BM25 已加载过，避免取两遍），没传后端自己取
+（真向量库要下推 SQL、拿不到物化全量切片）。
 
-「给定知识库 + 查询向量 → 按余弦分排序的切片」，并且**由后端自己决定怎么取切片**。
-后半句是关键：早先的签名是 `semantic_rank(db, kb_id, q_vec, chunks)`——`chunks` 由调用方
-（`search_kb`）加载好再传进来。那样一来注释里"将来换 pgvector 只需换掉这一层、
-`search_kb` 一行不动"就是**假话**：真向量库要自己下推 SQL（`ORDER BY embedding <=> ? LIMIT k`），
-拿不到已经物化的全量切片，也就换不进来。现在 `chunks` 变成**可选提示**：
-传了就用（调用方为了跑 BM25 已经加载过，避免取两遍），没传后端自己取。
+`BACKENDS` 是唯一注册点，`settings.VECTOR_BACKEND` 选名字，认不出的值响亮报错、绝不静默回退 json
+（静默回退会让"配了 pgvector"变成"实际还在全量扫描"且无报错）。当前只注册 `json`。
+加新后端 = 实现 `VectorBackend` 协议 + 往 `BACKENDS` 加一项。
 
-## 后端注册表
+json 后端三层策略：
+1. numpy 矩阵化（可用时）：一次矩阵乘法出全部余弦，万级切片秒级降毫秒级，存储仍是 JSON、零迁移；
+2. 进程内缓存：矩阵按「库 + 指纹」缓存，指纹从切片行现算（增删改换模型都会改变指纹），上限 8 库、超界淘汰最旧；
+3. 纯 Python 兜底：numpy 不可用或混维度时逐条余弦。
 
-`BACKENDS` 是唯一注册点，`settings.VECTOR_BACKEND` 选名字，认不出的值**响亮报错**
-（`backend()`），**绝不静默回退 json**——静默回退会让"我配了 pgvector"变成
-"实际还在全量扫描"，而且没有任何一处报错，正是本仓最忌讳的那种病。
-
-当前只注册了 `json`（切片向量以 JSON 存在 `kb_chunks.embedding`，进程内矩阵化）。
-加 pgvector / SQLite-vec / 外部向量库 = 实现 `VectorBackend` 协议 + 往 `BACKENDS` 加一项。
-
-## json 后端的三层策略
-
-1. **numpy 矩阵化**（可用时）：切片向量一次性堆成矩阵、按行归一化，查询向量归一化后
-   一次矩阵乘法出全部余弦——万级切片从秒级降到毫秒级。存储仍是 JSON 列，零迁移。
-2. **进程内缓存**：矩阵按「库 + 指纹」缓存。指纹从**已在手上的切片行**现算
-   （条数 / 最大 id / 各行 embedding 长度与来源），任何增删改换模型都会改变指纹，
-   不存在"缓存何时失效"的问题；换库（连接串不同）键也不同，测试互不串台。
-   上限 8 个库、float32 存储（万级 × 1536 维 ≈ 60MB/库），超界淘汰最旧。
-3. **纯 Python 兜底**：numpy 不可用或矩阵构不出来（如混维度）时退回逐条余弦，
-   与升级前行为逐位一致。
-
-维度治理与升级前同规：解析失败 / 维度不符的切片计入 stale（跳过不参评），
-全失效由调用方（search_kb）决定响亮失败还是回退全文。
+维度治理：解析失败/维度不符的切片计入 stale（跳过不参评），全失效由 search_kb 决定响亮失败还是回退全文。
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -110,6 +95,7 @@ class VectorBackend(Protocol):
         kb_id: int,
         q_vec: list[float],
         chunks: list[KBChunk] | None = None,
+        embedding_model: str | None = None,
     ) -> RankOutcome: ...
 
 
@@ -124,10 +110,11 @@ class JsonVectorBackend:
         kb_id: int,
         q_vec: list[float],
         chunks: list[KBChunk] | None = None,
+        embedding_model: str | None = None,
     ) -> RankOutcome:
         if chunks is None:
             chunks = await fetch_chunks(db, kb_id)
-        return await _rank_json(db, kb_id, q_vec, chunks)
+        return await _rank_json(db, kb_id, q_vec, chunks, embedding_model)
 
 
 #: 唯一注册点。加后端往这里加一项，别在调用方写 if/else。
@@ -161,9 +148,13 @@ async def rank_kb(
     chunks: list[KBChunk] | None = None,
     *,
     backend_name: str | None = None,
+    embedding_model: str | None = None,
 ) -> RankOutcome:
     """调用方（`search_kb`）的唯一入口：选后端 → 打分。"""
-    return await backend(backend_name).rank(db, kb_id, q_vec, chunks)
+    selected = backend(backend_name)
+    if embedding_model is None:
+        return await selected.rank(db, kb_id, q_vec, chunks)
+    return await selected.rank(db, kb_id, q_vec, chunks, embedding_model=embedding_model)
 
 
 # ==================== json 后端的矩阵缓存 ====================
@@ -180,17 +171,22 @@ def _cache_fingerprint(chunks: list[KBChunk]) -> tuple | None:
     if not chunks:
         return None
     try:
-        return (
-            len(chunks),
-            max(c.id for c in chunks),
-            hash(tuple((c.id, c.embedding_model, len(c.embedding or "")) for c in chunks)),
-        )
+        digest = hashlib.sha256()
+        for chunk in chunks:
+            payload = json.dumps(
+                (chunk.id, chunk.embedding_model, chunk.embedding_dim, chunk.embedding),
+                ensure_ascii=False, separators=(",", ":"),
+            ).encode("utf-8")
+            digest.update(len(payload).to_bytes(8, "big"))
+            digest.update(payload)
+        return len(chunks), max(c.id for c in chunks), digest.digest()
     except Exception:  # noqa: BLE001
         return None
 
 
 async def _cached_matrix(
-    db: AsyncSession, kb_id: int, chunks: list[KBChunk], dim: int
+    db: AsyncSession, kb_id: int, chunks: list[KBChunk], dim: int,
+    embedding_model: str | None,
 ) -> tuple[list[int], Any] | None:
     """返回 (与矩阵行对齐的 chunk_id 列表, 归一化矩阵)。构不出返回 None（走兜底）。"""
     if _np is None:
@@ -200,7 +196,7 @@ async def _cached_matrix(
     if fp is None:
         return None
     hit = _CACHE.get(key)
-    if hit is not None and hit[0] == (fp, dim):
+    if hit is not None and hit[0] == (fp, dim, embedding_model):
         _CACHE.move_to_end(key)
         return hit[1]
 
@@ -209,7 +205,7 @@ async def _cached_matrix(
     for c in chunks:
         try:
             vec = json_loads(c.embedding or "")
-            if len(vec) == dim:
+            if len(vec) == dim and (embedding_model is None or c.embedding_model == embedding_model):
                 ids.append(c.id)
                 rows.append(vec)
         except Exception:  # noqa: BLE001  解析失败的行不进矩阵，由调用方按 stale 统计
@@ -221,7 +217,7 @@ async def _cached_matrix(
     norms[norms == 0] = 1.0
     matrix = matrix / norms
 
-    _CACHE[key] = ((fp, dim), (ids, matrix))
+    _CACHE[key] = ((fp, dim, embedding_model), (ids, matrix))
     if len(_CACHE) > _CACHE_MAX_KB:
         _CACHE.popitem(last=False)
     return ids, matrix
@@ -229,7 +225,8 @@ async def _cached_matrix(
 
 # ==================== json 后端的打分 ====================
 async def _rank_json(
-    db: AsyncSession, kb_id: int, q_vec: list[float], chunks: list[KBChunk]
+    db: AsyncSession, kb_id: int, q_vec: list[float], chunks: list[KBChunk],
+    embedding_model: str | None = None,
 ) -> RankOutcome:
     stale_dims: set[int] = set()
     stale_sources: set[str] = set()
@@ -239,7 +236,7 @@ async def _rank_json(
             stale_dims.add(dim)
         stale_sources.add(c.embedding_model or "未知来源")
 
-    matrix_hit = await _cached_matrix(db, kb_id, chunks, len(q_vec))
+    matrix_hit = await _cached_matrix(db, kb_id, chunks, len(q_vec), embedding_model)
     if matrix_hit is not None:
         ids, matrix = matrix_hit
         by_id = {c.id: c for c in chunks}
@@ -276,7 +273,7 @@ async def _rank_json(
             stale += 1
             _mark_stale(c, None)
             continue
-        if len(vec) != len(q_vec):
+        if len(vec) != len(q_vec) or (embedding_model is not None and c.embedding_model != embedding_model):
             stale += 1
             _mark_stale(c, len(vec))
             continue

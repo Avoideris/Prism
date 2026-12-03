@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { useBulkSelection, BulkToolbar } from "@/components/ui/BulkActions";
 import { Plus, Trash2, Pencil } from "lucide-react";
 import {
   PageHeader,
@@ -8,6 +9,7 @@ import {
   Card,
   Select,
   Input,
+  Field,
   Textarea,
   Table,
   Tabs,
@@ -25,6 +27,7 @@ import {
 } from "@/lib/hooks";
 import { ParamDatasetPanel } from "@/components/param-data/ParamDatasetPanel";
 import { BuiltinsPanel } from "@/components/builtins/BuiltinsPanel";
+import { NoProjectGuide } from "@/components/project/NoProjectGuide";
 
 /**
  * 数据管理（§3.7）——三个页签：
@@ -46,8 +49,10 @@ export default function DataManagementPage() {
   const { data: variables, isLoading } = useVariables(activeProject);
 
   const [tab, setTab] = useState("variables");
+  const bulk = useBulkSelection<Variable>(activeProject && tab === "variables" && !isLoading ? variables ?? [] : [], `project-data:${activeProject}:${tab}`);
   const [modalOpen, setModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [nameErr, setNameErr] = useState("");
   const [editing, setEditing] = useState<Variable | null>(null);
   const [form, setForm] = useState({
     name: "",
@@ -58,12 +63,14 @@ export default function DataManagementPage() {
 
   function openCreate() {
     setEditing(null);
+    setNameErr("");
     setForm({ name: "", value: "", scope: "global", description: "" });
     setModalOpen(true);
   }
 
   function openEdit(v: Variable) {
     setEditing(v);
+    setNameErr("");
     setForm({
       name: v.name,
       value: v.value ?? "",
@@ -74,7 +81,11 @@ export default function DataManagementPage() {
   }
 
   async function handleSave() {
-    if (!activeProject || !form.name.trim()) return;
+    if (!activeProject) return;
+    if (!form.name.trim()) {
+      setNameErr("请输入变量名");
+      return;
+    }
     setSaving(true);
     try {
       if (editing) {
@@ -180,11 +191,16 @@ export default function DataManagementPage() {
         }
       />
 
+      {projects && projects.length === 0 ? (
+        <NoProjectGuide feature="数据管理" />
+      ) : (
+      <>
       <div className="flex items-center gap-3">
         <span className="text-small text-muted-foreground">项目</span>
         <div className="w-64">
           <Select
             className="w-full"
+            aria-label="选择项目"
             value={String(activeProject ?? "")}
             onChange={(e) => setProjectId(Number(e.target.value))}
           >
@@ -208,19 +224,29 @@ export default function DataManagementPage() {
           onChange={setTab}
         />
         <div className="pt-5">
+          {tab === "variables" && <BulkToolbar selection={bulk} actions={[{
+            label: "批量删除", danger: true,
+            confirm: (rows) => `确定删除所选 ${rows.length} 个变量？引用这些变量的用例可能受到影响，删除无法撤销。`,
+            run: async (row) => {
+              if (!activeProject) throw new Error("请先选择项目");
+              await deleteVariable(activeProject, row.id);
+            },
+          }]} />}
           {tab === "variables" &&
             (isLoading ? (
               <div className="py-12 text-center text-small text-muted-foreground">加载中…</div>
             ) : !variables || variables.length === 0 ? (
               <EmptyState title="暂无变量，点击右上角新建全局变量" />
             ) : (
-              <Table columns={columns} data={variables} />
+              <Table columns={columns} data={variables} selection={bulk} />
             ))}
           {tab === "datasets" && <ParamDatasetPanel projectId={activeProject} />}
           {/* 常驻的那份速查清单：变量就在同一页，参数化与内置函数同源同页（§5.32） */}
           {tab === "builtins" && <BuiltinsPanel projectId={activeProject} />}
         </div>
       </Card>
+      </>
+      )}
 
       <Modal
         open={modalOpen}
@@ -238,15 +264,18 @@ export default function DataManagementPage() {
         }
       >
         <div className="space-y-4">
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">变量名</label>
+          <Field label="变量名" required error={nameErr}>
             <Input
               className="w-full"
               value={form.name}
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              error={!!nameErr}
+              onChange={(e) => {
+                setForm({ ...form, name: e.target.value });
+                if (nameErr) setNameErr("");
+              }}
               placeholder="如 base_token"
             />
-          </div>
+          </Field>
           {/* 类型下拉只在编辑旧式 param 变量时出现：新建一律是全局变量，
               参数化去「参数化数据」页签建结构化数据集。 */}
           {isLegacyParam && (

@@ -1,5 +1,7 @@
 "use client";
 
+import { useBulkSelection, BulkToolbar } from "@/components/ui/BulkActions";
+
 import { useEffect, useState } from "react";
 import {
   FileBarChart,
@@ -36,9 +38,11 @@ import {
   getReportDetail,
   useExecRecords,
   useReports,
+  useUrlFilters,
   activeReportFilterCount,
   buildReportsExportUrl,
   downloadCsv,
+  type ExportFormat,
   REPORT_TYPE_OPTIONS,
   type ReportFilters,
   // 本地时间 → 带时区 ISO：复用 `hooks/audit.ts` 那份，别再写第二份。
@@ -46,6 +50,7 @@ import {
 } from "@/lib/hooks";
 import { apiErrorMessage } from "@/lib/api";
 import { formatDateTime } from "@/lib/utils";
+import { fetchAuthenticatedReport, prepareReportSrcDoc } from "@/lib/authenticatedReport";
 
 interface FailedCase {
   case_id?: number;
@@ -55,38 +60,39 @@ interface FailedCase {
 }
 
 /** 「生成报告」弹窗里"选择执行记录"下拉一次列多少条。
- *
- *  下拉是**选择器**不是列表页，全量铺开会在记录攒到几千条时变成一个几千项的
- *  `<select>`；但也不能像从前那样悄悄只给 50 条 —— 所以界面上会写明只列了最近多少条。 */
+ *  下拉是选择器不是列表页，全量铺开在记录几千条时会变成几千项的 <select>；界面上写明只列最近多少条。 */
 const RECORD_PICKER_SIZE = 100;
 
 /** 报告管理：基于执行记录生成报告摘要，查看通过率与失败明细。 */
 export default function ReportsPage() {
-  // 分页（§1.12d）：`test_reports` 只增不减，此前固定只回最近 50 条且界面上
-  // **没有任何提示** —— 第 51 条之后的报告在界面上等于不存在。
+  // 分页（§1.12d）：test_reports 只增不减，此前固定回最近 50 条且无提示。
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
   // 过滤（§1.12g）。草稿与已生效条件分开：文本项即时生效会边打字边发请求。
-  const [draft, setDraft] = useState({ report_type: "", recordId: "", startLocal: "", endLocal: "" });
-  const [filters, setFilters] = useState<ReportFilters>({});
-
+  // `useUrlFilters` 额外把草稿同步进 URL（刷新/分享不丢条件，见 hooks/urlFilters.ts）。
+  const { draft, setDraft, filters, apply: applyDraft, reset: resetDraft } =
+    useUrlFilters({
+      emptyDraft: { report_type: "", recordId: "", startLocal: "", endLocal: "" },
+      emptyFilters: {},
+      toFilters: (d): ReportFilters => ({
+        report_type: d.report_type,
+        // 记录 id 是数字：空串 → undefined（整个条件不出现），非法输入也当没填
+        record_id: /^\d+$/.test(d.recordId.trim()) ? Number(d.recordId.trim()) : undefined,
+        start: toIsoFromLocalInput(d.startLocal),
+        end: toIsoFromLocalInput(d.endLocal),
+      }),
+    });
   const { data: pageData, isLoading } = useReports(filters, page, pageSize);
   const reports = pageData?.items;
+  const bulk = useBulkSelection<ReportItem>(isLoading ? [] : reports ?? [], `execution-reports:${JSON.stringify(filters)}:${page}:${pageSize}`);
 
   function applyFilters() {
-    setFilters({
-      report_type: draft.report_type,
-      // 记录 id 是数字：空串 → undefined（整个条件不出现），非法输入也当没填
-      record_id: /^\d+$/.test(draft.recordId.trim()) ? Number(draft.recordId.trim()) : undefined,
-      start: toIsoFromLocalInput(draft.startLocal),
-      end: toIsoFromLocalInput(draft.endLocal),
-    });
+    applyDraft();
     setPage(1); // 换条件必须回第 1 页，否则看到一片空白还以为"没有记录"
   }
 
   function resetFilters() {
-    setDraft({ report_type: "", recordId: "", startLocal: "", endLocal: "" });
-    setFilters({});
+    resetDraft();
     setPage(1);
   }
 
@@ -96,11 +102,11 @@ export default function ReportsPage() {
   const [exporting, setExporting] = useState(false);
   const [exportErr, setExportErr] = useState("");
 
-  async function exportCsv() {
+  async function exportFile(format: ExportFormat) {
     setExportErr("");
     setExporting(true);
     try {
-      await downloadCsv(buildReportsExportUrl(filters), "reports.csv");
+      await downloadCsv(buildReportsExportUrl(filters, format), `reports.${format}`);
     } catch (e) {
       setExportErr(e instanceof Error ? e.message : "导出失败");
     } finally {
@@ -130,6 +136,8 @@ export default function ReportsPage() {
 
   const [detailOpen, setDetailOpen] = useState(false);
   const [detail, setDetail] = useState<Record<string, unknown> | null>(null);
+  const [reportPreview, setReportPreview] = useState<{ html: string; url: string; title: string } | null>(null);
+  const [previewingReportId, setPreviewingReportId] = useState<number | null>(null);
 
   // Allure 报告生成结果（含可访问 HTML 链接 / 降级说明）
   const [allureResult, setAllureResult] = useState<{
@@ -210,6 +218,19 @@ export default function ReportsPage() {
       setErr(apiErrorMessage(e, mode === "package" ? "打包下载失败" : "下载报告失败"));
     } finally {
       setDownloadingId(null);
+    }
+  }
+
+  async function handlePreviewReport(report: ReportItem, url: string) {
+    setErr("");
+    setPreviewingReportId(report.id);
+    try {
+      const html = await fetchAuthenticatedReport(url);
+      setReportPreview({ html, url, title: report.name ?? `报告 #${report.id}` });
+    } catch (e) {
+      setErr(apiErrorMessage(e, "读取报告失败"));
+    } finally {
+      setPreviewingReportId(null);
     }
   }
 
@@ -379,21 +400,28 @@ export default function ReportsPage() {
               记录已删除
             </span>
           )}
-          {reportUrl(r) && (
+          {reportUrl(r) && (reportUrl(r)!.startsWith("/html-reports/") ? (
+            <button
+              type="button"
+              onClick={() => void handlePreviewReport(r, reportUrl(r)!)}
+              disabled={previewingReportId === r.id}
+              title={TYPE_HINT[r.report_type] ? `预览报告 · ${TYPE_HINT[r.report_type]}` : `预览 ${TYPE_LABEL[r.report_type] ?? r.report_type} 报告`}
+              aria-label="预览报告"
+              className="text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+            >
+              <ExternalLink className="h-4 w-4" />
+            </button>
+          ) : (
             <a
-              href={reportUrl(r) ?? "#"}
+              href={reportUrl(r)!}
               target="_blank"
               rel="noreferrer"
-              title={
-                TYPE_HINT[r.report_type]
-                  ? `打开报告 · ${TYPE_HINT[r.report_type]}`
-                  : `打开 ${TYPE_LABEL[r.report_type] ?? r.report_type} 报告`
-              }
+              title={TYPE_HINT[r.report_type] ? `打开报告 · ${TYPE_HINT[r.report_type]}` : `打开 ${TYPE_LABEL[r.report_type] ?? r.report_type} 报告`}
               className="text-muted-foreground transition-colors hover:text-foreground"
             >
               <ExternalLink className="h-4 w-4" />
             </a>
-          )}
+          ))}
           {canDownloadFile(r) && (
             <button
               onClick={() => handleDownload(r, "file")}
@@ -514,8 +542,11 @@ export default function ReportsPage() {
           >
             重置
           </Button>
-          <Button variant="default" onClick={exportCsv} disabled={exporting}>
+          <Button variant="default" onClick={() => exportFile("csv")} disabled={exporting}>
             <Download className="h-4 w-4" /> {exporting ? "导出中…" : "导出 CSV"}
+          </Button>
+          <Button variant="default" onClick={() => exportFile("json")} disabled={exporting}>
+            <Download className="h-4 w-4" /> 导出 JSON
           </Button>
           {appliedCount > 0 && (
             <span className="text-caption text-muted-foreground">
@@ -544,6 +575,12 @@ export default function ReportsPage() {
         </div>
       )}
 
+      <BulkToolbar selection={bulk} actions={[{
+        label: "批量删除", danger: true,
+        confirm: (rows) => `确定删除当前页所选 ${rows.length} 条报告？此操作删除报告摘要记录，无法撤销；执行记录不受影响。`,
+        run: (row) => deleteReport(row.id),
+      }]} />
+
       {isLoading ? (
         <div className="py-16 text-center text-small text-muted-foreground">加载中…</div>
       ) : (pageData?.total ?? 0) === 0 ? (
@@ -564,7 +601,7 @@ export default function ReportsPage() {
         />
       ) : (
         <>
-          <Table columns={columns} data={reports ?? []} />
+          <Table columns={columns} data={reports ?? []} selection={bulk} />
           <Pagination
             page={pageData?.page ?? page}
             pageSize={pageData?.page_size ?? pageSize}
@@ -623,10 +660,8 @@ export default function ReportsPage() {
             </option>
           ))}
         </Select>
-        {/* 下拉也要能翻页。执行记录只增不减，只给"最近 N 条"会让更早的记录变成一个
-            **没有出口的死角** —— 从前固定 50 条且没有任何提示，用户找不到某条记录时
-            只会以为它被删了。这里复用列表页同一个 `Pagination`（不传
-            `onPageSizeChange`，于是不显示"每页条数"——选择器里那个档位没意义）。 */}
+        {/* 下拉也要能翻页：执行记录只增不减，只给"最近 N 条"会让更早的记录变成找不到的死角。
+            复用列表页同一个 Pagination（不传 onPageSizeChange，选择器里页大小档位没意义）。 */}
         {(recordPicker?.total ?? 0) > 0 && (
           <Pagination
             className="pt-2"
@@ -740,6 +775,23 @@ export default function ReportsPage() {
               </div>
             )}
           </div>
+        )}
+      </Modal>
+
+      <Modal
+        open={!!reportPreview}
+        onClose={() => setReportPreview(null)}
+        title={reportPreview?.title ?? "HTML报告预览"}
+        width="max-w-7xl"
+        footer={<Button variant="default" onClick={() => setReportPreview(null)}>关闭</Button>}
+      >
+        {reportPreview && (
+          <iframe
+            title={reportPreview.title}
+            srcDoc={prepareReportSrcDoc(reportPreview.html, reportPreview.url)}
+            sandbox="allow-scripts"
+            className="h-[75vh] w-full border border-border bg-white"
+          />
         )}
       </Modal>
 

@@ -1,34 +1,16 @@
 """Playwright codegen 脚本 → UI 步骤 + 元素定位器。
 
-**为什么需要这一层**：`browser_recorder` 只负责把 codegen 的 pytest 脚本捞回来，
-落进 `TestCase.script_source`；用例的 `ui_steps` 一直写死 `"[]"`。于是用户在浏览器里
-输入了什么、点了什么，在用例的「步骤」页签里一条都看不到 —— 只有一整块 pytest 源码。
-这个模块把脚本翻成结构化步骤，让录制结果**可读、可改、可单步重跑**。
+`browser_recorder` 只把 codegen 的 pytest 脚本落进 `TestCase.script_source`，ui_steps 写死 `"[]"`。
+本模块把脚本翻成结构化步骤，让录制结果可读、可改、可单步重跑。
 
-**为什么用 ast 而不是正则**：codegen 的定位器会链式调用（`.first` / `.nth(2)` /
-`.filter(has_text=...)`），参数里带引号、中文、转义。正则要么漏要么误伤，而 `ast.parse`
-只做语法分析、不执行任何代码（录制脚本是本机产物，但依然不该 exec）。
+用 ast 而非正则：codegen 定位器链式调用、参数带引号/中文/转义，正则易漏易误伤；
+ast.parse 只做语法分析、不执行代码。
 
-**定位器怎么落地**：codegen 用的是 `get_by_role` 那套 API，本平台的 Element 表只存
-「类型 + 值」。翻译策略是全部落到 **Playwright 选择器串**（`page.locator()` 直接吃）：
+定位器落地：codegen 用 `get_by_role` 那套 API，本平台 Element 表只存「类型+值」。
+单段且能落既有类型的落既有类型（role/placeholder/text/css/xpath），带链式修饰的统一走
+`playwright` 原样串。名字里的 i/s 后缀是大小写标志（exact=False→i，exact=True→s）。
 
-    get_by_role("textbox", name="用户名")  → role      : textbox[name="用户名"i]
-    get_by_placeholder("请输入")           → placeholder: 请输入
-    get_by_text("总览")                    → text      : 总览
-    get_by_label("用户名")                 → playwright: internal:label="用户名"i
-    get_by_test_id("submit")               → playwright: internal:testid=[data-testid="submit"s]
-    locator("#id") / locator("//div")      → css / xpath
-    链式（.first/.nth/.filter/嵌套）       → playwright: a >> internal:has-text="x"i >> nth=0
-
-单段且能落到既有类型的就落既有类型（用户在元素管理里看得懂、改得动）；带链式修饰的
-统一走 `playwright` 原样串。名字里的 `i` / `s` 后缀是大小写标志：`get_by_*` 默认
-`exact=False`（忽略大小写、掐掉首尾空白）对应 `i`，`exact=True` 对应 `s`。
-这几种串都在本机 chromium 上逐条验过能命中（`role=` 是公开引擎；`internal:*` 是
-`get_by_*` 自己编译出来的形态，同一个 playwright 版本必然认）。
-
-**没法翻的照实报**：iframe、文件上传、鼠标坐标操作这些没有对应步骤动作，宁可回一条
-warning 让用户看见「这几行没进步骤」，也不要静默丢掉 —— 录制脚本本身还在
-`script_source` 里，用户随时能回看原文。
+没法翻的照实报 warning（iframe、文件上传、鼠标坐标等），不静默丢；原文仍在 script_source。
 """
 from __future__ import annotations
 
@@ -280,6 +262,7 @@ _ELEMENT_ACTIONS: dict[str, tuple[str, int | None]] = {
     "check": ("set_checked", None),
     "uncheck": ("set_checked", None),
     "focus": ("hover", None),
+    "scroll_into_view_if_needed": ("scroll", None),
 }
 
 # expect(...).to_xxx() → 步骤 action
@@ -307,6 +290,7 @@ _ACTION_LABEL = {
     "press": "按键",
     "select_option": "下拉选择",
     "set_checked": "勾选",
+    "scroll": "滚动",
     "wait": "等待",
     "screenshot": "截图",
     "switch_page": "切换到新页面",
@@ -418,7 +402,14 @@ def _step_from_call(call: ast.Call, page_names: set[str]) -> ParsedStep | None:
             return _make_step("press", None, _first_arg_str(call, method))
         raise _Unsupported(f"未识别的键盘动作 {method}()")
 
-    if isinstance(recv, ast.Attribute) and recv.attr == "mouse":
+    if isinstance(recv, ast.Attribute) and recv.attr == "mouse" and _is_page(recv.value, page_names):
+        if method == "wheel":
+            # page.mouse.wheel(dx, dy) → 整页滚轮，value 记成 "dx,dy"（像素）
+            dx = _const(call.args[0]) if call.args else 0
+            dy = _const(call.args[1]) if len(call.args) > 1 else 0
+            dx = int(dx) if isinstance(dx, (int, float)) and not isinstance(dx, bool) else 0
+            dy = int(dy) if isinstance(dy, (int, float)) and not isinstance(dy, bool) else 0
+            return _make_step("scroll", None, f"{dx},{dy}")
         raise _Unsupported("鼠标坐标操作暂无对应步骤动作")
 
     # ---- 元素级动作 ----

@@ -35,8 +35,7 @@ router = APIRouter()
 #   {"type":"mouse","action":"move|down|up|wheel","x","y","button","clickCount","mods","dx","dy"}
 #   {"type":"key","action":"down|up|char","key","code","vk","mods","text"}
 #   {"type":"text","text"}
-# 这里是**唯一一次**校验：越界一律 400，绝不把可疑数据转给子进程。转发出去的字段由本层
-# 按白名单重新拼装（不是原样透传），所以「客户端指定任意 CDP 方法」在结构上就不可能。
+# 这里是唯一一次校验：越界一律 400。转发字段由本层按白名单重新拼装（非透传），故「客户端指定任意 CDP 方法」结构上不可能
 _MAX_EVENTS = 64
 _MAX_BATCH_BYTES = 16 * 1024
 _MAX_COORD = 4096.0
@@ -54,6 +53,9 @@ class RecordingStartIn(BaseModel):
     project_id: int
     name: str
     url: str
+    # headless=False：在后端所在机器上弹一个可见浏览器窗口，用户直接操作那个窗口
+    # （本地桌面部署 = 用户自己的屏幕）。缺省 None → 取全局 settings.RECORDER_HEADLESS。
+    headless: bool | None = None
 
 
 @router.post("/recordings/start")
@@ -82,6 +84,7 @@ async def start_browser_recording(
             data.project_id,
             data.name.strip() or "录制 UI 用例",
             data.url.strip(),
+            headless=data.headless,
         )
     except browser_recorder.RecorderLimitError as exc:
         return {"code": 400, "message": str(exc), "data": None}
@@ -101,8 +104,7 @@ async def start_browser_recording(
             "data": None,
         }
 
-    # 会话登记进库：进程句柄仍然只在内存里（实时状态靠它），库里这行是为了在后端
-    # 重启后还能说清「录制进程丢了」而不是「会话不存在」。
+    # 会话登记进库（进程句柄仍只在内存）：为了后端重启后能说清「录制进程丢了」而非「会话不存在」
     db.add(
         RecordingSession(
             id=recording.id,
@@ -119,12 +121,18 @@ async def start_browser_recording(
     await db.flush()
     return {
         "code": 200,
-        "message": "浏览器已打开，请开始操作",
+        "message": (
+            "已在本机打开录制浏览器窗口，请在该窗口中操作"
+            if not recording.headless
+            else "浏览器已打开，请开始操作"
+        ),
         "data": {
             "id": recording.id,
             "status": recording.status,
             "viewport": dict(recording.viewport),
             "started_at": recording.started_at,
+            # headless=False 时前端不渲染可交互画布，改为提示用户去操作那个真实窗口。
+            "headless": recording.headless,
         },
     }
 
@@ -292,8 +300,57 @@ async def send_recording_input(
     return {"code": 200, "message": "success", "data": {"accepted": accepted}}
 
 
-# 静态路径必须声明在 `GET /recordings/{recording_id}` **之前**：FastAPI 按声明顺序匹配，
-# 反过来的话 "start" 会被当成 recording_id 吃掉，永远进不到这个端点。
+# 静态路径必须声明在 GET /recordings/{recording_id} 之前：FastAPI 按声明顺序匹配，否则 "start" 会被当成 recording_id 吃掉
+@router.get("/recordings")
+async def list_active_recordings(
+    _: User = Depends(require_permission("case:manage")),
+):
+    """当前仍在进行（starting/ready）的录制清单。
+
+    用在起录弹窗：撞到并发上限（RECORDER_MAX_SESSIONS）时，用户要能看见「谁在占着」
+    并逐条停掉，而不是只收到一句「先停一场」却无从下手。只回内存里活着的会话，
+    已停/孤儿不在此列。
+    """
+    data = await asyncio.to_thread(browser_recorder.list_active)
+    return {"code": 200, "message": "success", "data": {"items": data, "limit": max(1, int(settings.RECORDER_MAX_SESSIONS))}}
+
+
+@router.delete("/recordings/{recording_id}")
+async def abort_browser_recording(
+    recording_id: str,
+    _: User = Depends(require_permission("case:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """丢弃一场录制：杀进程、释放 chromium，**不生成用例**。
+
+    与 stop 的区别是「不派生脚本/用例」——用户主动关闭当前这场，或在起录弹窗里清一个
+    并发名额时用。库里那行推进到 aborted 留档。幂等：进程已不在也回成功（名额已空）。
+    """
+    await asyncio.to_thread(browser_recorder.abort, recording_id)
+    session = await db.get(RecordingSession, recording_id)
+    if session is not None and session.status in {"pending"}:
+        session.status = "aborted"
+        await db.flush()
+    return {"code": 200, "message": "已关闭录制", "data": {"id": recording_id}}
+
+
+@router.get("/recordings/capabilities")
+async def get_recorder_capabilities(
+    _: User = Depends(require_permission("case:manage")),
+):
+    """录制环境能力：前端拿它决定「在本机弹出真实浏览器窗口」的默认勾选状态。
+
+    容器/无桌面服务器上开不出可见窗口（没有 X 显示）。把这个选项默认勾上，用户点一次
+    「开始录制」就必然撞一次 chromium 崩溃横幅，所以默认值得由后端说了算（见
+    `browser_recorder.can_open_visible_window`）。即便前端漏判，start 那边也会兜底降级。
+    """
+    return {
+        "code": 200,
+        "message": "success",
+        "data": {"visible_window": browser_recorder.can_open_visible_window()},
+    }
+
+
 @router.get("/recordings/{recording_id}")
 async def get_browser_recording(
     recording_id: str,
@@ -317,9 +374,7 @@ async def get_browser_recording(
     return {"code": 200, "message": "success", "data": _orphan_info(session)}
 
 
-# 库里那行还在、内存里却没有进程的成因。大多是「后端在录制期间重启过」（dev 的 --reload
-# 或生产滚更）：以前这里只会回一句「会话不存在或服务已重启」，用户看着「正在录制」转圈到
-# 超时；现在说清楚，并让前端能直接引导重开。
+# 库里有行、内存无进程：多因后端在录制期间重启过。说清成因并让前端能引导重开，别让用户对着"正在录制"转圈到超时
 _ORPHAN_REASONS = {
     "pending": "后端在录制期间重启过，服务端录制进程已丢失，请重新开始录制",
     "expired": "录制会话已过期，请重新开始录制",
@@ -518,7 +573,8 @@ async def stop_browser_recording(
     except KeyError:
         raise NotFoundError("录制会话不存在或服务已重启")
     if not script:
-        info = browser_recorder.info(recording.id)
+        # info() 拿锁并对已收动作重跑脚本解析，是同步阻塞活，丢到线程里别在事件循环上阻塞
+        info = await asyncio.to_thread(browser_recorder.info, recording.id)
         # 分清两种「没脚本」：进程自己死了（环境问题，要给日志）vs 用户没操作（提示重来）
         reason = (
             f"录制进程已退出：{info['error'] or '子进程没有任何输出'}"
@@ -537,8 +593,7 @@ async def stop_browser_recording(
         url=recording.url,
         script=script,
     )
-    # 库里那行是这场录制的留档：推进到 materialized 并存下脚本，免得后端重启后
-    # 只看到一行 pending 的「幽灵录制」。
+    # 库里那行是本场录制的留档：推进到 materialized 并存脚本，免得重启后只看到一行 pending 幽灵录制
     session = await db.get(RecordingSession, recording_id)
     if session is not None:
         session.status = "materialized"

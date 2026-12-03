@@ -59,9 +59,7 @@ async def list_skills(
                 "commit_sha": s.commit_sha,
                 "remote_sha": s.remote_sha,
                 "last_checked_at": s.last_checked_at.isoformat() if s.last_checked_at else None,
-                # 现算而不是存字段：两个 sha 都在同一行里，派生它只需要一次比较，
-                # 存下来就得保证每次写 sha 都记得同步，迟早漏一处。
-                # 两个 sha 有任一为空就是"还判不出来"，绝不能当成"有新版本"去闪红点。
+                # 现算而不是存字段，免得每次写 sha 都要记得同步。任一 sha 为空视为"判不出"，不闪红点
                 "update_available": bool(
                     s.commit_sha and s.remote_sha and s.commit_sha != s.remote_sha
                 ),
@@ -85,8 +83,7 @@ def _parse_override(raw: str | None) -> list[str] | None:
 class GithubImport(BaseModel):
     url: str  # 完整 URL 或 owner/repo
     description: str | None = None
-    # 自定义技能名：不填用技能清单里的 name（或目录名）。同仓库多技能时只对
-    # 单技能导入生效——多个技能共用一个自定义名会互相顶掉。
+    # 自定义技能名：不填则用清单里的 name（或目录名）。只对单技能导入生效
     name: str | None = None
 
 
@@ -102,11 +99,7 @@ class SkillRename(BaseModel):
 def _git_clone(url: str, dest: str) -> None:
     """同步 git clone，供 ``asyncio.to_thread`` 调用。
 
-    刻意保留 `subprocess.run(...)` 的直接调用形态（而不是把它当参数传给
-    `asyncio.to_thread`）——`tests/test_child_env_guard.py` 用 AST 扫描
-    `subprocess.run/Popen` 调用点来守卫"子进程不许隐式继承全量环境"，
-    写成参数会从扫描器里消失，等于给未来的改动开了后门。
-    argv[0] 是 `git`（TRUSTED_ARGV0），跑的是可信二进制。
+    刻意保留 subprocess.run(...) 的直接调用形态：tests/test_child_env_guard.py 用 AST 扫描调用点守卫"子进程不许隐式继承全量环境"，写成参数会从扫描器消失。
     """
     subprocess.run(
         ["git", "clone", "--depth", "1", url, dest],
@@ -129,30 +122,23 @@ async def import_from_github(
     repo_name, clone_url = _parse_github(payload.url)
     fetch_url = _apply_github_mirror(clone_url)
     os.makedirs(SKILLS_DIR, exist_ok=True)
-    # repo_name 取的是 URL 最后一段，`.../owner/..` 会得到 ".."：同样要消毒后再拼路径，
-    # 否则 install_path 指到 uploads/ 本身，后续的清理会把整个上传目录端掉。
+    # repo_name 取 URL 最后一段，".../owner/.." 会得到 ".."：消毒后再拼路径，否则 install_path 指到 uploads/ 本身、清理会端掉整个上传目录
     repo_name = safe_filename(repo_name, fallback="skill")
     install_path = safe_join(SKILLS_DIR, repo_name)
-    # 上一次失败留下的 staging 必须真清掉（Windows 只读 git 对象），否则重试必死在
-    # "destination path already exists"。清不掉就换个空路径，绝不让残留挡住重试。
+    # 上一次失败留下的 staging 必须真清掉（Windows 只读 git 对象），否则重试死在 "destination path already exists"。清不掉就换空路径
     staging_path = _fresh_staging_path(install_path)
 
     status = "installed"
     msg = "导入成功"
     reason = None
     try:
-        # git clone 是同步阻塞调用，最长可跑 _CLONE_TIMEOUT_SECONDS（默认 120s）。
-        # 直接 await 在事件循环里执行会把同一进程的其它请求与 SSE 一起卡住，
-        # 必须扔进线程池（_git_clone 内部仍是可被守卫扫描到的 subprocess.run）。
+        # git clone 是同步阻塞调用（最长 _CLONE_TIMEOUT_SECONDS），扔进线程池以免卡住事件循环里的其它请求与 SSE
         await asyncio.to_thread(_git_clone, fetch_url, staging_path)
         manifests = _skill_manifests(staging_path)
         if not manifests:
             raise ValueError("仓库中未找到 SKILL.md")
         if os.path.exists(install_path):
-            # 只保留一份回滚副本。原写法给每次导入都开一个新的 .backupN，而重试导入
-            # 现在是常规操作（网络恢复后再点一次），意味着每点一次就在磁盘上多留一整份
-            # 带 .git 的仓库拷贝，永不回收。先清掉上一份，清不掉才退到带序号的路径——
-            # 宁可多留一份，也不能因为删不动旧备份就让本次导入失败。
+            # 只保留一份回滚副本：重试导入是常规操作，每次开新 .backupN 会永久堆积。先清上一份，清不掉才退到带序号路径
             backup_path = f"{install_path}.backup"
             if not _force_rmtree(backup_path):
                 suffix = 1
@@ -162,53 +148,40 @@ async def import_from_github(
             os.replace(install_path, backup_path)
         os.replace(staging_path, install_path)
     except Exception as e:  # noqa: BLE001
-        # 用 _force_rmtree 而非 ignore_errors：clone 半途失败时 staging 里已经躺着
-        # 只读的 git pack 文件，忽略错误等于把残留留给下一次重试去撞。
+        # _force_rmtree 而非 ignore_errors：staging 里有只读 git pack 文件，忽略错误会把残留留给下次重试
         _force_rmtree(staging_path)
         status = "pending"
         reason = _classify_clone_failure(e, clone_url)
         msg = f"已登记，但未安装成功：{reason[:180]}"
 
-    # 一个仓库可能装着多个技能（顶层一目录一个就是最常见的形态）。旧代码只取
-    # `manifests[0]` 建一条记录，同仓库的其它技能在库里根本不存在——用户看到"导入成功"，
-    # 实际只收编了三分之一。去重键是 (source_url, name)，本就允许同一仓库多条记录，
-    # 这里如实全登记。
+    # 一个仓库可能装多个技能（顶层一目录一个最常见）。去重键 (source_url, name) 允许同仓库多条记录，这里全登记
     manifests = _skill_manifests(install_path) if status == "installed" else []
     install_root = Path(install_path).resolve()
-    # 版本基线：此刻 install_path 就是 clone 下来的仓库根，.git 还在里面。
-    # 刚 clone 完等于刚跟远端对过账，所以 remote_sha 与 last_checked_at 一起写——
-    # 不写的话新导入的技能会显示成"从未检查"，用户会去点一次纯属多余的检查更新。
+    # 版本基线：此刻 install_path 是 clone 下来的仓库根。刚 clone 完等于刚对过账，remote_sha 与 last_checked_at 一起写，避免显示成"从未检查"
     installed_sha = _local_sha(Path(install_path)) if status == "installed" else None
     checked_at = datetime.now(timezone.utc) if installed_sha else None
 
     entries: list[dict] = []
     for manifest in manifests:
         manifest_name, manifest_description = _manifest_metadata(manifest)
-        # 没有 YAML frontmatter 的清单（实测三个里有两个如此）退到所在目录名——按约定
-        # 那就是技能名。直接退到 repo_name 会让同仓库的多个技能全撞成同一个名字，
-        # 于是 (source_url, name) 去重把它们折叠成一条，又变回只收编一个。
+        # 没有 YAML frontmatter 的清单退到所在目录名（约定即技能名）。退到 repo_name 会让同仓库多技能撞名被去重折叠成一条
         nested = manifest.parent.resolve() != install_root
         fallback = manifest.parent.name if nested else repo_name
         entries.append(
             {
                 "name": manifest_name or fallback or repo_name,
                 "description": manifest_description,
-                # install_path 指向清单所在目录：_read_skill_body 和
-                # skill_runtime._repo_root 都从这里出发（后者还会向上找 run.py），
-                # 指到具体技能目录才不会让同仓库的技能互相串正文。
+                # install_path 指向清单所在目录，指到具体技能目录才不会让同仓库技能互相串正文
                 "install_path": str(manifest.parent),
             }
         )
-    # 自定义名称：只对"导入结果恰好是一个技能"的情形生效。用户起的 install 名
-    # 是对外展示名，不该覆盖清单里声明的原始名——原始名保留进 description 为空
-    # 时的回退（不另存字段，重命名本身走 PATCH 端点）。
+    # 自定义名只对"导入结果恰好一个技能"生效；原始名保留进 original_name 作 description 为空时的回退
     if payload.name and payload.name.strip():
         if len(entries) == 1:
             entries[0]["original_name"] = entries[0]["name"]
             entries[0]["name"] = payload.name.strip()
         elif len(entries) > 1:
-            # 多技能仓库套同一个名字会触发 (source_url, name) 去重互相折叠，
-            # 与其静默收编成一条，不如忽略自定义名按原名单落库。
+            # 多技能仓库套同一个名字会被 (source_url, name) 去重折叠，故忽略自定义名按原名落库
             pass
     if not entries:
         entries = [{"name": repo_name, "description": None, "install_path": None}]
@@ -252,9 +225,7 @@ async def import_from_github(
         saved.append({"id": skill.id, "name": skill.name, "status": status})
 
     if status == "installed":
-        # 清掉被本次成功导入取代的失败占位记录：早先扫不到清单时会按仓库名落一条
-        # pending，现在真名字都出来了，那条占位再留着就是 UI 上一个永远"待完成"的
-        # 幽灵。只删同源且仍为 pending 的，绝不碰已安装记录。
+        # 清掉被本次成功导入取代的失败占位记录（早先扫不到清单会按仓库名落一条 pending）。只删同源且仍 pending 的
         kept = {s["name"] for s in saved}
         stale = await db.execute(
             select(Skill).where(
@@ -273,8 +244,7 @@ async def import_from_github(
     return {
         "code": 200,
         "message": msg,
-        # data 保持单条形状不变（前端 hooks.ts:1663 按这个形状取值）；多技能仓库的
-        # 完整清单放在 skills/count 里，既不破坏既有调用方，也不隐瞒真实数量。
+        # data 保持单条形状不变（前端按此取值）；完整清单放 skills/count，不隐瞒真实数量
         "data": {**saved[0], "count": len(saved), "skills": saved},
     }
 
@@ -293,8 +263,7 @@ async def import_local(
     if not file.filename:
         raise BadRequestError("未接收到文件")
     os.makedirs(SKILLS_DIR, exist_ok=True)
-    # 文件名是客户端给的，可能带 ../ 或盘符：先压成纯文件名，再用 safe_join 兜底。
-    # 这里尤其危险——install_path 会被 _force_rmtree 清空，越界就等于删仓库外的目录。
+    # 文件名是客户端给的，可能带 ../ 或盘符：压成纯文件名再 safe_join 兜底。install_path 会被清空，越界等于删仓库外目录
     upload_name = safe_filename(file.filename, fallback="skill")
     name = os.path.splitext(upload_name)[0] or "skill"
     try:
@@ -310,9 +279,7 @@ async def import_local(
 
     is_zip = upload_name.lower().endswith(".zip") or zipfile.is_zipfile(io.BytesIO(raw))
     if is_zip:
-        # 解压到以包名命名的目录；已存在则先清空，避免残留旧文件。
-        # 用 _force_rmtree 而非 ignore_errors：清不掉就直接报错，不能把新包解到脏目录上，
-        # 那会得到两个版本混在一起的技能。
+        # 解压到以包名命名的目录，已存在先清空避免残留。_force_rmtree 清不掉直接报错，不能解到脏目录上
         install_path = safe_join(SKILLS_DIR, name)
         if not _force_rmtree(install_path):
             raise BadRequestError(f"目标目录无法清空（可能有文件被占用）：{install_path}")
@@ -323,6 +290,9 @@ async def import_local(
             _force_rmtree(install_path)
             raise BadRequestError("无效的 zip 压缩包")
         except BadRequestError:
+            _force_rmtree(install_path)
+            raise
+        except Exception:
             _force_rmtree(install_path)
             raise
         msg = f"本地导入成功（解压 {extracted} 个文件）"
@@ -355,12 +325,7 @@ class CheckUpdatesRequest(BaseModel):
 def _probe_repo(source_url: str, install_paths: list[str | None]) -> dict:
     """探一个仓库：本地 sha + 远端 sha。**在线程里跑**，不碰数据库。
 
-    本地 sha 每次都重新读磁盘而不是信库里的 commit_sha：这个功能上线前导入的记录
-    commit_sha 是 NULL（用户库里两条正是如此），只信库里的值等于要求用户先把所有
-    技能重装一遍才能用上检查更新。顺带也能纠正"目录被外部换过"的情况。
-
-    install_paths 传整组：同仓库的多条记录里，只要有一条的路径还能定位到 .git 就够了
-    （其余可能已被手工删掉）。
+    本地 sha 每次重新读磁盘而非信库里的 commit_sha（老记录该字段为 NULL，也能纠正目录被外部换过）。install_paths 传整组，任一条能定位到 .git 即可。
     """
     root = None
     for p in install_paths:
@@ -385,11 +350,7 @@ async def check_updates(
 ):
     """检查远端是否有新版本。用 git ls-remote 比对 commit，不下载仓库内容。
 
-    只处理 github 来源：本地导入的记录 source_url 是 NULL，没有远端可比。
-
-    **按 source_url 分组，一个仓库只探一次网络。** 一个仓库可以产出多条 Skill 记录
-    （顶层一目录一技能是最常见的形态），逐条探测会把 N 条记录打成 N 次往返；本机
-    连不通 GitHub 时每次要 21 秒才失败，串行叠加能让这个接口挂上好几分钟。
+    只处理 github 来源（本地导入无远端可比）。按 source_url 分组，一个仓库只探一次网络：逐条探测会把 N 条记录打成 N 次往返，连不通时串行叠加能挂好几分钟。
     """
     wanted = (payload.skill_ids if payload else None) or []
     query = select(Skill).where(Skill.source == "github", Skill.source_url.is_not(None))
@@ -467,12 +428,8 @@ async def update_skill(
 ):
     """更新到远端最新版本：重新 clone 整个仓库并原子换入。
 
-    走 import_from_github 而不是 git pull：那条路已经把 staging → .backup →
-    os.replace 跑通了，而 git pull 在 --depth 1 的浅克隆上要先 --unshallow，
-    本地若被手工改过还会冲突——把一个已解决的问题换成两个新问题。
-
-    **副作用要如实报出来**：整目录替换意味着同仓库的其它技能记录也一起被重装，
-    做不到只换其中一个子目录。
+    走 import_from_github 而非 git pull：前者的 staging→backup→replace 已跑通，git pull 在浅克隆上要先 --unshallow 且易冲突。
+    副作用：整目录替换会连带重装同仓库的其它技能，需如实报出。
     """
     skill = await db.get(Skill, skill_id)
     if not skill:
@@ -490,8 +447,7 @@ async def update_skill(
     ).scalars().all()
 
     result = await import_from_github(GithubImport(url=skill.source_url), _, db)
-    # 先 flush 再 refresh：refresh 是从事务里重读，未 flush 的改动会被它**覆盖回旧值**。
-    # 导入内部虽然自己 flush 过，但把这个前提留给被调方等于埋一颗雷。
+    # 先 flush 再 refresh：refresh 从事务重读，未 flush 的改动会被覆盖回旧值
     await db.flush()
     await db.refresh(skill)
 
@@ -516,13 +472,11 @@ async def update_skill(
 def _remove_skill_files(skill: Skill) -> None:
     """删掉技能在磁盘上的实体（目录或单文件）。单个删除与批量删除共用。
 
-    本地导入的技能 install_path 可能指向**单个文件**而非目录——旧版批量删除只
-    处理目录，单文件技能"删除成功"了、文件却永远留在磁盘上（行为分叉 bug）。
+    install_path 可能指向单个文件而非目录，两种都要处理。
     """
     if skill.install_path and os.path.exists(skill.install_path):
         if os.path.isdir(skill.install_path):
-            # _force_rmtree：GitHub 导入的目录里带着只读的 .git pack 文件，
-            # ignore_errors 会让"已删除"变成谎话——记录没了、文件还在。
+            # _force_rmtree 而非 ignore_errors：GitHub 目录带只读 .git pack，忽略错误会让记录删了文件还在
             _force_rmtree(skill.install_path)
         else:
             try:
@@ -659,6 +613,59 @@ async def rename_skill(
     }
 
 
+
+# ==================== 来源备注（按 GitHub 仓库一条） ====================
+# 备注挂"来源"而非单个技能：用户关心的是"这个仓库是干嘛的"。
+# 存 app_settings：key = skill_source_note:{source_key}，value = 备注文本。
+# source_key 与前端 skillSourceKey 同口径（host/path，去 .git），"local"=本地导入组。
+
+_NOTE_KEY_PREFIX = "skill_source_note:"
+
+
+def _note_key(source_key: str) -> str:
+    return _NOTE_KEY_PREFIX + (source_key or "local").strip()
+
+
+@router.get("/source-note")
+async def get_source_note(
+    source_key: str,
+    current: User = Depends(require_permission("ai:chat", aliases=("ai:manage",))),
+    db: AsyncSession = Depends(get_db),
+):
+    """读一条来源备注；没写过返回空串（与"写过但清空了"统一，前端不区分）。
+
+    读权限放宽到 ai:chat：AI 会话里悬停来源名要看备注，那边的用户只有对话权限
+    （skill:manage 的人都能写，读不该更严）。写仍需 skill:manage。
+    """
+    _ = current
+    row = await db.scalar(
+        select(AppSetting).where(AppSetting.key == _note_key(source_key))
+    )
+    return {"code": 200, "message": "success", "data": {"note": (row.value or "") if row else ""}}
+
+
+class SourceNoteUpdate(BaseModel):
+    source_key: str
+    note: str = ""
+
+
+@router.put("/source-note")
+async def put_source_note(
+    payload: SourceNoteUpdate,
+    _: User = Depends(require_permission("skill:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """写一条来源备注。空串 = 清空（行保留，下次覆写）。"""
+    key = _note_key(payload.source_key)
+    value = (payload.note or "").strip() or None
+    row = await db.scalar(select(AppSetting).where(AppSetting.key == key))
+    if row is None:
+        if value is not None:
+            db.add(AppSetting(key=key, value=value))
+    else:
+        row.value = value
+    await db.flush()
+    return {"code": 200, "message": "已保存", "data": {"note": payload.note or ""}}
 # ==================== 导出默认格式（全局设置） ====================
 @router.get("/export-default")
 async def get_export_default(
@@ -710,8 +717,7 @@ async def export_reply_endpoint(
 ):
     """把指定会话的一条助手回复按勾选的格式导出成产物落库。
 
-    给了 payload.message_id 就钉死那条；没给仍取最新。消息归属校验走会话：
-    不是自己的会话拿不到这条回复，也就无从导出。
+    给了 message_id 就钉死那条，否则取最新；归属校验走会话。
     """
     formats = normalize_export_formats(payload.formats)
     if not formats:
@@ -737,8 +743,7 @@ async def export_reply_endpoint(
     return {
         "code": 200,
         "message": msg,
-        # files 保留纯文件名数组：老调用方逐字节不变。
-        # artifacts 是新增的带 id 形态，产物卡片靠它拉预览。
+        # files 是纯文件名数组（老调用方不变），artifacts 是带 id 形态供产物卡片拉预览
         "data": {"files": names, "artifacts": saved, "errors": errors},
     }
 
@@ -752,9 +757,7 @@ async def export_preview_endpoint(
 ):
     """对会话一条助手回复做**试转换**，返回预览数据但不落任何产物。
 
-    给了 payload.message_id 就钉死那条；没给仍取最新。导出弹框/格式页的富预览用：
-    前端拿到的 xlsx/xmind/pdf 是 base64 字节，docx 直接给 HTML 片段。
-    转换全部走确认导出同一套 skill_export 转换器。请求模型与 export-reply 共用。
+    给了 message_id 就钉死那条，否则取最新。走与确认导出同一套转换器；docx 给 HTML 片段，其余给 base64。请求模型与 export-reply 共用。
     """
     import base64
 

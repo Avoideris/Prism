@@ -39,7 +39,7 @@
 # 用 .env 的 BACKEND_IMAGE / FRONTEND_IMAGE（见部署指南第 11 节），
 # 不要改 IMAGE_PREFIX。
 # ----------------------------------------------------------------------------
-# 要 Redis 背板（只有多实例或想让 SSE 跨进程时才需要）：
+# 可选 Redis 事件镜像（当前不提供跨进程 SSE 订阅或多实例 backend 支持）：
 #   docker compose --profile redis up -d
 #
 # 存量 SQLite 数据搬进 MySQL：
@@ -172,6 +172,18 @@ services:
       REDIS_URL: "${REDIS_URL:-}"
       # 容器里没有 Windows 注册表代理，除非显式给了 HTTP_PROXY/HTTPS_PROXY，留空即可
       PROXY_BYPASS_HOSTS: "${PROXY_BYPASS_HOSTS:-}"
+      # ── 出网代理（容器没有系统代理，必须显式注入）─────────────────────────────
+      # 被墙站点在容器里直连不通：容器 DNS 给的是 fake-ip IPv6，而容器没有 IPv6 路由，
+      # 直连只会把 recorder_bridge 的 page.goto 挂死 —— 它的 ready 事件在 goto 之后才发，
+      # 于是后端等不到就绪（报「录制进程未在预期时间内就绪」，退出码 None）。
+      # 注入后经宿主机 mihomo 出网：公网走代理，内网/回环由 core/httpclient.py 的
+      # trust_env_for() 与下面的 NO_PROXY 放行。留空 = 直连（即未注入代理时的原行为）。
+      HTTP_PROXY: "${BACKEND_HTTP_PROXY:-}"
+      HTTPS_PROXY: "${BACKEND_HTTP_PROXY:-}"
+      http_proxy: "${BACKEND_HTTP_PROXY:-}"
+      https_proxy: "${BACKEND_HTTP_PROXY:-}"
+      NO_PROXY: "${BACKEND_NO_PROXY:-127.0.0.1,localhost,::1,192.168.0.11,172.19.0.1,mysql,backend,frontend}"
+      no_proxy: "${BACKEND_NO_PROXY:-127.0.0.1,localhost,::1,192.168.0.11,172.19.0.1,mysql,backend,frontend}"
       # 平台级 LLM 兜底（界面上配的大模型配置优先）。base_url 保持与 settings 同默认值，
       # 置空会让后端拼出不合法的地址。
       DEFAULT_LLM_PROVIDER: "${DEFAULT_LLM_PROVIDER:-openai}"
@@ -191,6 +203,20 @@ services:
       # 是代码里直接 os.environ 读的，不走 pydantic settings。写在 backend/.env 里对它们
       # 无效（.env 只进 settings、不进 os.environ），只有像这里这样作为真正的容器环境
       # 变量注入才生效 —— 容器化在这一点上反而比本机 .env 更可靠。
+      # ── 分布式压测（默认单机，这里只是把宿主 .env 的值透传进来）────────────────
+      # 理由同上面 ADMIN_INIT_PASSWORD 那一段：这几个是 pydantic settings，只认真正的
+      # 容器环境变量；写在 backend/.env 里对容器无效（.env 只进 settings，不进 os.environ），
+      # 于是容器内 settings 恒为代码默认值 local —— 分布式开关「设了却没生效」正是这么来的。
+      # 跨容器必须 PERF_MASTER_BIND_HOST=0.0.0.0：默认 127.0.0.1 只绑 backend 容器的
+      # loopback，worker 在另一个网络命名空间，连必然被拒（不是超时，是连不上）。
+      PERF_ENGINE: "${PERF_ENGINE:-local}"
+      PERF_MASTER_BIND_HOST: "${PERF_MASTER_BIND_HOST:-127.0.0.1}"
+      PERF_MASTER_BIND_PORT: "${PERF_MASTER_BIND_PORT:-5557}"
+      PERF_WORKER_WAIT_SEC: "${PERF_WORKER_WAIT_SEC:-30}"
+      # 施压机（PPA）登记共享密钥：留空 = 登记端点整体 fail closed
+      # （api/v1/perf.py:1142 用 settings.PERF_AGENT_REGISTER_TOKEN 比对）。
+      # 与 perf-agent 服务读的是同一个 .env 变量 —— 只此一处真值来源。
+      PERF_AGENT_REGISTER_TOKEN: "${PERF_AGENT_REGISTER_TOKEN:-}"
     volumes:
       # 用 bind mount 而不是命名卷：宿主机上能直接看到上传的文件、装好的技能和报告，
       # 也不用担心命名卷"首次创建才从镜像拷内容"的语义。
@@ -250,6 +276,8 @@ services:
   # 依赖里），command 覆盖入口跑 worker 守护（docker-entrypoint.sh 对显式命令直接 exec）。
   # worker 连 master 走 compose 网络服务名（backend:5557），端口不映射到宿主机。
   # PERF_ENGINE=local（默认）时这个服务起了也闲置——不收配置就不施压。
+  # 跨容器可达的前提是 backend 的 PERF_MASTER_BIND_HOST=0.0.0.0（默认 127.0.0.1 只在
+  # backend 容器内可达，worker 必然连不上）——见根目录 .env / .env.docker.example。
   perf-worker:
     image: ${BACKEND_IMAGE:-prism-backend:latest}
     build:
@@ -260,6 +288,20 @@ services:
     profiles: ["perf"]
     restart: unless-stopped
     init: true
+    # 覆盖镜像入口的命令。docker-entrypoint.sh:43-45 对「显式命令」直接 exec，且这一步
+    # 排在 :48 的 alembic 之前，所以给 command 同时拿到两件事：
+    #   ① 真的跑 worker 常驻守护；不给命令时入口落到 :66 的 exec uvicorn —— 本服务
+    #      没有 command，实测跑的是第二个 backend（docker top 见证），worker 从未启动；
+    #   ② 本容器不再对同一个库执行 alembic upgrade（历史上它与 backend 并发迁移同一库）。
+    # 用 -m 而不是脚本路径：`python app/services/perf_worker.py` 的 sys.path[0] 是
+    # app/services，够不到 app.* 包（perf_worker 内是 `from app.services...` 绝对导入）。
+    command: ["python", "-X", "utf8", "-m", "app.services.perf_worker"]
+    # 镜像自带的 healthcheck 是 HTTP 探针（python -c urlopen http://127.0.0.1:3088/health），
+    # 而本服务跑的是不提供 HTTP 的常驻守护进程 → 必然被判 unhealthy
+    # （实测 `Up 5 minutes (unhealthy)`），那是误报：进程本身健康。
+    # 显式关掉，让 docker 只按进程存活判断，不用 HTTP 探针骗自己。
+    healthcheck:
+      disable: true
     depends_on:
       backend:
         condition: service_started
@@ -270,9 +312,54 @@ services:
       # worker 进程只 import locust 与引擎工厂，不碰数据库/密钥——不透传 DATABASE_URL
       # /SECRET_KEY（与 core/child_env.py 的剥离约定同口径）。
 
-  # SSE 背板，可选。只有一个消费者（services/exec_stream.py），ping 不通就退回进程内总线。
-  # 单实例部署不需要它；要用就 docker compose --profile redis up -d，
-  # 并在根目录 .env 里设 REDIS_URL=redis://redis:6379/0
+  # 施压机守护进程（PPA），可选。启用：
+  #   docker compose --profile perf up -d --scale perf-agent=2
+  #
+  # 它不是 locust 的 worker，而是**出站**长轮询后端的独立守护进程
+  # （`python -X utf8 -m app.services.perf_agent`）：不连 master，而是登记到后端、
+  # 领任务、上报终帧。与 perf-worker 的三点结构差异：
+  #   ① 目标是后端而非 master —— 所以 depends_on backend、环境里给 PERF_BACKEND_URL；
+  #   ② 不提供 HTTP —— 镜像自带的是 HTTP healthcheck，必然误报 unhealthy，
+  #      显式关掉（同 perf-worker 那个「Up (unhealthy)」坑）；
+  #   ③ 需要一张共享登记密钥，值必须与 backend 容器里的 PERF_AGENT_REGISTER_TOKEN
+  #      完全一致，否则 api/v1/perf.py:1142 会拒；两边都从根目录 .env 插值。
+  # 用 -m 而不是脚本路径，理由同 perf-worker：脚本路径下 sys.path[0] 是 app/services，
+  # 够不到 `from app.services...` 的绝对导入。
+  perf-agent:
+    image: ${BACKEND_IMAGE:-prism-backend:latest}
+    build:
+      context: ./backend
+      args:
+        IMAGE_PREFIX: ${IMAGE_PREFIX-docker.m.daocloud.io/library/}
+        PIP_INDEX_URL: "${PIP_INDEX_URL:-}"
+    profiles: ["perf"]
+    restart: unless-stopped
+    init: true
+    command: ["python", "-X", "utf8", "-m", "app.services.perf_agent"]
+    healthcheck:
+      disable: true
+    depends_on:
+      backend:
+        condition: service_started
+    environment:
+      # compose 网络内按服务名 + 容器内端口 3088（不映射宿主机）。
+      # 与 perf_agent.py 的 DEFAULT_BACKEND_URL 同值，显式写出来便于改指向。
+      PERF_BACKEND_URL: "${PERF_AGENT_BACKEND_URL:-http://backend:3088}"
+      PERF_AGENT_REGISTER_TOKEN: "${PERF_AGENT_REGISTER_TOKEN:-}"
+      PERF_AGENT_HEARTBEAT_SEC: "${PERF_AGENT_HEARTBEAT_SEC:-5}"
+      PERF_AGENT_HOLD_SEC: "${PERF_AGENT_HOLD_SEC:-60}"
+      TZ: ${TZ:-Asia/Shanghai}
+      # agent 进程只 import httpx 与引擎工厂，不碰数据库/密钥——不透传 DATABASE_URL
+      # /SECRET_KEY（与 core/child_env.py 的剥离约定、perf-worker 同口径）。
+      #
+      # 刻意**不挂卷**：机器身份按别名幂等注册（perf_agents.register_agent 同名复用行 +
+      # 轮换令牌），而容器 hostname 唯一且随容器 ID 变，于是每个副本天然是一台独立机器；
+      # 重建即新机器，旧行由 main.py 的掉线清扫任务翻成 offline。
+      # 若给两个副本挂同一个令牌卷，它们会争抢同一行并互相轮换令牌——反而坏掉。
+
+  # 可选事件镜像。后端目前只向 Redis 发布并写历史列表，没有跨进程 SSE 消费者。
+  # 不要将启用此服务视为支持多实例 backend；部署限制见 docs/Docker云服务器部署指南.md。
+  # 启用：docker compose --profile redis up -d，并在根目录 .env 设 REDIS_URL=redis://redis:6379/0。
   redis:
     image: ${IMAGE_PREFIX-docker.m.daocloud.io/library/}redis:7-alpine
     profiles: ["redis"]

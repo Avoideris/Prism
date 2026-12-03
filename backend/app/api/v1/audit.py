@@ -1,42 +1,30 @@
-"""操作审计查询 API（§1.12b · PRD `OBS-01`）。
+"""操作审计查询 API。
 
-写入侧全在 `app/core/audit.py`（中间件兜底 + 端点显式标注），这里只做**读**：
-分页 + 过滤，把 `audit_logs` 变成"能查的东西"。没有这一层，审计就是只写不读的表 ——
-要查只能自己连库敲 SQL。
-
-## 两个刻意的决定
-
-**① 权限点是 `audit:view`，且不挂给任何默认角色。**
-审计里全是"谁改了权限 / 谁动了哪把钥匙 / 谁在越权试探"这类信息，读它本身就是受控动作。
-与 `user:manage` 同级，由管理员在角色页显式勾选。词表的唯一来源是
-`frontend/src/config/permissions.ts`。
-
-**② 这个端点**不**把自己记进审计。**
-它是 GET（不在 `AUDIT_METHODS` 里），而"读审计"是只读动作。若强制记录，
-每翻一页就写一行，看一次审计就把审计表刷满 —— 真正要查的操作会被自己的查看记录淹掉。
-这是刻意的取舍（不是漏了），已记进任务清单 §22.5。
-
-## 过滤参数为什么要在服务端校验取值
-
-`outcome` / `actor_type` 传了个拼错的值时，SQL 的 `WHERE outcome = 'denyed'` 会**静默**
-返回空列表 —— 用户会以为"这段时间没人越权"，而真相是"你把值拼错了"。
-本仓最忌讳的就是这种静默，所以取值域外的值一律 400 并列出合法值。
+写入侧在 app/core/audit.py；这里只做读：分页 + 过滤。
+- 权限点 audit:view，不挂给任何默认角色（读审计本身是受控动作），词表唯一来源 frontend/src/config/permissions.ts。
+- 本端点是 GET，不把自己记进审计，否则每翻一页就写一行会把审计表刷满。
+- outcome/actor_type 传拼错的值时 SQL 会静默返回空列表，故取值域外一律 400 并列出合法值。
 """
 from datetime import datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import PositiveInt
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import require_permission
-from app.core.audit import ACTOR_TYPES, OUTCOMES
+from app.core.audit import ACTOR_TYPES, OUTCOMES, mark_audit
 from app.core.pagination import PageParams, page_params, page_payload, paginate
-# 空串归一与取值域校验的**唯一实现**都在 `app.core.query`（§1.12f/§1.12g 收口）：
-# 计量、执行记录、报告三处读侧也要做同一件判断，两份实现会让"什么算没传"
-# 与"拼错的值怎么办"出现两套口径 —— 症状是同一个筛选框在不同页面上行为不同，
-# 而且都不会报错。`_blank_to_none` 这个名字保留：`tests/test_audit_api.py` 直接调它。
-from app.core.csv_export import csv_response, ensure_exportable, stamped_filename
+# 空串归一与取值域校验的唯一实现都在 app.core.query：多处读侧共用，两份实现会让口径分叉且都不报错。
+# _blank_to_none 这个名字保留：tests/test_audit_api.py 直接调它
+from app.core.csv_export import (
+    EXPORT_FORMATS,
+    csv_response,
+    ensure_exportable,
+    json_response,
+    stamped_filename,
+)
 from app.core.query import blank_to_none as _blank_to_none, check_vocabulary
 from app.database import get_db
 from app.models.audit import AuditLog
@@ -47,9 +35,7 @@ router = APIRouter(prefix="/audit-logs", tags=["操作审计"])
 
 
 def audit_filters(
-    # **必须 `Annotated` 而不是 `= Query(...)`**（§1.12d 立的规矩，§1.12g 真踩到）：
-    # 后者让**默认值本身**变成 `Query` 对象 —— 经 FastAPI 注入没问题，但**直接调端点函数**
-    # （本仓测试常这么干）时拿到 `Query` 实例，要到运行时才炸，报错还看不出根因。
+    # 必须 Annotated 而不是 `= Query(...)`：后者让默认值本身变成 Query 对象，直接调端点函数（测试常这么干）会到运行时才炸、看不出根因
     actor_type: Annotated[str | None, Query(
         description="user / ci_token / record_token / anonymous / system"
     )] = None,
@@ -122,8 +108,7 @@ def _build_stmt(f: dict[str, Any]):
     if f["method"] is not None:
         stmt = stmt.where(AuditLog.method == f["method"].upper())
     if f["path"] is not None:
-        # autoescape：路径里的 `_` 在 LIKE 里是通配符，不转义的话
-        # `/api/v1/a_b` 会把 `/api/v1/axb` 一起捞出来。
+        # autoescape：路径里的 _ 在 LIKE 里是通配符，不转义会把 /api/v1/axb 一起捞出来
         stmt = stmt.where(AuditLog.path.contains(f["path"], autoescape=True))
     if f["request_id"] is not None:
         stmt = stmt.where(AuditLog.request_id == f["request_id"])
@@ -134,12 +119,19 @@ def _build_stmt(f: dict[str, Any]):
     return stmt
 
 
-#: CSV 表头。**与 `AuditLogOut` 的字段一一对应**，顺序也照它 ——
-#: 导出文件是给人看的，列序突然变了等于让人重新认一遍表。
+#: CSV 表头。与 AuditLogOut 的字段一一对应，顺序也照它（导出文件给人看，列序变了要重新认表）
 AUDIT_CSV_HEADER = [
     "id", "时间", "请求id", "链路id", "操作者类型", "操作者id", "操作者",
     "动作", "目标类型", "目标id", "方法", "路径", "状态码", "结果",
     "摘要", "明细", "来源ip", "user_agent", "耗时ms",
+]
+
+#: JSON 导出的键（与 _csv_row 的列同序等长；中文表头不能当机读键）。tests/test_export_csv.py 有等长守卫
+AUDIT_JSON_KEYS = [
+    "id", "created_at", "request_id", "trace_id", "actor_type", "actor_id",
+    "actor_name", "action", "target_type", "target_id", "method", "path",
+    "status_code", "outcome", "summary", "detail", "ip", "user_agent",
+    "duration_ms",
 ]
 
 
@@ -157,10 +149,13 @@ def _csv_row(r: AuditLog) -> list[Any]:
     dependencies=[Depends(require_permission("audit:view"))],
 )
 async def export_audit_logs(
+    request: Request,
     f: dict[str, Any] = Depends(audit_filters),
+    ids: Annotated[list[PositiveInt] | None, Query(description="仅导出所选审计记录 ID，可重复传入")] = None,
+    format: Annotated[str, Query(description="导出格式：csv（默认）/ json")] = "csv",
     db: AsyncSession = Depends(get_db),
 ):
-    """把**当前筛选下的全部**审计导出成 CSV（§1.12h）。
+    """把**当前筛选下的全部**审计导出成 CSV 或 JSON（`?format=`，§1.12h）。
 
     三个与列表端点刻意的差别：
 
@@ -174,13 +169,31 @@ async def export_audit_logs(
 
     排序与列表一致（`created_at DESC, id DESC`）：导出文件的第一行就是最新的那条。
     """
+    fmt = _blank_to_none(format) or "csv"
+    check_vocabulary("format", fmt, EXPORT_FORMATS)
     stmt = _build_stmt(f)
+    if ids is not None:
+        stmt = stmt.where(AuditLog.id.in_(ids))
     total = await db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    # 导出是敏感的读（一次拿走当前筛选下全部），显式标注让中间件强制留痕（GET 默认不记）。标在 ensure_exportable 之前，超限被 400 拒的尝试同样留痕
+    mark_audit(
+        request,
+        action="audit.export",
+        target_type="audit_log",
+        summary=f"导出审计日志 {total} 条",
+        detail={"rows": total, "filters": f, "format": fmt, "ids": ids},
+    )
     ensure_exportable(total, what="审计记录")
 
     rows = (
         await db.execute(stmt.order_by(AuditLog.created_at.desc(), AuditLog.id.desc()))
     ).scalars().all()
+    if fmt == "json":
+        return json_response(
+            stamped_filename("audit-logs", ext="json"),
+            AUDIT_JSON_KEYS,
+            (_csv_row(r) for r in rows),
+        )
     return csv_response(
         stamped_filename("audit-logs"), AUDIT_CSV_HEADER, (_csv_row(r) for r in rows)
     )

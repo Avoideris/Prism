@@ -360,7 +360,9 @@ async def test_notify_generation_maps_terminal_status(
     async def _spy(**kw):
         seen.append(kw)
 
-    monkeypatch.setattr(ai._shared, "push_notification", _spy)
+    # push_notification 与 _notify_generation 在 AI 模块拆分后落在 generation_state 里，
+    # 打桩要打到符号真正被查找的那个模块（facade _shared 只做再导出、不持有它）。
+    monkeypatch.setattr("app.api.v1.ai.generation_state.push_notification", _spy)
     await ai._notify_generation(
         ChatSession(id=3, title="某会话", user_id=9), status, "原因"
     )
@@ -383,7 +385,7 @@ async def test_notify_generation_ignores_non_events(monkeypatch, status):
     async def _spy(**kw):
         seen.append(kw)
 
-    monkeypatch.setattr(ai._shared, "push_notification", _spy)
+    monkeypatch.setattr("app.api.v1.ai.generation_state.push_notification", _spy)
     await ai._notify_generation(ChatSession(id=3, title="某会话", user_id=9), status)
     assert seen == [], f"{status} 不该进铃铛"
 

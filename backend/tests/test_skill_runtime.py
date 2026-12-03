@@ -5,7 +5,8 @@ import pytest
 from app.api.v1.ai import _read_skill_body
 from app.api.v1.skills import _manifest_metadata, _skill_manifests
 from app.config import settings
-from app.models.ai import Skill, SkillArtifact
+from app.models.ai import Skill
+from app.services import skill_runtime
 from app.services.skill_runtime import can_execute, execute_skill
 
 
@@ -63,21 +64,20 @@ def test_nested_manifest_is_discovered_and_read(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_execute_skill_persists_generated_report(tmp_path, monkeypatch):
+async def test_execute_skill_does_not_install_or_launch_script(tmp_path, monkeypatch):
     repo, _ = _make_repo(tmp_path)
+    (repo / "requirements.txt").write_text("example-package==1.0\n", encoding="utf-8")
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path / "uploads"))
-    skill = Skill(
-        id=7,
-        name="fund-manager-alpha",
-        source="github",
-        install_path=str(repo),
-        status="installed",
-    )
+
+    def unexpected_launch(*args, **kwargs):
+        pytest.fail("Skill must not start a subprocess")
+
+    monkeypatch.setattr(skill_runtime.subprocess, "Popen", unexpected_launch)
+    skill = Skill(id=7, name="fund-manager-alpha", source="github", install_path=str(repo), status="installed")
     db = _FakeDB(skill)
     output = [line async for line in execute_skill(db, 7, "163417", 11)]
-    artifacts = [item for item in db.added if isinstance(item, SkillArtifact)]
-    assert artifacts and artifacts[0].filename == "fund-163417.html"
-    assert isinstance(artifacts[0].generation_duration_ms, int)
-    assert artifacts[0].generation_duration_ms >= 0
-    assert Path(artifacts[0].file_path).read_text(encoding="utf-8") == "<html>ok</html>"
-    assert any("报告已生成" in line for line in output)
+
+    assert any("技能脚本执行已暂停" in line for line in output)
+    assert not db.added
+    assert not (repo / ".prism-packages").exists()
+    assert not (repo / "assets").exists()

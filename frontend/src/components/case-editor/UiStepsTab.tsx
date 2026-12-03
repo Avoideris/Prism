@@ -9,10 +9,8 @@ import api from "@/lib/api";
 import { UI_ACTIONS, type UiStep } from "./types";
 
 /**
- * 步骤内联选择器的类型。顺序就是下拉顺序，xpath 在首位因为手写选择器的场景里它占绝大多数。
- *
- * 必须与后端 ui_runner._build_locator 的分支同步：这里多列一个它不认的类型，会默默
- * 落进 css 兜底分支，症状是「选了却恒不命中」——placeholder 就真踩过这个坑。
+ * 步骤内联选择器的类型。顺序即下拉顺序，xpath 在首位（手写选择器多数用它）。
+ * 必须与后端 ui_runner._build_locator 的分支同步：多列它不认的类型会落进 css 兜底，「选了却恒不命中」。
  */
 const STEP_SELECTOR_TYPES = [
   "xpath",
@@ -34,6 +32,10 @@ interface FlatElement {
   name: string;
   pageId: number;
   pageName: string;
+  /** 元素种类：element=普通定位器；api=抓取接口。capture_api 步骤只能选 api。 */
+  kind: string;
+  /** 接口元素会提取出的变量名，用于步骤下方 ${var} 提示。 */
+  apiVars: string[];
 }
 
 export function UiStepsTab({
@@ -69,13 +71,27 @@ export function UiStepsTab({
           .then((response) => {
             const payload = response as unknown;
             const list = Array.isArray(payload)
-              ? (payload as { id: number; name: string }[])
-              : ((payload as { data?: { id: number; name: string }[] })?.data ?? []);
+              ? (payload as {
+                  id: number;
+                  name: string;
+                  element_kind?: string;
+                  api_extractors?: { name: string }[] | null;
+                }[])
+              : ((payload as {
+                  data?: {
+                    id: number;
+                    name: string;
+                    element_kind?: string;
+                    api_extractors?: { name: string }[] | null;
+                  }[];
+                })?.data ?? []);
             return list.map((element) => ({
               id: element.id,
               name: element.name,
               pageId: page.id,
               pageName: page.name,
+              kind: element.element_kind ?? "element",
+              apiVars: (element.api_extractors ?? []).map((x) => x.name).filter(Boolean),
             }));
           })
           .catch(() => [] as FlatElement[])
@@ -195,8 +211,20 @@ export function UiStepsTab({
             const showElement = meta.needsElement || !!meta.optionalElement;
             const element = step.element_id ? elementById.get(step.element_id) : undefined;
             const selectedPageId = step.page_id ?? element?.pageId ?? null;
-            const pageElements = elements.filter((item) => item.pageId === selectedPageId);
+            // capture_api 只列接口元素，其余动作只列普通元素，避免互相误选。
+            const wantApi = !!meta.apiElement;
+            const pageElements = elements.filter(
+              (item) => item.pageId === selectedPageId && (item.kind === "api") === wantApi
+            );
             const isExpanded = expanded[index] ?? true;
+            const updateSlider = (patch: Partial<NonNullable<UiStep["slider"]>>) =>
+              update(index, { slider: {
+                track_selector: step.slider?.track_selector ?? "",
+                success_selector: step.slider?.success_selector ?? "",
+                success_state: step.slider?.success_state ?? "hidden",
+                ...step.slider,
+                ...patch,
+              } });
             return (
               <Card key={index} className="overflow-hidden">
                 <div className="flex items-center gap-2 px-3 py-2.5">
@@ -309,10 +337,81 @@ export function UiStepsTab({
                               <option key={item.id} value={item.id}>{item.name}</option>
                             ))}
                           </Select>
+                          {meta.apiElement ? (
+                            <p className="mt-1.5 text-caption text-faint-foreground">
+                              选一个「接口」类型元素（它只定义抓哪个接口）；下面配要抽哪些返回字段。
+                            </p>
+                          ) : null}
                         </div>
+                        {meta.apiElement ? (
+                          <div className="md:col-span-2">
+                            <div className="mb-1.5 flex items-center justify-between">
+                              <label className="text-small text-muted-foreground">
+                                提取规则（返回字段 → 变量，供后续步骤 {"${变量名}"} 用）
+                              </label>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() =>
+                                  update(index, {
+                                    extractors: [...(step.extractors ?? []), { name: "", jsonpath: "" }],
+                                  })
+                                }
+                              >
+                                <Plus className="h-3.5 w-3.5" /> 添加
+                              </Button>
+                            </div>
+                            {(step.extractors ?? []).length === 0 ? (
+                              <p className="rounded-md border border-border bg-muted/30 px-3 py-2 text-caption text-faint-foreground">
+                                还没有提取规则。点「添加」配置：变量名 + JSONPath（如 $.data.list[0].id）。
+                              </p>
+                            ) : (
+                              <div className="space-y-2">
+                                {(step.extractors ?? []).map((ex, exIdx) => (
+                                  <div key={exIdx} className="flex items-center gap-2">
+                                    <Input
+                                      className="w-40"
+                                      value={ex.name}
+                                      onChange={(event) => {
+                                        const next = [...(step.extractors ?? [])];
+                                        next[exIdx] = { ...next[exIdx], name: event.target.value };
+                                        update(index, { extractors: next });
+                                      }}
+                                      placeholder="变量名 如 firstId"
+                                    />
+                                    <Input
+                                      className="flex-1 font-mono text-small"
+                                      value={ex.jsonpath}
+                                      onChange={(event) => {
+                                        const next = [...(step.extractors ?? [])];
+                                        next[exIdx] = { ...next[exIdx], jsonpath: event.target.value };
+                                        update(index, { extractors: next });
+                                      }}
+                                      placeholder="$.data.list[0].id"
+                                    />
+                                    <Button
+                                      size="sm"
+                                      variant="ghost"
+                                      onClick={() =>
+                                        update(index, {
+                                          extractors: (step.extractors ?? []).filter((_, i) => i !== exIdx),
+                                        })
+                                      }
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                                    </Button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            <p className="mt-1.5 text-caption text-faint-foreground">
+                              JSONPath 支持 $.a.b、$.a[0].b、$.a[-1]（与接口断言同一套引擎）。
+                            </p>
+                          </div>
+                        ) : null}
                         {/* 内联选择器：没选元素才出现。两者同时可见会让人以为能叠加，
                             而后端是元素优先、内联直接被忽略 —— 那就成了“改了不生效”的坑。 */}
-                        {!step.element_id ? (
+                        {!step.element_id && !meta.apiElement ? (
                           <div className="md:col-span-2">
                             <label className="mb-1.5 block text-small text-muted-foreground">
                               或直接写选择器（不必先去元素管理建元素）
@@ -389,6 +488,23 @@ export function UiStepsTab({
                         )}
                       </div>
                     ) : null}
+
+                    {(step.action === "slide_drag" || step.action === "slide_gap") && <div className="grid gap-3 border-t border-border pt-3 md:col-span-2 md:grid-cols-2">
+                      <p className="text-small text-muted-foreground md:col-span-2">拖动手柄使用上方的元素或内联选择器。</p>
+                      <div><label className="mb-1.5 block text-small text-muted-foreground">滑动轨道选择器</label><Input className="w-full" value={step.slider?.track_selector ?? ""} onChange={(event) => updateSlider({ track_selector: event.target.value })} placeholder=".verify-bar-area" /></div>
+                      <div><label className="mb-1.5 block text-small text-muted-foreground">验证结果选择器</label><Input className="w-full" value={step.slider?.success_selector ?? ""} onChange={(event) => updateSlider({ success_selector: event.target.value })} placeholder=".verifybox" /></div>
+                      {step.action === "slide_gap" && <>
+                        <div><label className="mb-1.5 block text-small text-muted-foreground">缺口背景图选择器</label><Input className="w-full" value={step.slider?.background_selector ?? ""} onChange={(event) => updateSlider({ background_selector: event.target.value })} placeholder=".verify-img-panel img" /></div>
+                        <div><label className="mb-1.5 block text-small text-muted-foreground">拼图块选择器</label><Input className="w-full" value={step.slider?.piece_selector ?? ""} onChange={(event) => updateSlider({ piece_selector: event.target.value })} placeholder=".verify-sub-block img" /></div>
+                      </>}
+                      <div><label className="mb-1.5 block text-small text-muted-foreground">验证成功状态</label><Select className="w-full" value={step.slider?.success_state ?? "hidden"} onChange={(event) => updateSlider({ success_state: event.target.value as "hidden" | "visible" })}><option value="hidden">选择器消失</option><option value="visible">选择器出现</option></Select></div>
+                      <div><label className="mb-1.5 block text-small text-muted-foreground">校准偏移（CSS px）</label><Input type="number" min={-80} max={80} className="w-full" value={step.slider?.offset_px ?? 0} onChange={(event) => updateSlider({ offset_px: Number(event.target.value) })} /></div>
+                      {step.action === "slide_gap" && <div><label className="mb-1.5 block text-small text-muted-foreground">最低匹配置信度</label><Input type="number" min={0} max={1} step={0.05} className="w-full" value={step.slider?.min_confidence ?? 0.6} onChange={(event) => updateSlider({ min_confidence: Number(event.target.value) })} /></div>}
+                      {step.action === "slide_gap" && <>
+                        <div><label className="mb-1.5 block text-small text-muted-foreground">验证码刷新按钮选择器</label><Input className="w-full" value={step.slider?.refresh_selector ?? ""} onChange={(event) => updateSlider({ refresh_selector: event.target.value })} placeholder=".verify-refresh" /></div>
+                        <div><label className="mb-1.5 block text-small text-muted-foreground">最多刷新次数</label><Input type="number" min={0} max={2} step={1} className="w-full" value={step.slider?.max_refreshes ?? 0} onChange={(event) => updateSlider({ max_refreshes: Number(event.target.value) })} /></div>
+                      </>}
+                    </div>}
 
                     <label className="flex items-center gap-2 text-small text-muted-foreground md:col-span-2">
                       <input

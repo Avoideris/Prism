@@ -7,9 +7,11 @@
 """
 import json
 import os
+import re
 import secrets
+from typing import Any
 
-from fastapi import APIRouter, Depends, File, UploadFile
+from fastapi import APIRouter, Depends, File, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,19 +19,28 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.auth import require_permission
 from app.config import settings
 from app.core.exceptions import BadRequestError, NotFoundError
+from app.core.pagination import PageParams, page_params, page_payload, paginate
 from app.core.paths import safe_filename, safe_join
-from app.core.uploads import UploadTooLargeError, read_upload_limited
+from app.core.uploads import UploadTooLargeError, copy_upload_limited, read_upload_limited
 from app.database import get_db
 from app.models.ai import KBChunk, KBDocument, KnowledgeBase
 from app.models.system import User
 from app.services.embedding import EmbeddingError, chunk_text, embed_batch
 from app.services.rerank import resolve_rerank_provider
 from app.services.knowledge import (
+    create_document,
+    export_document_docx,
+    export_document_xlsx,
+    get_document_authoring,
     get_document_content,
+    import_docx_document,
+    import_xlsx_document,
     index_groups,
     kb_index_health,
+    reindex_document,
     resolve_kb_provider,
     revectorize_kb,
+    save_document_content_json,
     search_kb,
     update_document_content,
 )
@@ -58,6 +69,17 @@ class KBUpdate(BaseModel):
 class DocumentContentUpdate(BaseModel):
     content: str
     filename: str | None = None
+
+
+class DocumentCreateIn(BaseModel):
+    doc_type: str  # md / docx / xlsx
+    title: str | None = None
+
+
+class ContentJsonUpdate(BaseModel):
+    content_json: Any
+    base_version: int
+
 
 async def _validate_provider(db: AsyncSession, kb: KnowledgeBase) -> str:
     """校验这个知识库的向量化通道能不能用，返回来源标签。
@@ -174,10 +196,8 @@ async def delete_base(
     kb = await db.get(KnowledgeBase, kb_id)
     if not kb:
         raise NotFoundError("知识库不存在")
-    # 切片必须显式删：KBChunk 只有 DB 级 ondelete=CASCADE，而 SQLite 默认不开
-    # foreign_keys 约束，ORM 侧它也没挂 relationship —— 光 delete(kb) 会把切片留在库里。
-    # 留下来不是"占点空间"这么轻：SQLite 会复用被删的 id，下次新建的知识库拿到同一个
-    # kb_id 就凭空继承了这批来源不明的向量，正是本轮要防的静默零命中。
+    # 切片必须显式删：KBChunk 只有 DB 级 ondelete=CASCADE，SQLite 默认不开 FK 约束、ORM 侧也没挂 relationship，光 delete(kb) 会把切片留在库里。
+    # SQLite 复用被删 id，下次新建的库拿到同一 kb_id 会凭空继承这批来源不明的向量（静默零命中）
     await db.execute(delete(KBChunk).where(KBChunk.kb_id == kb_id))
     await db.delete(kb)
     return {"code": 200, "message": "已删除", "data": {"id": kb_id}}
@@ -207,29 +227,41 @@ async def revectorize(
 
 
 # ==================== 文档 ====================
+def _storage_filename(display_name: str) -> str:
+    """Keep disk paths short; the original name remains in KBDocument.filename."""
+    ext = os.path.splitext(display_name)[1].lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,16}", ext):
+        ext = ""
+    return f"doc_{secrets.token_hex(8)}{ext}"
+
+
 @router.get("/bases/{kb_id}/documents")
 async def list_documents(
     kb_id: int,
+    params: PageParams = Depends(page_params),
     _: User = Depends(require_permission("kb:manage")),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(
-        select(KBDocument).where(KBDocument.kb_id == kb_id).order_by(KBDocument.id.desc())
-    )
-    docs = result.scalars().all()
+    stmt = select(KBDocument).where(KBDocument.kb_id == kb_id).order_by(KBDocument.id.desc())
+    docs, total = await paginate(db, stmt, params)
     return {
         "code": 200,
         "message": "success",
-        "data": [
+        "data": page_payload([
             {
                 "id": d.id,
                 "filename": d.filename,
                 "status": d.status,
+                "ingest_error": d.ingest_error,
                 "chunk_count": d.chunk_count,
+                "doc_type": d.doc_type,
+                "editor_kind": d.editor_kind,
+                "index_status": d.index_status,
+                "source": d.source,
                 "created_at": d.created_at.isoformat() if d.created_at else None,
             }
             for d in docs
-        ],
+        ], total, params),
     }
 
 
@@ -240,92 +272,52 @@ async def upload_document(
     _: User = Depends(require_permission("kb:manage")),
     db: AsyncSession = Depends(get_db),
 ):
-    """上传文档 → 保存 → 切片 → 向量化 → 入库。"""
+    """Stage the complete upload before returning; indexing runs in the worker."""
     kb = await db.get(KnowledgeBase, kb_id)
     if not kb:
         raise NotFoundError("知识库不存在")
-    try:
-        provider = await resolve_kb_provider(db, kb)
-    except EmbeddingError as exc:
-        # 通道本身不可用：文件都不用落盘，直接把原因告诉用户
-        raise BadRequestError(f"该知识库的向量化通道不可用：{exc}") from exc
 
+    from app.services.docarchive import detect_doc_type
+
+    display_name = safe_filename(file.filename, fallback="document")
+    kb_dir = os.path.join(settings.UPLOAD_DIR, "kb", str(kb_id))
+    os.makedirs(kb_dir, exist_ok=True)
+    file_path = safe_join(kb_dir, _storage_filename(display_name))
     try:
-        raw = await read_upload_limited(
-            file, settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
-        )
+        await copy_upload_limited(file, file_path, settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024)
     except UploadTooLargeError as exc:
         raise BadRequestError(
             f"文件超过限制（最大 {settings.MAX_UPLOAD_SIZE_MB}MB）"
         ) from exc
-    # 文件名来自客户端：先压成纯文件名（防 ../ 穿越），解析与落盘都用它
-    display_name = safe_filename(file.filename, fallback="document")
-    # 解析文档：PDF→pypdf、DOCX→python-docx、纯文本→UTF-8（探测式降级）
-    from app.services.docparser import extract_text
 
-    text, parse_info = extract_text(raw, display_name, file.content_type)
-
-    # 保存文件
-    kb_dir = os.path.join(settings.UPLOAD_DIR, "kb", str(kb_id))
-    os.makedirs(kb_dir, exist_ok=True)
-    # 随机前缀：同名文档重复上传不会互相覆盖（覆盖后先上传那条记录的切片与原文就对不上了）
-    file_path = safe_join(kb_dir, f"doc_{secrets.token_hex(4)}_{display_name}")
-    with open(file_path, "wb") as f:
-        f.write(raw)
-
-    doc = KBDocument(
-        kb_id=kb_id, filename=display_name, file_path=file_path, status="processing"
-    )
-    db.add(doc)
-    await db.flush()
-    await db.refresh(doc)
-
-    # 切片 + 向量化
-    chunks = chunk_text(text)
+    committed = False
     try:
-        vectors = embed_batch(provider, chunks)
-    except EmbeddingError as exc:
-        # 向量化失败必须留下 failed 记录：get_db 只在无异常时提交，所以这里先自己
-        # commit 再抛，否则整个请求回滚、库里连"这份文档传过且失败了"都查不到，
-        # 用户只会看到一次报错和一个空知识库。原文已落盘，之后可靠重新向量化补回。
-        doc.status = "failed"
-        await db.commit()
-        raise BadRequestError(f"向量化失败（文档已记为失败，可修好配置后重新向量化）：{exc}") from exc
-
-    dim = len(vectors[0]) if vectors else None
-    for seq, (chunk, vec) in enumerate(zip(chunks, vectors)):
-        db.add(
-            KBChunk(
-                kb_id=kb_id,
-                doc_id=doc.id,
-                seq=seq,
-                content=chunk,
-                embedding=json.dumps(vec),
-                # 按切片记来源：换模型后就是靠这两列认出"哪些切片还是旧向量空间的"
-                embedding_model=provider.tag,
-                embedding_dim=dim,
-            )
+        doc = KBDocument(
+            kb_id=kb_id,
+            filename=display_name,
+            file_path=file_path,
+            source_file_path=file_path,
+            doc_type=detect_doc_type(display_name),
+            source="upload",
+            status="pending",
         )
-    doc.chunk_count = len(chunks)
-    doc.status = "done"
-    if dim and kb.embedding_dim != dim:
-        # 首次向量化写入维度基线；与库里旧维度不同则由下面的 index 健康度报半迁移
-        kb.embedding_dim = dim
-    await db.flush()
-
-    health = await kb_index_health(db, kb)
+        db.add(doc)
+        await db.flush()
+        await db.commit()
+        committed = True
+    finally:
+        if not committed:
+            await db.rollback()
+            try:
+                os.remove(file_path)
+            except FileNotFoundError:
+                pass
     return {
         "code": 200,
-        "message": "上传并向量化完成",
-        "data": {
-            "id": doc.id,
-            "chunk_count": len(chunks),
-            "parser": parse_info.get("used_parser"),
-            "notes": parse_info.get("notes"),
-            "provider": provider.label,
-            "index": health,
-        },
+        "message": "文件已接收，等待后台处理",
+        "data": {"id": doc.id, "status": "pending"},
     }
+
 
 @router.get("/bases/{kb_id}/documents/{doc_id}")
 async def get_document(
@@ -377,6 +369,162 @@ async def delete_document(
     return {"code": 200, "message": "已删除", "data": {"id": doc_id}}
 
 
+# ==================== 在线创作与编辑（content_json / 导入导出） ====================
+@router.post("/bases/{kb_id}/documents/new")
+async def create_authoring_document(
+    kb_id: int,
+    payload: DocumentCreateIn,
+    _: User = Depends(require_permission("kb:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """在线新建空文档（md / docx / xlsx）。返回 id，前端随即打开对应编辑器。"""
+    data = await create_document(db, kb_id, doc_type=payload.doc_type, title=payload.title or "")
+    return {"code": 200, "message": "已创建", "data": data}
+
+
+@router.get("/documents/{doc_id}/content")
+async def get_authoring_content(
+    doc_id: int,
+    _: User = Depends(require_permission("kb:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """读结构化正文（编辑器用）：content_json / content_version / index_status。"""
+    data = await get_document_authoring(db, doc_id)
+    return {"code": 200, "message": "success", "data": data}
+
+
+@router.patch("/documents/{doc_id}/content")
+async def patch_authoring_content(
+    doc_id: int,
+    payload: ContentJsonUpdate,
+    _: User = Depends(require_permission("kb:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """保存结构化正文（乐观锁）。base_version 不匹配 → 409；只置 index_status=stale，不重向量化。"""
+    data = await save_document_content_json(
+        db, doc_id, content_json=payload.content_json, base_version=payload.base_version
+    )
+    return {"code": 200, "message": "已保存（索引待更新）", "data": data}
+
+
+@router.post("/documents/{doc_id}/reindex")
+async def reindex_authoring_document(
+    doc_id: int,
+    _: User = Depends(require_permission("kb:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """从 content_json 派生文本 → 结构化切片 → 重向量化。幂等。"""
+    data = await reindex_document(db, doc_id)
+    kb = await db.get(KnowledgeBase, data["kb_id"])
+    data["index"] = await kb_index_health(db, kb) if kb else None
+    return {"code": 200, "message": "已重新向量化", "data": data}
+
+
+@router.post("/bases/{kb_id}/documents/import-docx")
+async def import_docx(
+    kb_id: int,
+    file: UploadFile = File(...),
+    _: User = Depends(require_permission("kb:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """上传 .docx → 后端 python-docx 解析成 content_json → 建可编辑文档 → 立即切片。
+
+    与普通上传不同：这条产出结构化正文可在线编辑。notes 诚实告知丢失的高级排版
+    （页眉页脚/图片/批注/修订/分栏等）。
+    """
+    kb = await db.get(KnowledgeBase, kb_id)
+    if not kb:
+        raise NotFoundError("知识库不存在")
+    name = (file.filename or "").lower()
+    if not name.endswith(".docx"):
+        raise BadRequestError("只支持 .docx（旧版 .doc 请先用 Word 另存为 .docx）")
+    try:
+        raw = await read_upload_limited(file, settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024)
+    except UploadTooLargeError as exc:
+        raise BadRequestError(
+            f"文件超过限制（最大 {settings.MAX_UPLOAD_SIZE_MB}MB）"
+        ) from exc
+    data = await import_docx_document(db, kb_id, raw=raw, filename=file.filename or "document.docx")
+    # 建完立刻切片 + 向量化，让它马上可检索（失败不阻断：文档已建，可手动重索引）
+    try:
+        idx = await reindex_document(db, data["id"])
+        data["chunk_count"] = idx.get("chunk_count")
+        data["index_status"] = idx.get("index_status")
+    except BadRequestError as exc:
+        data["index_note"] = f"已导入但索引未完成：{exc}"
+    await db.flush()
+    return {"code": 200, "message": "已导入 Word 文档", "data": data}
+
+
+@router.post("/bases/{kb_id}/documents/import-xlsx")
+async def import_xlsx(
+    kb_id: int,
+    file: UploadFile = File(...),
+    _: User = Depends(require_permission("kb:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """上传 .xlsx → 后端 openpyxl 解析成 content_json → 建可编辑表格 → 立即切片。
+
+    与普通上传不同：这条产出结构化正文（{sheets:[{name,rows}]}）可用 Univer 在线
+    编辑。公式格保留 {f,v}。图表/透视表/条件格式/样式不在保真范围。
+    """
+    kb = await db.get(KnowledgeBase, kb_id)
+    if not kb:
+        raise NotFoundError("知识库不存在")
+    name = (file.filename or "").lower()
+    if not name.endswith(".xlsx"):
+        raise BadRequestError("只支持 .xlsx（旧版 .xls 请先用 Excel 另存为 .xlsx）")
+    try:
+        raw = await read_upload_limited(file, settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024)
+    except UploadTooLargeError as exc:
+        raise BadRequestError(
+            f"文件超过限制（最大 {settings.MAX_UPLOAD_SIZE_MB}MB）"
+        ) from exc
+    data = await import_xlsx_document(db, kb_id, raw=raw, filename=file.filename or "document.xlsx")
+    try:
+        idx = await reindex_document(db, data["id"])
+        data["chunk_count"] = idx.get("chunk_count")
+        data["index_status"] = idx.get("index_status")
+    except BadRequestError as exc:
+        data["index_note"] = f"已导入但索引未完成：{exc}"
+    await db.flush()
+    return {"code": 200, "message": "已导入 Excel 表格", "data": data}
+
+
+
+@router.get("/documents/{doc_id}/export")
+async def export_document(
+    doc_id: int,
+    format: str = "docx",
+    _: User = Depends(require_permission("kb:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """导出文档。format=docx（content_json → .docx）或 format=xlsx（→ .xlsx）。"""
+    from urllib.parse import quote
+
+    if format == "docx":
+        data, out_name = await export_document_docx(db, doc_id)
+        media_type = (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
+    elif format == "xlsx":
+        data, out_name = await export_document_xlsx(db, doc_id)
+        media_type = (
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+    else:
+        raise BadRequestError("当前仅支持 format=docx 或 format=xlsx")
+    # 文件名含中文：用 RFC 5987 的 filename* 以免被 header 编码截断
+    disposition = f"attachment; filename*=UTF-8''{quote(out_name)}"
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Content-Disposition": disposition},
+    )
+
+
+
+
 # ==================== 语义检索 ====================
 class SearchIn(BaseModel):
     query: str
@@ -405,8 +553,7 @@ async def search(
             rerank_provider=resolve_rerank_provider(),
         )
     except EmbeddingError as exc:
-        # 维度不一致/远端不可用都在这里收口：回 400 带可读原因，
-        # 不能回 200 + 空数组 —— 那会被当成"知识库里没这内容"。
+        # 维度不一致/远端不可用都在这里收口：回 400 带可读原因，不能回 200 + 空数组（会被当成"库里没这内容"）
         raise BadRequestError(str(exc)) from exc
     return {
         "code": 200,

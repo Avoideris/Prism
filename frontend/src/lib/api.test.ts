@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { apiErrorMessage } from "./api";
+import { apiErrorMessage, loginRedirectUrl, safeNext } from "./api";
 
 describe("apiErrorMessage", () => {
   it("读取平台统一响应的 message", () => {
@@ -18,5 +18,26 @@ describe("apiErrorMessage", () => {
 
   it("没有可读错误时使用 fallback", () => {
     expect(apiErrorMessage({}, "保存失败")).toBe("保存失败");
+  });
+});
+
+
+describe("safeNext", () => {
+  it("保留站内路径、查询参数和锚点", () => {
+    const target = "/execution/records?record_id=24&tab=logs#latest";
+    expect(safeNext(target)).toBe(target);
+  });
+
+  it.each([null, "https://example.invalid", "//example.invalid", "/\\example.invalid", "/\t/example.invalid"])(
+    "拒绝不安全的回跳地址 %s",
+    (target) => expect(safeNext(target)).toBeNull(),
+  );
+});
+
+describe("loginRedirectUrl", () => {
+  it("保留当前路径和查询参数", () => {
+    expect(loginRedirectUrl("/execution/records", "?record_id=24&tab=logs")).toBe(
+      "/login?next=%2Fexecution%2Frecords%3Frecord_id%3D24%26tab%3Dlogs"
+    );
   });
 });

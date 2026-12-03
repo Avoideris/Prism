@@ -8,6 +8,7 @@ import { useEffect, useState } from "react";
 import { CheckCircle2, Loader2 } from "lucide-react";
 import { Button, Input, Modal } from "@/components/ui";
 import { renameSkill, EXPORT_FORMAT_OPTIONS, type SkillItem } from "@/lib/hooks";
+import { success, error as toastError } from "@/lib/toast";
 
 export function SkillEditDialog({
   skill,
@@ -35,7 +36,7 @@ export function SkillEditDialog({
   async function handleSave() {
     if (!skill) return;
     if (!editForm.name.trim()) {
-      alert("技能名不能为空");
+      toastError("技能名不能为空");
       return;
     }
     setSavingEdit(true);
@@ -53,9 +54,9 @@ export function SkillEditDialog({
       });
       onClose();
       // 后端 message 在改名时带"旧引用需改用新名称"的提醒，原样展示
-      alert(res.message);
+      success(res.message);
     } catch (e) {
-      alert("保存失败:" + (e instanceof Error ? e.message : "未知错误"));
+      toastError("保存失败:" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
       setSavingEdit(false);
     }

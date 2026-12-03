@@ -2,12 +2,36 @@ import { describe, it, expect } from "vitest";
 import { SCHEMES, DEFAULT_SCHEME, getScheme, resolveMaterial } from "./themes";
 
 describe("默认配色", () => {
-  // 基线 §6 UI-01 v2（2026-08-18 业务决断收编 Art Design Pro 风）：默认档是
-  // art-design + solid，玻璃降为可切换材质档。`scripts/ui-verify/_verify_p0.mjs`
-  // 同口径断言（此前它按 frost+glass 验收，与本条互相打架，第十五轮已对齐）。
-  it("新用户首访使用 Art Design 实色主题", () => {
-    expect(DEFAULT_SCHEME).toBe("art-design");
+  // 新用户默认使用 Daidai + solid；用户已有持久化配色仍优先。
+  it("新用户首访使用 Daidai 近白底蓝色实色主题", () => {
+    expect(DEFAULT_SCHEME).toBe("daidai");
     expect(resolveMaterial(null, DEFAULT_SCHEME)).toBe("solid");
+  });
+});
+
+describe("Daidai 方案", () => {
+  it("使用近白中性背景、蓝色主操作、浅灰细描边与双主题色板", () => {
+    const daidai = getScheme("daidai");
+    expect(daidai.name).toBe("呆呆");
+    expect(daidai.defaultMaterial).toBe("solid");
+    expect(daidai.tokens.light.background).toBe("210.0 20.0% 98.0%");
+    expect(daidai.tokens.light.primary).toBe("215.1 80.0% 51.0%");
+    expect(daidai.tokens.light.border).toBe("214.0 20.0% 84.0%");
+    expect(daidai.tokens.dark.background).toBe("240.0 6.1% 9.6%");
+    expect(daidai.tokens.dark.primary).toBe("213.7 100.0% 65.1%");
+    expect(daidai.tokens.dark.border).toBe("45.0 25.8% 87.8%");
+  });
+});
+
+describe("Prism 方案", () => {
+  it("使用设计规范指定的蓝灰背景与紫色强调色", () => {
+    const prism = getScheme("prism");
+    expect(prism.name).toBe("Prism");
+    expect(prism.tokens.light.background).toBe("217.5 40.0% 96.1%");
+    expect(prism.tokens.light.primary).toBe("261.8 61.6% 51.0%");
+    expect(prism.tokens.dark.background).toBe("220.9 39.3% 11.0%");
+    expect(prism.tokens.dark.primary).toBe("255.0 100.0% 82.0%");
+    expect(prism.defaultMaterial).toBe("solid");
   });
 });
 

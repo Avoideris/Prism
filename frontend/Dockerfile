@@ -44,7 +44,7 @@ RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi
 
 # devDependencies 在这一层是必需的：tailwindcss / postcss / typescript 都是构建期依赖
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --legacy-peer-deps
 
 COPY . .
 

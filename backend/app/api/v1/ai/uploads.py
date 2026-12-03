@@ -33,18 +33,18 @@ class ChatIn(BaseModel):
     # 导出契约技能的产物格式（xlsx/docx/pdf/xmind，可多选）。None = 按技能
     # prism.skill.json 里 export 的默认清单；给了就用这份清单整体覆盖。
     export_formats: list[str] | None = None
-    # 本轮要不要结合历史，以及结合哪些。用 Literal 让非法值在 422 层就被拦下，
-    # 而不是静默地当成 auto ——“我选了不结合历史，它还是把全部历史送出去了”是没法自查的。
-    # auto = 最近 20 条（默认，与本功能上线前行为一致）；none = 只送本轮；
-    # pick = 只送 context_message_ids 里勾的那几条（加本轮）。
+    # 本轮要不要结合历史及结合哪些，用 Literal 让非法值在 422 层拦下（别静默当 auto）。
+    # auto = 最近 20 条（默认）；none = 只送本轮；pick = 只送 context_message_ids 里勾的那几条（加本轮）
     context_mode: Literal["auto", "none", "pick"] = "auto"
     context_message_ids: list[int] = []
+    # 本轮允许模型使用的 MCP 服务。空数组 = 不启用 MCP。
+    mcp_server_ids: list[int] = []
 
 
 @router.post("/upload")
 async def upload_chat_file(
     file: UploadFile,
-    _: User = Depends(require_permission("ai:manage")),
+    _: User = Depends(require_permission("ai:chat", aliases=("ai:manage",))),
 ):
     """AI 对话上传图片/文件（最大 MAX_UPLOAD_SIZE_MB MB，默认 100MB）。
 
@@ -56,14 +56,12 @@ async def upload_chat_file(
     save_dir = os.path.join(settings.UPLOAD_DIR, "ai")
     os.makedirs(save_dir, exist_ok=True)
 
-    # 生成稳定文件名，保留原始扩展名便于内容类型推断与下载。
-    # 扩展名同样先过一遍消毒：Windows 上 ".tx:t" 这种会被当成 NTFS 备用数据流写入。
+    # 生成稳定文件名，保留原始扩展名便于类型推断与下载。扩展名先过消毒：Windows 上 ".tx:t" 会被当成 NTFS 备用数据流写入
     ext = os.path.splitext(safe_filename(file.filename, fallback="upload"))[1]
     safe_name = f"{uuid.uuid4().hex}{ext}"
     save_path = safe_join(save_dir, safe_name)
 
-    # 边读边判、超限即停，并把半成品删掉（`copy_upload_limited` 内部保证）。
-    # 残留一个截断的文件比直接失败更难查：用户会以为传上去了。
+    # 边读边判、超限即停并删半成品（copy_upload_limited 内部保证）：残留截断文件比直接失败更难查（用户以为传上去了）
     try:
         written = await copy_upload_limited(file, save_path, max_bytes)
     except UploadTooLargeError as exc:

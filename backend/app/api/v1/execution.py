@@ -6,18 +6,30 @@
 """
 import asyncio
 import json
+import re
 import time
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import require_permission
+from app.config import settings
+from app.core.audit import mark_audit
 from app.core.exceptions import NotFoundError
-from app.core.csv_export import csv_response, ensure_exportable, stamped_filename
+from app.core.csv_export import (
+    EXPORT_FORMATS,
+    csv_response,
+    ensure_exportable,
+    json_response,
+    stamped_filename,
+)
 from app.core.exec_vocab import EXEC_STATUSES, EXEC_TARGET_TYPES, EXEC_TRIGGERED_BY
 from app.core.pagination import PageParams, page_params, page_payload, paginate
 from app.core.query import blank_to_none, check_vocabulary
@@ -30,11 +42,75 @@ from app.schemas.execution import ExecRecordOut
 from app.services import exec_queue
 from app.services.exec_engine import build_plan, create_record, run_execution
 from app.services.exec_stream import cleanup_bus, get_bus
-from app.services.html_report import purge_report as purge_html_report
+from app.services.html_report import HTML_MOUNT, HTML_ROOT, purge_report as purge_html_report
+from app.services.report_detail import inline_legacy_screenshot_urls
+from app.services.allure import purge_report as purge_allure_report
+from app.services.record_purge import purge_record_side_effects
+from app.services.html_report import HTML_MOUNT, HTML_ROOT, purge_report as purge_html_report
+from app.services.report_detail import inline_legacy_screenshot_urls
 from app.services.allure import purge_report as purge_allure_report
 from app.services.record_purge import purge_record_side_effects
 
+MAX_REPORT_HTML_BYTES = 64 * 1024 * 1024
+_SCREENSHOT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.png\Z")
+
 router = APIRouter(prefix="/execution", tags=["测试执行"])
+
+
+@router.get("/screenshots/{filename}")
+async def get_ui_screenshot(
+    filename: str,
+    _: User = Depends(require_permission("exec:view")),
+):
+    """读取单张执行截图；旧记录和新记录都只按文件名解析到截图目录。"""
+    if not _SCREENSHOT_NAME.fullmatch(filename):
+        raise NotFoundError("截图不存在")
+    root = Path(settings.UPLOAD_DIR, "ui-screenshots").resolve()
+    target = (root / filename).resolve()
+    if target.parent != root or not target.is_file():
+        raise NotFoundError("截图不存在")
+    return FileResponse(
+        target,
+        media_type="image/png",
+        headers={
+            "Content-Disposition": f'inline; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/report-html")
+async def get_report_html(
+    path: str = Query(..., max_length=2048),
+    _: User = Depends(require_permission("exec:view")),
+):
+    """授权读取HTML报告，并把历史截图URL转换为限额内的内嵌图片。"""
+    parsed = urlsplit(path)
+    prefix = HTML_MOUNT.rstrip("/") + "/"
+    if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
+        raise NotFoundError("报告不存在")
+    report_path = unquote(parsed.path)
+    if not report_path.startswith(prefix):
+        raise NotFoundError("报告不存在")
+    relative = report_path[len(prefix):]
+    if not relative or any(part in {"", ".", ".."} for part in relative.split("/")):
+        raise NotFoundError("报告不存在")
+    root = Path(HTML_ROOT).resolve()
+    target = (root / relative).resolve()
+    if not target.is_relative_to(root) or not target.is_file() or target.suffix.lower() not in {".html", ".htm"}:
+        raise NotFoundError("报告不存在")
+    if target.stat().st_size > MAX_REPORT_HTML_BYTES:
+        raise NotFoundError("报告文件超过在线预览上限")
+    html = target.read_text(encoding="utf-8", errors="replace")
+    html = inline_legacy_screenshot_urls(
+        html, settings.UPLOAD_DIR, settings.UPLOAD_PUBLIC_PREFIX
+    )
+    return Response(
+        content=html,
+        media_type="text/html",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 class RunRequest(BaseModel):
@@ -48,8 +124,7 @@ class RunRequest(BaseModel):
 
 
 def record_filters(
-    # **必须 `Annotated`**（§1.12d 立的规矩，§1.12g 真踩到）：`= Query(...)` 的默认值是
-    # `Query` 对象，直接调端点函数时到运行时才炸、报错看不出根因。
+    # 必须 Annotated：`= Query(...)` 的默认值是 Query 对象，直接调端点函数会到运行时才炸、看不出根因
     status: Annotated[str | None, Query(
         description="pending / queued / running / passed / failed / error"
     )] = None,
@@ -98,8 +173,7 @@ def _build_records_stmt(f: dict):
     if f["triggered_by"] is not None:
         stmt = stmt.where(ExecutionRecord.triggered_by == f["triggered_by"])
     if f["name"] is not None:
-        # autoescape：记录名里的 `_` 在 LIKE 里是通配符，不转义的话
-        # `登录_用例` 会把 `登录X用例` 一起捞出来。
+        # autoescape：记录名里的 _ 在 LIKE 里是通配符，不转义会把"登录X用例"一起捞出来
         stmt = stmt.where(ExecutionRecord.name.contains(f["name"], autoescape=True))
     if f["start"] is not None:
         stmt = stmt.where(ExecutionRecord.created_at >= f["start"])
@@ -108,10 +182,17 @@ def _build_records_stmt(f: dict):
     return stmt
 
 
-#: CSV 表头（§1.12h）。**与 `ExecRecordOut` 的字段一一对应**，顺序也照它。
+#: CSV 表头。与 ExecRecordOut 的字段一一对应，顺序也照它。
 RECORDS_CSV_HEADER = [
     "id", "名称", "目标类型", "状态", "总数", "通过", "失败", "跳过",
     "耗时ms", "触发方式", "重试次数", "报告HTML", "报告形态", "创建时间",
+]
+
+#: JSON 导出的键（与 _record_csv_row 的列同序等长；中文表头不能当机读键）
+RECORDS_JSON_KEYS = [
+    "id", "name", "target_type", "status", "total", "passed", "failed", "skipped",
+    "duration_ms", "triggered_by", "attempts", "report_html", "report_html_kind",
+    "created_at",
 ]
 
 
@@ -130,35 +211,12 @@ async def list_records(
     _: User = Depends(require_permission("exec:view")),
     db: AsyncSession = Depends(get_db),
 ):
-    """执行记录列表（分页 + 过滤，§1.12d / §1.12g）。
+    """执行记录列表（分页 + 过滤）。
 
-    ## 为什么必须分页
-
-    `execution_records` 只增不减（§1.3 起它还是异步执行的持久化队列）。
-    原先这里是 ``limit: int = 50`` —— **无上限、无 `total`、参数名还是 `limit`**，
-    于是调用方无从知道"我看到的是不是全部"：`scripts/_clean_gate_records.py`
-    按 200 条找门禁造数、只拿到 50 条，却打印"复查：还剩 0 条"并以退出码 0 结束。
-    参数名不认识时 FastAPI 不报错，**静默忽略** —— 这正是本仓最忌讳的那种静默。
-
-    现在统一到 `core/pagination`：请求 `page` / `page_size`，响应带 `total` / `pages`，
-    "是不是还有下一页"由后端算好的 `pages` 说了算。
-
-    ## 为什么过滤要带取值域校验（§1.12g）
-
-    分页解决了"看不到全部"，但"找某条特定记录"仍要靠翻页（§24.5 记的缺口）。
-    补过滤时**不能**只加参数不校验：`?status=don` 会拼出 `WHERE status = 'don'`
-    **静默返回空列表**，用户以为"这段时间没跑过"。所以 `status` / `target_type` /
-    `triggered_by` 三个**封闭集合**一律走 `check_vocabulary`（域外 400 并列出合法值），
-    取值域唯一来源是 `core/exec_vocab.py`。
-    `name` 是开放集合（子串匹配），不校验 —— 拼错只会查不到，且用户可以自己看出来。
-
-    过滤值里的空串一律按"没传"处理，**归一排在取值域校验之前**
-    （否则 `?status=` 会被当成非法值拒掉）。
-
-    ## 排序与 tiebreaker
-
-    `id DESC`。这张表**不需要** `created_at` 那个 tiebreaker：主键单调递增，
-    本身就是全序（与审计表不同 —— 那边同一秒多行，不补 `id` 会翻页重复/漏行）。
+    统一走 core/pagination：请求 page/page_size，响应带 total/pages。
+    status/target_type/triggered_by 三个封闭集合走 check_vocabulary（域外 400），取值域唯一来源 core/exec_vocab.py；
+    name 为开放子串匹配不校验。空串按"没传"处理，归一排在取值域校验之前。
+    排序 id DESC：主键单调递增即全序，无需 created_at tiebreaker。
     """
     stmt = _build_records_stmt(f).order_by(ExecutionRecord.id.desc())
     rows, total = await paginate(db, stmt, params)
@@ -189,11 +247,13 @@ async def list_records(
 
 @router.get("/records/export")
 async def export_records(
+    request: Request,
     f: dict = Depends(record_filters),
+    format: Annotated[str, Query(description="导出格式：csv（默认）/ json")] = "csv",
     _: User = Depends(require_permission("exec:view")),
     db: AsyncSession = Depends(get_db),
 ):
-    """把**当前筛选下的全部**执行记录导出成 CSV（§1.12h）。
+    """把**当前筛选下的全部**执行记录导出成 CSV 或 JSON（`?format=`，§1.12h）。
 
     > **这条路由必须声明在 `/records/{record_id}` 之前**：FastAPI 按声明顺序匹配，
     > 反过来的话 `/records/export` 会被动态段吃掉（`export` 转不成 int → 422），
@@ -204,13 +264,29 @@ async def export_records(
     **不分页**（要全部匹配行）、**有上限且超限响亮报错**（绝不静默截断）、
     **权限点与列表相同**（`exec:view`）。
     """
+    fmt = blank_to_none(format) or "csv"
+    check_vocabulary("format", fmt, EXPORT_FORMATS)
     stmt = _build_records_stmt(f)
     total = await db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    # 敏感的读：显式标注强制留痕（GET 默认不记）。标在 ensure_exportable 之前，超限被 400 拒的尝试同样留痕
+    mark_audit(
+        request,
+        action="execution.export",
+        target_type="execution_record",
+        summary=f"导出执行记录 {total} 条",
+        detail={"rows": total, "filters": f, "format": fmt},
+    )
     ensure_exportable(total, what="执行记录")
 
     rows = (
         await db.execute(stmt.order_by(ExecutionRecord.id.desc()))
     ).scalars().all()
+    if fmt == "json":
+        return json_response(
+            stamped_filename("exec-records", ext="json"),
+            RECORDS_JSON_KEYS,
+            (_record_csv_row(r) for r in rows),
+        )
     return csv_response(
         stamped_filename("exec-records"), RECORDS_CSV_HEADER,
         (_record_csv_row(r) for r in rows),
@@ -233,8 +309,7 @@ async def get_record_detail(
             detail = json.loads(r.logs)
         except Exception:  # noqa: BLE001
             detail = []
-    # 计划期提示（参数化展开、夹具装载）。存的是 JSON 数组文本；老记录该列为空，
-    # 回空数组即可——前端那块提示区本身就是"有才渲染"。
+    # 计划期提示（参数化展开、夹具装载），JSON 数组文本；老记录该列为空时回空数组即可
     notes: list = []
     if r.notes:
         try:
@@ -257,9 +332,7 @@ async def get_record_detail(
             "report_html": r.report_html,
             "report_html_kind": r.report_html_kind,
             "notes": notes,
-            # 队列信息（§1.3）。error 必须给出来：基础设施失败（建计划就炸了）时
-            # finalize 根本没跑，notes 是空的——详情页只靠 notes 会显示成"什么都没有"，
-            # 而真正的原因（进程重启/连库失败）只在 error 里。
+            # 队列信息。error 必须给：基础设施失败时 finalize 没跑、notes 为空，真正原因（进程重启/连库失败）只在 error 里
             "attempts": r.attempts or 0,
             "workers": r.workers or 1,
             "error": r.error,
@@ -294,8 +367,7 @@ async def run_tests(
         name=payload.name or f"执行 {len(plan.items)} 个用例",
         triggered_by="manual",
         workers=payload.workers,
-        # 站内通知的归属人：手动执行只通知点"执行"的这个人。
-        # execution_records 表不记触发人，所以只能在这里顺参数传。
+        # 站内通知归属人：手动执行只通知点"执行"的人。execution_records 不记触发人，只能在这里顺参数传
         user_id=current.id,
     )
 
@@ -330,8 +402,7 @@ async def run_tests_async(
         "suite_id": payload.suite_id,
         "env_id": payload.env_id,
     }
-    # 先按请求会话建一次计划：参数不合法（用例不存在/套件为空）要当场 4xx 报出来，
-    # 而不是回一个 record_id 让用户去日志面板里等一个必然失败的结果。
+    # 先按请求会话建一次计划：参数不合法（用例不存在/套件为空）当场 4xx，而不是回 record_id 让用户等一个必然失败的结果
     plan = await build_plan(db, **plan_args)
     name = payload.name or f"执行 {len(plan.items)} 个用例"
     record = await create_record(db, plan, name=name, triggered_by="manual", status="queued")
@@ -351,8 +422,7 @@ async def run_tests_async(
     )
 
     if not exec_queue.queue_enabled():
-        # 队列关掉时的退路：任务已经落库（status=queued），但没有消费循环去领它，
-        # 只能就地起后台任务，否则这条记录会永远停在 queued（前端 SSE 一直等）。
+        # 队列关掉时的退路：任务已落库（queued）但无消费循环去领，就地起后台任务，否则永远停在 queued
         asyncio.create_task(exec_queue.run_detached(record.id))
 
     return {
@@ -457,8 +527,7 @@ async def delete_record(
     # 附属物必须在删行**之前**清：logs 里才有截图路径，行删了就无从查起。
     purged = await purge_record_side_effects(db, r)
     await db.delete(r)
-    # 报告是记录的附属产物，记录没了就别把目录留成孤儿（reports_output 不进 git，但本机会
-    # 越攒越多，且 record id 在 SQLite 里会复用，留着还会串到新记录上）。两支报告目录都要清：
+    # 报告是记录的附属产物，记录没了别把目录留成孤儿（本机越攒越多，且 SQLite 复用 record id 会串到新记录）。两支报告目录都要清：
     purge_html_report(record_id)    # html/record-N 整棵（含 report.html / native.html）
     purge_allure_report(record_id)  # allure/record-N 整棵（含 pytest-results）——补上历史只清 HTML 的缺口
     return {"code": 200, "message": "已删除", "data": {"id": record_id, "purged": purged}}

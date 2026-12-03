@@ -16,6 +16,9 @@ from __future__ import annotations
 import asyncio
 import functools
 import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -49,6 +52,68 @@ def _chromium_ready() -> bool:
         return True
     except Exception:  # noqa: BLE001
         return False
+
+
+@pytest.fixture
+def slow_page():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/slow.js":
+                time.sleep(0.35)
+                body, kind = b"", "application/javascript"
+            else:
+                body = b'<html><head><script src="/slow.js"></script></head><body><div id="ready">OK</div></body></html>'
+                kind = "text/html"
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except BrokenPipeError:
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/"
+    finally:
+        server.shutdown()
+        worker.join()
+        server.server_close()
+
+
+@pytest.mark.parametrize("entry", ["start", "goto", "reload"])
+def test_slow_page_does_not_inherit_short_action_timeout(slow_page, entry):
+    if not _chromium_ready():
+        pytest.skip("未下载 chromium 内核")
+    steps = [{"name": "ready", "action": "expect_visible", "selector_type": "css",
+              "selector": "#ready", "timeout_ms": 1000}]
+    if entry == "goto":
+        steps.insert(0, {"name": "open", "action": "goto", "value": slow_page})
+    if entry == "reload":
+        steps.insert(0, {"name": "reload", "action": "reload"})
+    case = {"id": 1, "name": "slow navigation", "case_type": "ui",
+            "url": slow_page if entry != "goto" else "", "ui_steps": steps}
+
+    result = run_ui_case(case, {}, timeout_ms=150)
+
+    assert result.status == "passed", [(step.name, step.error) for step in result.steps]
+
+
+def test_explicit_navigation_step_timeout_still_applies(slow_page):
+    if not _chromium_ready():
+        pytest.skip("未下载 chromium 内核")
+    case = {"id": 1, "name": "short navigation", "case_type": "ui", "url": "",
+            "ui_steps": [{"name": "open", "action": "goto", "value": slow_page, "timeout_ms": 150}]}
+    result = run_ui_case(case, {}, variables={"AI_LOGIN_PASSWORD": "test-secret"})
+
+    assert result.status == "failed"
+    assert "Timeout" in (result.steps[0].error or "")
 
 
 @pytest.fixture
@@ -162,7 +227,8 @@ def test_failed_step_auto_captures_screenshot(selector_policy, monkeypatch, tmp_
     monkeypatch.setattr(
         ui_runner,
         "settings",
-        SimpleNamespace(UPLOAD_DIR=str(tmp_path), UPLOAD_PUBLIC_PREFIX="/uploads"),
+        SimpleNamespace(UPLOAD_DIR=str(tmp_path),
+        UPLOAD_UI_SCREENSHOTS_SUBDIR="ui-screenshots", UPLOAD_PUBLIC_PREFIX="/uploads"),
     )
     case = {
         "id": 3,
@@ -186,7 +252,7 @@ def test_failed_step_auto_captures_screenshot(selector_policy, monkeypatch, tmp_
     assert shots[0]["name"].endswith("-failure.png")
     saved = Path(shots[0]["path"])
     assert saved.is_absolute() and saved.stat().st_size > 0
-    assert shots[0]["url"] == f"/uploads/ui-screenshots/{shots[0]['name']}"
+    assert shots[0]["url"] == f"/execution/screenshots/{shots[0]['name']}"
     # 截图成功时不许往失败原因里掺东西（原因首行永远是真正的失败原因）
     assert "截图" not in failed.error
     # 没截到的那条路径也不许静默：只在真失败时才追加说明
@@ -205,7 +271,8 @@ def test_capture_screenshot_does_not_inherit_step_timeout(monkeypatch, tmp_path)
     monkeypatch.setattr(
         ui_runner,
         "settings",
-        SimpleNamespace(UPLOAD_DIR=str(tmp_path), UPLOAD_PUBLIC_PREFIX="/uploads"),
+        SimpleNamespace(UPLOAD_DIR=str(tmp_path),
+        UPLOAD_UI_SCREENSHOTS_SUBDIR="ui-screenshots", UPLOAD_PUBLIC_PREFIX="/uploads"),
     )
     art = ui_runner._capture_screenshot(_ShotPage(), "登录 冒烟/回归", 7, 3, tag="failure")
 
@@ -217,11 +284,127 @@ def test_capture_screenshot_does_not_inherit_step_timeout(monkeypatch, tmp_path)
     assert Path(art["path"]).is_absolute()
 
 
+def test_masked_screenshot_hides_and_restores_sensitive_fields(monkeypatch, tmp_path):
+    class Locator:
+        def __init__(self, state):
+            self.state = state
+
+        def evaluate_all(self, expression, arg=None):
+            if "els => els.map" in expression:
+                return [dict(self.state)]
+            if "els => els.forEach" in expression:
+                self.state["value"] = "********"
+                self.state["cssText"] = "-webkit-text-security: disc !important;"
+                return None
+            self.state.update(arg[0])
+
+    class Page:
+        def __init__(self):
+            self.fields = {"#username": {"value": "private-user", "text": "", "cssText": "", "isInput": True},
+                           "input[type='password']": {"value": "private-password", "text": "", "cssText": "", "isInput": True}}
+            self.screenshot_values = None
+
+        def locator(self, selector):
+            return Locator(self.fields[selector]) if selector in self.fields else Locator({})
+
+        def screenshot(self, **kwargs):
+            self.screenshot_values = [self.fields["#username"]["value"], self.fields["input[type='password']"]["value"]]
+            Path(kwargs["path"]).write_bytes(b"png")
+
+    monkeypatch.setattr(ui_runner, "settings", SimpleNamespace(UPLOAD_DIR=str(tmp_path),
+        UPLOAD_UI_SCREENSHOTS_SUBDIR="ui-screenshots", UPLOAD_PUBLIC_PREFIX="/uploads"))
+    page = Page()
+    ui_runner._capture_masked_screenshot(page, "login", 9, 1, tag="step", sensitive_locators=["#username"])
+    assert page.screenshot_values == ["********", "********"]
+    assert page.fields["#username"]["value"] == "private-user"
+    assert page.fields["input[type='password']"]["value"] == "private-password"
+
+
 # ==================== 2. 失败文案 ====================
 def test_exc_text_keeps_type_when_message_is_empty():
     """NotImplementedError 的 str() 是空串 —— 直接写进结果就是「失败，原因空白」。"""
     assert _exc_text(NotImplementedError()) == "NotImplementedError（无异常信息）"
     assert _exc_text(RuntimeError("boom")) == "boom"
+
+
+def test_navigation_error_redacts_login_secrets(monkeypatch):
+    from contextlib import contextmanager
+
+    secret = "synthetic-ui-password"
+
+    class Page:
+        def set_default_timeout(self, _timeout): pass
+        def on(self, *_args): pass
+        def goto(self, _url, **_kwargs): raise RuntimeError(f"navigation failed for {secret}")
+
+    class Browser:
+        def new_page(self): return Page()
+        def close(self): pass
+
+    class Chromium:
+        def launch(self, **_kwargs): return Browser()
+
+    class Driver:
+        chromium = Chromium()
+
+    @contextmanager
+    def driver():
+        yield Driver()
+
+    monkeypatch.setattr(ui_runner, "playwright_available", lambda: True)
+    monkeypatch.setattr(ui_runner, "_playwright_driver", driver)
+    result = run_ui_case(
+        {"id": 8, "name": "redacted navigation", "url": "https://example.test/", "ui_steps": []},
+        {}, variables={"AI_LOGIN_PASSWORD": secret},
+    )
+
+    error = result.steps[0].error
+    assert error.startswith("导航失败: navigation failed for ")
+    assert "[已隐藏]" in error
+    assert secret not in error
+
+
+def test_relative_start_url_error_redacts_login_secrets(monkeypatch):
+    secret = "synthetic-start-page-secret"
+    monkeypatch.setattr(ui_runner, "playwright_available", lambda: True)
+    result = run_ui_case(
+        {"id": 10, "name": "redacted start URL", "url": secret, "ui_steps": []},
+        {}, variables={"AI_LOGIN_PASSWORD": secret},
+    )
+
+    error = result.steps[0].error
+    assert "相对路径" in error
+    assert "base_url" in error
+    assert "[已隐藏]" in error
+    assert secret not in error
+
+
+def test_browser_launch_error_redacts_login_secrets(monkeypatch):
+    from contextlib import contextmanager
+
+    secret = "synthetic-browser-secret"
+
+    class Chromium:
+        def launch(self, **_kwargs): raise RuntimeError(f"browser launch failed with {secret}")
+
+    class Driver:
+        chromium = Chromium()
+
+    @contextmanager
+    def driver():
+        yield Driver()
+
+    monkeypatch.setattr(ui_runner, "playwright_available", lambda: True)
+    monkeypatch.setattr(ui_runner, "_playwright_driver", driver)
+    result = run_ui_case(
+        {"id": 9, "name": "redacted launch", "url": "https://example.test/", "ui_steps": []},
+        {}, variables={"AI_LOGIN_PASSWORD": secret},
+    )
+
+    error = result.steps[0].error
+    assert error.startswith("browser launch failed with ")
+    assert "[已隐藏]" in error
+    assert secret not in error
 
 
 def test_launch_error_text_explains_event_loop_and_install():
@@ -414,3 +597,22 @@ def test_recorded_artifacts_survive_the_temp_directory(tmp_path):
 def test_collecting_artifacts_never_raises():
     """截图丢了不该把「脚本失败」改判成「执行器出错」——真因得留在原位。"""
     assert ui_runner._collect_recorded_artifacts(Path("这个目录不存在"), "c", 1) == []
+
+def _effective_routes(router):
+    from types import SimpleNamespace
+    router = getattr(router, "router", router)
+    result = []
+    for route in router.routes:
+        if hasattr(route, "effective_route_contexts"):
+            result.extend(
+                SimpleNamespace(
+                    path=context.path_format,
+                    methods=context.methods,
+                    dependant=context.dependant,
+                    original_route=context.original_route,
+                )
+                for context in route.effective_route_contexts()
+            )
+        else:
+            result.append(route)
+    return result

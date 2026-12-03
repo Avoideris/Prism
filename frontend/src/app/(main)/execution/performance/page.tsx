@@ -1,12 +1,16 @@
 "use client";
 
+import { useBulkSelection, BulkToolbar, BulkCheckbox } from "@/components/ui/BulkActions";
+
 import { useState, useEffect, useRef } from "react";
 import { mutate } from "swr";
-import { Download, ListTree } from "lucide-react";
+import { fetcher } from "@/lib/swr";
+import { Download, ListTree, TriangleAlert } from "lucide-react";
 import { RequestHistoryPanel } from "@/components/perf/RequestHistoryPanel";
 import { ResultCompareCard } from "@/components/perf/ResultCompareCard";
 import { GroupFormModal } from "@/components/perf/GroupFormModal";
 import { PlanFormModal, type PlanFormValue } from "@/components/perf/PlanFormModal";
+import { NoProjectGuide } from "@/components/project/NoProjectGuide";
 import {
   Plus,
   Trash2,
@@ -31,6 +35,7 @@ import {
   EmptyState,
   Slider,
   Segmented,
+  Switch,
 } from "@/components/ui";
 import {
   useProjects,
@@ -63,7 +68,7 @@ import {
   type PerfTick,
 } from "@/lib/hooks";
 import { formatDateTime } from "@/lib/utils";
-import { apiErrorMessage } from "@/lib/api";
+import { error as toastError, apiError } from "@/lib/toast";
 import { PerfTimelineChart, toLiveRows } from "./charts";
 
 export default function PerformancePage() {
@@ -75,8 +80,8 @@ export default function PerformancePage() {
   // 以 id 持有选中态，详情始终读列表最新数据（改采集端点后无需手动同步副本）
   const [activePlanId, setActivePlanId] = useState<number | null>(null);
   const activePlan: PerfPlanItem | null = plans?.find((p) => p.id === activePlanId) ?? null;
-  const { data: groups } = usePerfGroups(activePlan?.id ?? null);
-  const { data: results } = usePerfResults(activePlan?.id ?? null);
+  const { data: groups, isLoading: groupsLoading } = usePerfGroups(activePlan?.id ?? null);
+  const { data: results, isLoading: resultsLoading, error: resultsError } = usePerfResults(activePlan?.id ?? null);
   const { data: apis } = useApis(activeProject);
   const { data: envs } = useEnvironments(activeProject);
   const { data: datasets } = useParamDatasets(activeProject);
@@ -92,12 +97,38 @@ export default function PerformancePage() {
   // 在跑的压测：后端立案即返回 result_id，压测活在后台任务里（页面刷新/切走都不中断）
   const [running, setRunning] = useState<{ resultId: number; groupId: number } | null>(null);
   const [reporting, setReporting] = useState<number | null>(null);
+  const planBulk = useBulkSelection<PerfPlanItem>(activeProject && !isLoading ? plans ?? [] : [], `execution-perf-plans:${activeProject}`);
+  const groupBulk = useBulkSelection<PerfGroupItem>(activePlan && !groupsLoading ? groups ?? [] : [], `execution-perf-groups:${activeProject}:${activePlan?.id}`);
+  const visibleResults = activePlan && !resultsLoading ? (results ?? []).slice(0, 8) : [];
+  const resultBulk = useBulkSelection<PerfResultItem>(visibleResults, `execution-perf-results:${activeProject}:${activePlan?.id}`);
+  const groupIdle = (row: PerfGroupItem) => !resultsLoading && !resultsError && results !== undefined && running?.groupId !== row.id && !results.some((r) => r.group_id === row.id && r.status === "running");
+  // Delete endpoints do not enforce active-run protection: read fresh, never assume
+  // that a non-active plan or an unresolved SWR result list is safe to purge.
+  async function assertPerfIdle(planId: number, groupId?: number): Promise<void> {
+    const fresh = await fetcher<unknown>(`/perf/plans/${planId}/results`);
+    if (!Array.isArray(fresh)) throw new Error("无法确认压测运行状态，已取消删除");
+    for (const result of fresh) {
+      if (!result || typeof result !== "object" || typeof result.id !== "number" ||
+          result.plan_id !== planId || typeof result.status !== "string" ||
+          !(result.group_id === null || typeof result.group_id === "number")) {
+        throw new Error("压测运行状态响应异常，已取消删除");
+      }
+      if ((groupId === undefined || result.group_id === groupId) &&
+          !["done", "failed", "stopped"].includes(result.status)) {
+        throw new Error(`计划 #${planId}${groupId === undefined ? "" : ` / 线程组 #${groupId}`} 存在运行中或状态未明的压测，已取消删除`);
+      }
+    }
+  }
   // 默认选第一个环境：默认「不指定环境」时没有 base_url，接口的相对路径拼不出完整地址。
   const [envId, setEnvId] = useDefaultEnv(activeProject, envs);
   const [liveTicks, setLiveTicks] = useState<PerfTick[]>([]);
   const [liveCpu, setLiveCpu] = useState<{ sec: number; cpu: number }[]>([]);
   const [liveMetrics, setLiveMetrics] = useState<PerfMetrics | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
+  // 机群参数（只对 PERF_ENGINE=prism-agent 生效，传统引擎会忽略）：期望台数留空=不校验，
+  // 后端就不做台数等值检查；「机器数不足也照跑」= 降级开跑，metrics.worker_short=true 且 engine_note 会说明。
+  const [expectedAgents, setExpectedAgents] = useState("");
+  const [allowShort, setAllowShort] = useState(false);
   // 实时流句柄与重入守卫：流断开时靠 results 里 status=running 的行重新挂流（后端帧重放自愈）
   const streamRef = useRef<AbortController | null>(null);
   const resumedRef = useRef<number | null>(null);
@@ -216,12 +247,23 @@ export default function PerformancePage() {
     setLiveTicks([]);
     setLiveCpu([]);
     retriesRef.current = 0;
+    // 期望台数：留空=不校验。填了就必须是 ≥1 的整数 —— 后端对 <1 直接 400，
+    // 与其把「填了但填错」丢给接口报错，这里先挡下来。
+    const expectedRaw = expectedAgents.trim();
+    const expected = expectedRaw === "" ? null : Number(expectedRaw);
+    if (expected !== null && (!Number.isInteger(expected) || expected < 1)) {
+      toastError("期望施压机数需为 ≥1 的整数，不校验就留空");
+      return;
+    }
     try {
-      const res = await runPerf(group.id, envId ?? undefined);
+      const res = await runPerf(group.id, envId ?? undefined, {
+        expected_agents: expected,
+        allow_short: allowShort ? true : undefined,
+      });
       setRunning({ resultId: res.result_id, groupId: res.group_id });
       subscribeRun(res.result_id);
     } catch (e) {
-      alert("压测启动失败：" + apiErrorMessage(e));
+      apiError(e, "压测启动失败");
     }
   }
 
@@ -231,7 +273,7 @@ export default function PerformancePage() {
       await stopPerfRun(running.resultId);
       // 不在这里收线：等引擎真正收工的 stopped 终帧回来（带部分 metrics）再 finish
     } catch (e) {
-      alert("停止失败：" + apiErrorMessage(e));
+      apiError(e, "停止失败");
     }
   }
 
@@ -251,7 +293,7 @@ export default function PerformancePage() {
 
   async function handleCreatePlan(value: PlanFormValue) {
     if (!activeProject) {
-      alert("请先选择一个项目");
+      toastError("请先选择一个项目");
       return;
     }
     await createPerfPlan({
@@ -276,7 +318,7 @@ export default function PerformancePage() {
     try {
       await updatePerfPlanMetricsUrl(activePlan.id, metricsDraft.trim() || null);
     } catch (e) {
-      alert("保存失败：" + apiErrorMessage(e));
+      apiError(e, "保存失败");
     } finally {
       setMetricsSaving(false);
     }
@@ -359,7 +401,7 @@ export default function PerformancePage() {
     if (!activePlan) return;
     const rpsNum = groupForm.rps.trim() ? Math.max(1, Number(groupForm.rps) || 0) : null;
     if (groupForm.rps.trim() && (!rpsNum || rpsNum < 1)) {
-      alert("目标 RPS 必须是 ≥1 的整数，或留空不限速");
+      toastError("目标 RPS 必须是 ≥1 的整数，或留空不限速");
       return;
     }
     const numOrNull = (v: string) => (v.trim() === "" ? null : Number(v) || null);
@@ -400,7 +442,7 @@ export default function PerformancePage() {
       const { report_url } = await generatePerfReport(resultId);
       window.open(report_url, "_blank", "noopener");
     } catch (e) {
-      alert("生成报告失败：" + apiErrorMessage(e));
+      apiError(e, "生成报告失败");
     } finally {
       setReporting(null);
     }
@@ -483,7 +525,7 @@ export default function PerformancePage() {
       }
       setConfirmDelete(null);
     } catch (e) {
-      alert("删除失败：" + apiErrorMessage(e));
+      apiError(e, "删除失败");
     }
   }
 
@@ -501,6 +543,7 @@ export default function PerformancePage() {
         actions={
           <div className="flex items-center gap-2.5">
             <Select
+              aria-label="选择项目"
               value={activeProject ?? ""}
               onChange={(e) => {
                 setProjectId(Number(e.target.value));
@@ -521,6 +564,10 @@ export default function PerformancePage() {
         }
       />
 
+      {projects && projects.length === 0 ? (
+        <NoProjectGuide feature="性能测试" />
+      ) : (
+      <>
       {/* 实时进度 —— 压测在后台跑（切走页面不中断），这里吃 SSE 的逐秒 tick */}
       {running && (
         <div className="border-y border-border py-8">
@@ -634,8 +681,91 @@ export default function PerformancePage() {
             )}
             {liveMetrics.engine_note && <span className="text-warning">{liveMetrics.engine_note}</span>}
           </div>
+          {/* 施压机明细 / 失联：agents[] 只含交回终帧的机器，agents_lost[] 是没交回的，
+              两者互补且不重叠 —— 所以这里不按 status 再判一遍谁掉线。 */}
+          {(liveMetrics.partial || (liveMetrics.agents_lost?.length ?? 0) > 0) && (
+            <div className="mb-5 flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/5 px-4 py-3 text-small">
+              <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+              <div className="min-w-0 flex-1">
+                <div className="font-medium text-foreground">
+                  {liveMetrics.partial ? "本次数据不完整（partial）" : "有施压机没交回终帧"}
+                </div>
+                {(liveMetrics.agents_lost?.length ?? 0) > 0 && (
+                  <div className="mt-1 text-muted-foreground">
+                    未交回终帧：
+                    {liveMetrics.agents_lost!
+                      .map((l) => `${l.name || `#${l.agent_id}`}（${l.reason}）`)
+                      .join("、")}
+                  </div>
+                )}
+                {liveMetrics.worker_short && (
+                  <div className="mt-1 text-warning">机器数低于期望值，已按降级开跑</div>
+                )}
+              </div>
+            </div>
+          )}
+          {(liveMetrics.agents?.length ?? 0) > 0 && (
+            <div className="pb-5">
+              <div className="mb-2 text-caption font-medium uppercase tracking-wide text-muted-foreground">
+                施压机明细（{liveMetrics.agents!.length} 台交回终帧）
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-small">
+                  <thead>
+                    <tr className="border-b border-border text-left text-caption text-muted-foreground">
+                      <th className="py-1.5 pr-4 font-normal">机器</th>
+                      <th className="py-1.5 pr-4 font-normal">地址</th>
+                      <th className="py-1.5 pr-4 text-right font-normal">并发</th>
+                      <th className="py-1.5 pr-4 text-right font-normal">请求</th>
+                      <th className="py-1.5 pr-4 text-right font-normal">错误</th>
+                      <th className="py-1.5 pr-4 text-right font-normal">错误率</th>
+                      <th className="py-1.5 pr-4 text-right font-normal">平均</th>
+                      <th className="py-1.5 pr-4 text-right font-normal">P95</th>
+                      <th className="py-1.5 text-right font-normal">耗时</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {liveMetrics.agents!.map((a) => (
+                      <tr key={a.agent_id} className="border-b border-border last:border-0">
+                        <td className="py-1.5 pr-4 text-foreground">{a.name || `#${a.agent_id}`}</td>
+                        <td className="py-1.5 pr-4 font-mono text-muted-foreground">{a.host || "—"}</td>
+                        <td className="py-1.5 pr-4 text-right tnum">{fmt(a.concurrency)}</td>
+                        <td className="py-1.5 pr-4 text-right tnum">{fmt(a.total)}</td>
+                        <td
+                          className={
+                            "py-1.5 pr-4 text-right tnum " +
+                            (a.errors > 0 ? "text-destructive" : "text-muted-foreground")
+                          }
+                        >
+                          {fmt(a.errors)}
+                        </td>
+                        <td className="py-1.5 pr-4 text-right tnum">{fmt(a.error_rate, D)}%</td>
+                        <td className="py-1.5 pr-4 text-right tnum">{fmt(a.avg_rt_ms, D)}ms</td>
+                        <td className="py-1.5 pr-4 text-right tnum">{fmt(a.p95_ms, D)}ms</td>
+                        <td className="py-1.5 text-right tnum text-muted-foreground">
+                          {fmt(a.elapsed_sec, 1)}s
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </div>
       )}
+
+      <BulkToolbar selection={planBulk} actions={[{
+        label: "批量删除计划", danger: true,
+        confirm: async (rows) => {
+          await Promise.all(rows.map((row) => assertPerfIdle(row.id)));
+          return `已检查所选 ${rows.length} 个计划的运行状态。确定永久删除计划及其线程组、全部结果与报告？删除前会再次检查，运行中或状态读取失败时停止删除，操作无法撤销。`;
+        },
+        run: async (row) => {
+          await assertPerfIdle(row.id);
+          await deletePerfPlan(row.id);
+        },
+      }]} />
 
       {isLoading ? (
         <Card className="p-10 text-center text-small text-muted-foreground">加载中…</Card>
@@ -663,6 +793,9 @@ export default function PerformancePage() {
                     : "text-muted-foreground hover:bg-muted/60 hover:text-foreground")
                 }
               >
+                <span onClick={(event) => event.stopPropagation()}>
+                  <BulkCheckbox checked={planBulk.selected.has(p.id)} onChange={() => planBulk.toggle(p.id)} label={"选择计划" + p.name} disabled={planBulk.busy} />
+                </span>
                 <Gauge className="h-4 w-4 shrink-0" />
                 <div className="min-w-0 flex-1">
                   <div className="truncate font-medium">{p.name}</div>
@@ -738,6 +871,55 @@ export default function PerformancePage() {
                     </Button>
                   </div>
 
+                  {/* 施压机台数 / 降级：只对机群引擎（PERF_ENGINE=prism-agent）生效。
+                      留空 = 不校验台数；勾上降级 = 机器不够也开跑，结果会标 worker_short。 */}
+                  <div className="mb-5 flex flex-col gap-3 border-t border-border pt-4 sm:flex-row sm:items-center">
+                    <label className="shrink-0 text-small text-muted-foreground">期望施压机数</label>
+                    <Input
+                      type="number"
+                      min={1}
+                      className="w-32"
+                      value={expectedAgents}
+                      onChange={(e) => setExpectedAgents(e.target.value)}
+                      placeholder="留空不校验"
+                    />
+                    <div className="flex items-center gap-2">
+                      <Switch
+                        checked={allowShort}
+                        onChange={setAllowShort}
+                        label="机器数不足时降级开跑"
+                      />
+                      <span className="text-small text-muted-foreground">机器数不足也照跑</span>
+                    </div>
+                  </div>
+
+                  <BulkToolbar selection={groupBulk} actions={[
+                    { label: "批量删除报告", danger: true, eligible: groupIdle,
+                      confirm: async (rows) => {
+                        if (!activePlan) throw new Error("请选择计划");
+                        await Promise.all(rows.map((row) => assertPerfIdle(activePlan.id, row.id)));
+                        return `确定删除所选 ${rows.length} 个线程组的全部 HTML 报告文件？保留线程组和结果数据，可重新生成报告；运行中或状态未知时停止操作。`;
+                      },
+                      run: async (row) => {
+                        if (!activePlan) throw new Error("请选择计划");
+                        await assertPerfIdle(activePlan.id, row.id);
+                        await deletePerfGroup(activePlan.id, row.id, "report");
+                      } },
+                    { label: "批量彻底删除", danger: true, eligible: groupIdle,
+                      confirm: async (rows) => {
+                        if (!activePlan) throw new Error("请选择计划");
+                        await Promise.all(rows.map((row) => assertPerfIdle(activePlan.id, row.id)));
+                        return `确定彻底删除所选 ${rows.length} 个线程组及其全部结果、请求历史和报告文件？删除前会再次检查运行状态，运行中或状态未知时停止操作，删除无法恢复。`;
+                      },
+                      run: async (row) => {
+                        if (!activePlan) throw new Error("请选择计划");
+                        await assertPerfIdle(activePlan.id, row.id);
+                        await deletePerfGroup(activePlan.id, row.id, "all");
+                        const removed = new Set((results ?? []).filter((r) => r.group_id === row.id).map((r) => r.id));
+                        setCompareIds((prev) => prev.filter((id) => !removed.has(id)));
+                        setReqHistory((prev) => prev && removed.has(prev.id) ? null : prev);
+                      } },
+                  ]} />
                   {!groups || groups.length === 0 ? (
                     <div className="rounded-lg border border-dashed border-border py-10 text-center text-small text-muted-foreground">
                       暂无线程组，点击「新增线程组」配置压测参数
@@ -749,6 +931,7 @@ export default function PerformancePage() {
                           key={g.id}
                           className="flex flex-col gap-3 rounded-lg border border-border px-4 py-3 sm:flex-row sm:items-center"
                         >
+                          <BulkCheckbox checked={groupBulk.selected.has(g.id)} onChange={() => groupBulk.toggle(g.id)} label={"选择线程组" + g.name} disabled={groupBulk.busy} />
                           <Activity className="h-4 w-4 text-muted-foreground" />
                           <div className="flex-1">
                             <div className="text-body font-medium text-foreground">{g.name}</div>
@@ -821,6 +1004,18 @@ export default function PerformancePage() {
                     勾选两条结果可在上方对比
                   </span>
                 </h4>
+                <BulkToolbar selection={resultBulk} actions={[
+                  { label: "批量删除报告", danger: true, eligible: (row) => row.status !== "running" && row.id !== running?.resultId,
+                    confirm: (rows) => `确定删除所选 ${rows.length} 条结果的 HTML 报告文件？保留结果数据，可重新生成报告。`,
+                    run: (row) => deletePerfReport(row.id) },
+                  { label: "批量彻底删除", danger: true, eligible: (row) => row.status !== "running" && row.id !== running?.resultId,
+                    confirm: (rows) => `确定彻底删除所选 ${rows.length} 条结果及请求历史、报告文件？运行中结果不参与，无法恢复。`,
+                    run: async (row) => {
+                      await deletePerfResultAll(row.id);
+                      setCompareIds((prev) => prev.filter((id) => id !== row.id));
+                      setReqHistory((prev) => prev?.id === row.id ? null : prev);
+                    } },
+                ]} />
                 <div className="space-y-2">
                   {results.slice(0, 8).map((r) => {
                     const group = groups?.find((g) => g.id === r.group_id);
@@ -830,6 +1025,7 @@ export default function PerformancePage() {
                         key={r.id}
                         className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-md bg-muted/40 px-3 py-2 text-small tnum"
                       >
+                        <BulkCheckbox checked={resultBulk.selected.has(r.id)} onChange={() => resultBulk.toggle(r.id)} label={"选择压测结果 #" + r.id} disabled={resultBulk.busy} />
                         <input
                           type="checkbox"
                           className="accent-foreground"
@@ -883,7 +1079,7 @@ export default function PerformancePage() {
                           title="导出原始数据（metrics + CSV）"
                           onClick={() => {
                             downloadPerfData(r.id).catch((e) =>
-                              alert("导出失败：" + apiErrorMessage(e))
+                              apiError(e, "导出失败")
                             );
                           }}
                         >
@@ -991,6 +1187,8 @@ export default function PerformancePage() {
         }}
         onSave={handleSaveGroup}
       />
+      </>
+      )}
     </div>
   );
 }

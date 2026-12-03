@@ -14,29 +14,15 @@ from .chat import (
     chat,
 )
 from .llm_configs import (
-    CCSwitchImportIn,
-    LLM_PROVIDER_PRESETS,
-    LLMRemoteProbeIn,
-    ProviderMatchIn,
-    _MATCH_CANDIDATES,
-    _ccswitch_path,
-    _ccswitch_proxy_view,
-    _clean_user_agent,
-    _extract_remote_models,
-    _get_first_remote_json,
-    _is_auth_failure,
-    _is_local_host,
-    _probe_get,
-    _probe_header_variants,
-    _read_ccswitch_db,
-    _remote_probe_headers,
-    _remote_probe_values,
-    _same_remote_origin,
-    _validated_remote_base,
-    discover_llm_models,
+    LLM_PROVIDER_PRESETS, LLMRemoteProbeIn, ProviderMatchIn, _MATCH_CANDIDATES,
+    _clean_user_agent, _extract_remote_models, _get_first_remote_json, _is_auth_failure,
+    _is_local_host, _probe_get, _probe_header_variants, _remote_probe_headers,
+    _remote_probe_values, _same_remote_origin, _validated_remote_base,
+    discover_llm_models, match_provider, match_provider_by_input,
+)
+from .ccswitch import (
+    CCSwitchImportIn, _ccswitch_path, _ccswitch_proxy_view, _read_ccswitch_db,
     import_llm_configs_from_ccswitch,
-    match_provider,
-    match_provider_by_input,
 )
 from .sessions import delete_session, list_messages, stop_session_generation
 from ._shared import (
@@ -54,15 +40,19 @@ from ._shared import (
 )
 from .uploads import ChatIn, UploadedFileRef
 from .llm_configs import router as llm_configs_router
+from .ccswitch import router as ccswitch_router
 from .sessions import router as sessions_router
 from .uploads import router as uploads_router
 from .chat import router as chat_router
 from .usage import router as usage_router
+from .mcp import router as mcp_router
 
 router = APIRouter(prefix="/ai")
 router.include_router(llm_configs_router, tags=["AI 生态"])
+router.include_router(ccswitch_router, tags=["AI 生态"])
 router.include_router(sessions_router, tags=["AI 生态"])
 router.include_router(uploads_router, tags=["AI 生态"])
 router.include_router(chat_router, tags=["AI 生态"])
 # §1.12c 的读侧：跨会话计量查询（`/ai/usage` + `/ai/usage/summary`）。
 router.include_router(usage_router, tags=["AI 生态"])
+router.include_router(mcp_router, tags=["MCP"])

@@ -1,0 +1,98 @@
+# Prism 根目录构建上下文排除表。
+#
+# 当前 compose / Dockerfile 的构建 context 分别是 ./backend 与 ./frontend，各自已有
+# .dockerignore；这份根级文件是兜底：任何把 context 提到仓库根的构建（比如以后做
+# 单镜像 all-in-one、或 CI 里 docker build .）都不会把 venv / node_modules / uploads
+# 这些 GB 级本机目录打进构建上下文。构建上下文是整体 tar 上传给 daemon 的，
+# 不排除的话每次 build 都要传几个 GB，又慢又把用户数据送进构建层。
+
+# ── Python ─────────────────────────────────────────────────────────────
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+.coverage.*
+
+# ── Node / Next.js ─────────────────────────────────────────────────────
+node_modules/
+.next/
+.next-prod/
+.next-*/
+out/
+.turbo/
+.eslintcache
+frontend/tsconfig.tsbuildinfo
+vitest.config.*.timestamp-*.mjs
+
+# ── 用户数据与运行产物（compose 用 bind mount 注入，绝不进镜像）──────────
+# uploads/ 是产品数据：装好的技能源码、上传文档、报告。镜像里挂空目录即可。
+uploads/
+backend/uploads/
+backend/reports_output/
+backend/allure_reports/
+backend/runtime/
+backend/.secrets/
+backend/.backup/
+backend/*.backup*/
+# skills 再生缓存：重试导入回滚副本与 pip --target 依赖副本（见 .gitignore 同名条目）
+backend/uploads/skills/*.backup/
+backend/uploads/skills/*/.prism-packages/
+backend/uploads/skills/*/.cache/
+
+# ── 数据库文件 ─────────────────────────────────────────────────────────
+*.db
+*.db-shm
+*.db-wal
+*.db.bak*
+
+# ── 迁移/编辑期副本（2026-10-14 起排除）──────────────────────────────────────
+# 根级兜底构建上下文曾因 `COPY . .` 把 *.bak / *.p1bak 带进镜像层，造成「宿主机已清理、
+# 镜像里还在」的版本漂移假象。归档副本见 /root/prism-leftover-bak-20261014/。
+*.bak
+*.bak.*
+*.p1bak
+*.p2bak
+*.p05bak
+*.orig
+
+# ── 日志、截图取证、临时与归档 ───────────────────────────────────────────
+logs/
+shots_*/
+dist/
+.archive/
+.run/
+.image-tag
+.landing-out.txt
+frontend/tmp/
+frontend/shots_*/
+frontend/.visual-check/
+frontend/.theme-shots/
+frontend/scripts/ui-verify/shots*/
+frontend/scripts/ui-verify/screens/
+
+# ── 密钥与本机配置（容器里靠环境变量注入）──────────────────────────────
+.env
+.env.*
+!.env.example
+!.env.docker.example
+
+# ── 文档与本地工作目录（不参与任何构建）────────────────────────────────
+docs/
+.workflow/
+.claude/
+.superpowers/
+.workbuddy-ai/
+.zcode/
+.cli-manager/
+.reasonix/
+
+# ── 容器化自身的文件 ───────────────────────────────────────────────────
+Dockerfile
+docker-compose*.yml
+.dockerignore

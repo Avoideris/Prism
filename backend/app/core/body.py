@@ -1,27 +1,12 @@
-"""请求体解析（接口资产 ``apis.body`` 存储形态的唯一解析口）。
+"""请求体解析（接口资产 apis.body 存储形态的唯一解析口）。
 
-接口编辑器的 Body 页签有四种类型，存进库的文本形态各不相同（见
-``frontend/src/components/api-editor/model.ts::serializeBody``）：
-
-| 页签 | 库里存的 | 该怎么发 |
-| --- | --- | --- |
-| 无     | ``null``                                   | 不带体 |
-| JSON   | 裸 JSON 文本 ``{"a":1}``                   | ``json=`` |
-| 表单   | ``{"_t":"form","form":[{key,value},…]}``   | ``data=``（x-www-form-urlencoded） |
-| raw    | ``{"_t":"raw","content":"…"}``             | ``content=``（用户明确要原文） |
-
-只有 JSON 那种存的是"就是要发的东西"，另外两种存的是**带类型标记的包装对象**。
-不解析就直接 ``json=`` 发出去的话，被测接口收到的是 ``{"_t":"form","form":[…]}``
-这种平台内部结构——它不会报"你没解析"，而是回一个语义无关的 400/422，真因
-（选了表单/raw）从此不出现在任何一条报文里。
-
-调试端点（``POST /design/apis/debug``）一直是解析的，执行引擎一直不是，于是
-"调试能过"与"执行能过"互相证明不了对方。所以这一份放在 ``app.core``：两边共用，
-与 ``app.core.kv`` 立 KV 解析单点是同一个理由。
-
-kind 的取值 ``none / json / data / content`` 是**对外契约**：调试响应里的
-``request_echo.body_kind`` 直接用它，前端 ``ApiDebugTab`` 按它显示"表单/JSON/原文"。
-改名要同步前端。
+接口编辑器 Body 页签四种类型，库里存储形态各异（见 frontend serializeBody）：
+  无 → null（不带体）；JSON → 裸 JSON 文本（json=）；
+  表单 → {"_t":"form","form":[...]}（data=）；raw → {"_t":"raw","content":"…"}（content=）。
+只有 JSON 存的是"要发的东西"，另两种是带类型标记的包装对象。不解析直接 json= 发出去，
+被测接口收到平台内部结构、回一个语义无关的 400/422，真因不出现在任何报文里。
+调试端点一直解析、执行引擎一直不解析，故放 app.core 两边共用。
+kind 取值 none/json/data/content 是对外契约（调试响应 request_echo.body_kind、前端 ApiDebugTab 用它），改名要同步前端。
 """
 from __future__ import annotations
 
@@ -36,15 +21,11 @@ KIND_CONTENT = "content"
 
 
 def parse_body_payload(raw: str | None) -> tuple[str, Any]:
-    """把 body 存储文本解析成 ``(kind, data)``，供 httpx 按 kind 选关键字。
+    """把 body 存储文本解析成 (kind, data)，供 httpx 按 kind 选关键字。
 
-    - ``none``    → data 为 None，不带体
-    - ``json``    → data 是已解析的对象（dict/list），走 ``json=``
-    - ``data``    → data 是 ``{字段: 值}``，走 ``data=``
-    - ``content`` → data 是文本，走 ``content=``
-
-    解析不了的文本按 ``content`` 原样发（XML、纯文本、query string 都属于这类），
-    Content-Type 不替用户猜——他在 Headers 里怎么写就怎么发。
+    - none → data None，不带体；json → 已解析对象，走 json=；
+    - data → {字段: 值}，走 data=；content → 文本，走 content=。
+    解析不了的文本按 content 原样发（XML、纯文本、query string），Content-Type 不替用户猜。
     """
     if not raw or not raw.strip():
         return (KIND_NONE, None)

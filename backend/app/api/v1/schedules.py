@@ -235,8 +235,7 @@ async def create_schedule(
         workers=max(1, min(int(data.workers), 16)),
         enabled=1 if data.enabled else 0,
     )
-    # 建的时候就把首次时刻排好，页面上立刻能看到「下次执行」而不是一片空白
-    # （留空要等调度循环下一轮才补，最长 20 秒的空窗看着像没生效）。
+    # 建时就排好首次时刻，页面立刻能看到「下次执行」（留空要等调度循环下一轮才补，最长 20 秒空窗看着像没生效）
     t.next_run_at = next_run_for(t, now=utcnow())
     db.add(t)
     await db.flush()
@@ -279,10 +278,7 @@ async def update_schedule(
         t.target_type = _check_target_type(data.target_type)
     if data.case_ids is not None:
         t.case_ids = json.dumps(data.case_ids)
-    # 这两个字段得用 model_fields_set 而不是 `is not None`：它们可以被清空。
-    # 编辑时把「执行环境」改回「默认环境」发的就是 null，拿 `is not None` 判会
-    # 把它当成「没传」直接忽略，用户保存完发现环境根本没变。
-    # 行内那个启停开关只发 {"enabled": ...}，不在 fields_set 里，依旧不受影响。
+    # 这两个字段用 model_fields_set 而非 `is not None`：它们可被清空（改回默认环境发的是 null）。行内启停开关只发 {"enabled": ...}，不在 fields_set 里、不受影响
     if "suite_id" in data.model_fields_set:
         t.suite_id = data.suite_id
     if "perf_group_id" in data.model_fields_set:
@@ -302,8 +298,7 @@ async def update_schedule(
         current_case_ids = []
     _check_target(t.target_type, current_case_ids, t.suite_id, t.perf_group_id)
 
-    # 改了调度参数就得重排下一次：不重排的话把「每 30~60 分钟」改成「每天 02:00」后，
-    # 那个按旧口径算出来的 next_run_at 还挂在半小时后，用户会看到它照旧那时候跑。
+    # 改了调度参数就得重排下一次，否则按旧口径算出的 next_run_at 还挂着、用户看到它照旧那时候跑
     if any(
         v is not None
         for v in (data.mode, data.min_minutes, data.max_minutes, data.daily_time,
@@ -352,12 +347,16 @@ async def run_schedule_now(
         outs = await run_task_once(db, t)
         apply_outcome(t, outs)
     except Exception as exc:  # noqa: BLE001
-        # 与调度循环同一口径：写进 last_error 让列表页说话。这里额外抛给调用方，
-        # 因为是人点的按钮，静默失败等于按下去没反应。
-        t.last_status = "error"
-        t.last_error = f"{type(exc).__name__}: {exc}"[:2000]
-        await db.flush()
-        raise BadRequestError(f"执行失败：{t.last_error}") from exc
+        # Discard partial execution writes, then commit the visible failure state before returning 400.
+        error = f"{type(exc).__name__}: {exc}"[:2000]
+        await db.rollback()
+        t = await db.get(ScheduleTask, task_id)
+        if t is not None:
+            t.last_run_at = utcnow()
+            t.last_status = "error"
+            t.last_error = error
+            await db.commit()
+        raise BadRequestError(f"执行失败：{error}") from exc
 
     await db.flush()
     await db.refresh(t)

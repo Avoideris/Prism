@@ -15,18 +15,22 @@ import {
   Modal,
   type Column,
 } from "@/components/ui";
+import { BulkCheckbox, useBulkSelection } from "@/components/ui/BulkActions";
 import { DEFAULT_PAGE_SIZE } from "@/lib/swr";
 import { apiErrorMessage } from "@/lib/api";
 import { cn, formatDateTime } from "@/lib/utils";
 import {
   useAuditLogs,
+  useUrlFilters,
   outcomeLabel,
   actorLabel,
   actorTypeLabel,
   targetLabel,
   activeFilterCount,
   buildAuditExportUrl,
+  buildSelectedAuditExportUrl,
   downloadCsv,
+  type ExportFormat,
   toIsoFromLocalInput,
   AUDIT_OUTCOMES,
   AUDIT_ACTOR_TYPES,
@@ -72,19 +76,34 @@ export default function AuditPage() {
   const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
 
   // 草稿（表单里的值）与已生效的筛选条件分开：见上面第 4 段。
-  const [draft, setDraft] = useState({
-    outcome: "",
-    actor_type: "",
-    method: "",
-    action: "",
-    path: "",
-    request_id: "",
-    startLocal: "",
-    endLocal: "",
-  });
-  const [filters, setFilters] = useState<AuditFilters>({});
-
+  // `useUrlFilters` 额外把草稿同步进 URL（刷新/分享不丢条件，见 hooks/urlFilters.ts）。
+  const { draft, setDraft, filters, apply: applyFilters, reset: resetFilters } =
+    useUrlFilters({
+      emptyDraft: {
+        outcome: "",
+        actor_type: "",
+        method: "",
+        action: "",
+        path: "",
+        request_id: "",
+        startLocal: "",
+        endLocal: "",
+      },
+      emptyFilters: {},
+      toFilters: (d): AuditFilters => ({
+        outcome: d.outcome,
+        actor_type: d.actor_type,
+        method: d.method,
+        action: d.action,
+        path: d.path,
+        request_id: d.request_id,
+        // 空输入框 → undefined（整个条件不出现），不是空串
+        start: toIsoFromLocalInput(d.startLocal),
+        end: toIsoFromLocalInput(d.endLocal),
+      }),
+    });
   const { data: pageData, error, isLoading } = useAuditLogs(filters, page, pageSize);
+  const selection = useBulkSelection(pageData?.items ?? [], JSON.stringify([filters, page, pageSize]));
 
   // 越界自动回退：在末页改窄筛选条件后 `page` 会指向空页。
   // 后端**刻意**不报 404（翻到最后一页后又删了几条，报错比空列表更让人困惑），
@@ -95,32 +114,12 @@ export default function AuditPage() {
   }, [pageData, page]);
 
   function apply() {
-    setFilters({
-      outcome: draft.outcome,
-      actor_type: draft.actor_type,
-      method: draft.method,
-      action: draft.action,
-      path: draft.path,
-      request_id: draft.request_id,
-      // 空输入框 → undefined（整个条件不出现），不是空串
-      start: toIsoFromLocalInput(draft.startLocal),
-      end: toIsoFromLocalInput(draft.endLocal),
-    });
+    applyFilters();
     setPage(1);
   }
 
   function reset() {
-    setDraft({
-      outcome: "",
-      actor_type: "",
-      method: "",
-      action: "",
-      path: "",
-      request_id: "",
-      startLocal: "",
-      endLocal: "",
-    });
-    setFilters({});
+    resetFilters();
     setPage(1);
   }
 
@@ -132,11 +131,14 @@ export default function AuditPage() {
   const [exporting, setExporting] = useState(false);
   const [exportErr, setExportErr] = useState("");
 
-  async function exportCsv() {
+  async function exportFile(format: ExportFormat, selected = false) {
     setExportErr("");
     setExporting(true);
     try {
-      await downloadCsv(buildAuditExportUrl(filters), "audit-logs.csv");
+      const url = selected
+        ? buildSelectedAuditExportUrl(selection.rows.map((row) => row.id), format)
+        : buildAuditExportUrl(filters, format);
+      await downloadCsv(url, `${selected ? "audit-selected" : "audit-logs"}.${format}`);
     } catch (e) {
       // 失败原因（**超上限要缩小范围**、没权限）全在后端那句 message 里 ——
       // 这正是 `downloadCsv` 刻意走 fetch 而不是 axios 的原因。
@@ -147,6 +149,14 @@ export default function AuditPage() {
   }
 
   const columns: Column<AuditLogItem>[] = [
+    {
+      key: "select",
+      title: "",
+      width: "44px",
+      render: (r) => (
+        <BulkCheckbox checked={selection.selected.has(r.id)} onChange={() => selection.toggle(r.id)} label={`选择审计记录 #${r.id}`} disabled={exporting} />
+      ),
+    },
     {
       key: "created_at",
       title: "时间",
@@ -160,7 +170,7 @@ export default function AuditPage() {
     {
       key: "outcome",
       title: "结果",
-      width: "80px",
+      width: "92px",
       render: (r) => <OutcomeBadge outcome={r.outcome} />,
     },
     {
@@ -325,8 +335,11 @@ export default function AuditPage() {
           <Button variant="default" onClick={reset} disabled={appliedCount === 0 && !Object.values(draft).some(Boolean)}>
             <RotateCcw className="h-4 w-4" /> 重置
           </Button>
-          <Button variant="default" onClick={exportCsv} disabled={exporting}>
+          <Button variant="default" onClick={() => exportFile("csv")} disabled={exporting}>
             <Download className="h-4 w-4" /> {exporting ? "导出中…" : "导出 CSV"}
+          </Button>
+          <Button variant="default" onClick={() => exportFile("json")} disabled={exporting}>
+            <Download className="h-4 w-4" /> 导出 JSON
           </Button>
           {appliedCount > 0 && (
             <span className="text-caption text-muted-foreground">
@@ -377,6 +390,20 @@ export default function AuditPage() {
         />
       ) : (
         <>
+          <div className="flex flex-wrap items-center gap-3 border-b border-border pb-3 text-small">
+            <label className="inline-flex items-center gap-2">
+              <BulkCheckbox checked={selection.all} partial={selection.partial} onChange={selection.toggleAll} label="选择当前页全部审计记录" disabled={exporting} />
+              全选当前页
+            </label>
+            <span aria-live="polite">已选 {selection.rows.length} 条</span>
+            <Button size="sm" variant="default" disabled={exporting || !selection.rows.length} onClick={() => void exportFile("csv", true)}>
+              <Download className="h-4 w-4" /> 导出所选 CSV
+            </Button>
+            <Button size="sm" variant="default" disabled={exporting || !selection.rows.length} onClick={() => void exportFile("json", true)}>
+              <Download className="h-4 w-4" /> 导出所选 JSON
+            </Button>
+            <Button size="sm" variant="ghost" disabled={exporting || !selection.rows.length} onClick={selection.clear}>取消选择</Button>
+          </div>
           <Table columns={columns} data={pageData?.items ?? []} />
           <Pagination
             page={pageData?.page ?? page}
@@ -450,7 +477,7 @@ function OutcomeBadge({ outcome }: { outcome: string }) {
           ? "border-destructive/30 bg-destructive/10 text-destructive"
           : "border-border bg-muted/40 text-muted-foreground";
   return (
-    <span className={cn("inline-flex rounded border px-1.5 py-0.5 text-caption", tone)}>
+    <span className={cn("inline-flex whitespace-nowrap rounded border px-1.5 py-0.5 text-caption", tone)}>
       {outcomeLabel(outcome)}
     </span>
   );

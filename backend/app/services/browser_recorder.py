@@ -1,31 +1,23 @@
 """服务器端录制会话管理：一个会话 = 一个 `app.runner.recorder_bridge` 子进程。
 
-后端只做四件事：起进程、把 bridge 说的话记进内存、把前端的输入转给 bridge、收尾时把
-动作序列交给纯函数生成脚本。浏览器怎么动是 bridge 的事（见 `app/runner/recorder_bridge.py`）。
+后端只做四件事：起进程、把 bridge 说的话记进内存、把前端输入转给 bridge、收尾时把动作序列
+交给纯函数生成脚本。浏览器怎么动是 bridge 的事。
 
-## 沿用下来的几条硬教训（都是踩过的）
+几条硬约束：
+0. 子进程 stderr 不能丢 DEVNULL：起不来时唯一线索就在里面。stderr 落
+   `%TEMP%/prism-recordings/recording-<id>.log`，启动失败把日志尾巴带回。stdout 是协议通道，不落日志。
+1. 日志不能落在被 `--reload` 监视的源码树里（写 `*.py` 会热重启、会话丢失），一律写系统临时目录。
+2. 收尾要杀整棵进程树（bridge 是 python 外壳，真开浏览器的是它的子进程），走 process_tree.kill_tree。
+3. `start` 不能只看"进程还在"：`ready` 事件才算开好；进程退出立即失败，活着但不 ready 是超时。
 
-0. **子进程输出不能丢进 DEVNULL**。起不来（浏览器没装、参数不支持、缺动态库）时唯一的线索
-   就是它的 stderr，丢掉它就变成「接口回『已打开』、前端一直转『正在录制』、而进程两秒前就退了」。
-   所以 stderr 落 `%TEMP%/prism-recordings/recording-<id>.log`，启动失败时把**日志尾巴**带回给调用方。
-   stdout 是协议通道，不落日志。
-1. **日志不能落在被 `--reload` 监视的源码树里**：写一个 `*.py` 就热重启，会话连同子进程句柄
-   一起消失。所以一律写系统临时目录。
-2. **收尾要杀整棵进程树**：bridge 是 python 外壳，真正开浏览器的是它的子进程（node driver
-   与 chrome）。只杀外壳会留下孤儿 chromium 一直占内存 —— 统一走 `app.core.process_tree.kill_tree`。
-3. **`start` 不能只看「进程还在」**：`ready` 事件才是真的开好了。进程退出要立刻失败（带日志
-   尾巴），进程活着但迟迟不 ready 则是超时 —— 两者都不许回复「已打开」。
-
-## 为什么不在这里等 HTTP 请求来驱动画面
-
-画面靠前端轮询 `latest_frame` 取。没人轮询时（用户切走了标签页）会话会发
-`{"t":"idle","on":true}` 把 CDP 出帧停掉，重新有人轮询再恢复：省的是编码与带宽，浏览器照旧开着。
+画面靠前端轮询 `latest_frame` 取；没人轮询时发 idle 停掉 CDP 出帧，省编码与带宽（浏览器照旧开着）。
 """
 from __future__ import annotations
 
 import base64
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -45,9 +37,7 @@ from app.services.codegen_parser import parse_codegen_script
 from app.services.recorder_locators import LocatorError
 from app.services.recorder_script import Action, action_from_payload, render_script, unsupported_notes
 
-# 等 bridge 报 `ready` 的上限。**不是**「2 秒没 ready 就失败」：chromium 冷启动 + 首次导航在慢
-# 机器上可能超过 2 秒，而这段时间里进程是活的、日志也没有任何错误 —— 把它判死等于用户第一次点
-# 录制就失败。进程**退出**才是立即失败（见 `start`）。
+# 等 bridge 报 `ready` 的上限：chromium 冷启动+首次导航在慢机器上可能数秒，进程活着不判死。进程退出才立即失败。
 STARTUP_PROBE_SECONDS = 8.0
 _STARTUP_POLL_SECONDS = 0.1
 # `stop` 等 bridge 自己收尾（它要先把页面里没落定的输入 flush 出来）的上限，超时就杀树。
@@ -58,7 +48,7 @@ _JANITOR_INTERVAL_SECONDS = 0.5
 _ERROR_TAIL_CHARS = 600
 _MAX_OUTBOX = 64
 _MAX_WARNINGS = 20
-# 新标签页事件与「触发它的那次点击」之间只隔几十毫秒；超过这个窗口就不敢认领了
+# 新标签页事件与触发它的点击只隔几十毫秒，超过此窗口就不认领
 _POPUP_MERGE_SECONDS = 1.5
 _BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
@@ -66,7 +56,7 @@ _BACKEND_ROOT = Path(__file__).resolve().parents[2]
 class RecorderStartError(RuntimeError):
     """录制进程起来了又立刻退出 / 迟迟不就绪 —— 带上退出码与日志尾巴。
 
-    别让调用方只看到「已打开」：那正是这个类存在的理由（见模块 docstring 第 0 条）。
+    别让调用方只看到「已打开」（见模块 docstring 第 0 条）。
     """
 
     def __init__(self, exit_code: int | None, detail: str) -> None:
@@ -91,13 +81,23 @@ class Session:
     status: str = "starting"  # starting | ready | stopped | error
     error: str = ""
     actions: list[Action] = field(default_factory=list)
+    # 每次 actions 变化就 +1：_steps 拿它当缓存键，避免每拍轮询都重跑 render_script + AST 解析
+    actions_version: int = 0
+    _steps_cache: list[dict[str, str]] | None = field(default=None, repr=False)
+    _steps_cache_version: int = -1
     warnings: list[str] = field(default_factory=list)
+    # 录制期间抓到的接口（去重）：{url, method, status}，用户可在面板里一键存为接口元素。
+    apis: list[dict[str, Any]] = field(default_factory=list)
     frame_seq: int = 0
     viewport: dict[str, int] = field(default_factory=dict)
     current_url: str = ""
     capture_version: str = ""
+    # headless=False 时浏览器在后端机器上开可见窗口、用户直接操作它；前端据此不再渲染可交互画布
+    headless: bool = True
     finished_at: float = 0.0
     process: subprocess.Popen | None = field(default=None, repr=False)
+    # 启动时捕获的进程组 id（仅 POSIX）：外壳一死就查不到，收尾兜底杀孤儿靠它
+    pgid: int | None = None
     log_path: Path | None = None
     log_handle: IO[bytes] | None = field(default=None, repr=False)
     lock: Lock = field(default_factory=Lock, repr=False)
@@ -137,26 +137,6 @@ def read_log_tail(path: Path | None, limit: int = _ERROR_TAIL_CHARS) -> str:
 
 
 # ==================== 子进程 ====================
-
-
-def _child_env() -> dict[str, str]:
-    """子进程环境。
-
-    `inherit_system=True`：bridge 是**我们自己的代码**，要的却是完整环境（浏览器驱动路径、
-    系统 DLL 搜索路径），逐项甄别的收益远小于弄坏它的风险（与旧的 codegen 同一取舍）。
-    另外两个变量是硬要求：`PYTHONIOENCODING` 保证 bridge 的中文选择器不被控制台编码写坏，
-    `PYTHONUNBUFFERED` 保证 `ready` 立刻到达（否则管道里攒着，探活必然超时）。
-    """
-    env = build_child_env(inherit_system=True)
-    env.update(
-        {
-            "PYTHONIOENCODING": "utf-8",
-            "PYTHONUNBUFFERED": "1",
-            "RECORDER_HEADLESS": "1" if settings.RECORDER_HEADLESS else "0",
-            "RECORDER_VIEWPORT": settings.RECORDER_VIEWPORT,
-        }
-    )
-    return env
 
 
 def _end_writer(session: Session) -> None:
@@ -257,6 +237,10 @@ def _handle_message(session: Session, message: dict[str, Any]) -> None:
         _handle_action(session, message)
         return
 
+    if kind == "api":
+        _handle_api(session, message)
+        return
+
     if kind == "nav":
         url = str(message.get("url") or "")
         if url:
@@ -276,14 +260,30 @@ def _handle_message(session: Session, message: dict[str, Any]) -> None:
         session.ready.set()  # 起进程时若正等着 ready，别让它等到超时
 
 
+def _handle_api(session: Session, message: dict[str, Any]) -> None:
+    """bridge 报的接口响应：按 (method, url) 去重后攒进 session.apis，供面板「存为接口元素」。"""
+    url = str(message.get("url") or "").strip()
+    if not url:
+        return
+    method = str(message.get("method") or "").upper()
+    status = message.get("status")
+    with session.lock:
+        for item in session.apis:
+            if item["url"] == url and item["method"] == method:
+                item["status"] = status  # 刷新最近状态码
+                return
+        if len(session.apis) >= 200:  # 上限防爆，丢最旧
+            session.apis.pop(0)
+        session.apis.append({"url": url, "method": method, "status": status})
+
+
 def _handle_action(session: Session, message: dict[str, Any]) -> None:
     action = str(message.get("action") or "")
     now = time.time()
 
     if action == "switch_page":
-        # bridge 报的「换了页面」通常是刚才那次点击打开了新标签页。认领到那次点击上：脚本里用
-        # `with page.expect_popup()` 包住它 —— 这是 parser 唯一能翻出「切换到新页面」步骤的形态；
-        # 认领不了才当作独立动作（渲染成注释 + 一条 warning），绝不静默丢掉。
+        # bridge 报的"换页"通常是刚才点击打开了新标签页：认领到那次点击上，脚本用
+        # `with page.expect_popup()` 包住它；认领不了才当独立动作（渲染成注释+warning），绝不静默丢。
         with session.lock:
             previous = session.actions[-1] if session.actions else None
             if (
@@ -292,8 +292,10 @@ def _handle_action(session: Session, message: dict[str, Any]) -> None:
                 and now - session.last_action_at <= _POPUP_MERGE_SECONDS
             ):
                 previous.popup_after = True
+                session.actions_version += 1
                 return
             session.actions.append(Action("switch_page"))
+            session.actions_version += 1
             session.last_action_at = now
         return
 
@@ -309,6 +311,7 @@ def _handle_action(session: Session, message: dict[str, Any]) -> None:
             if previous.action == "goto" and previous.url == parsed.url:
                 return  # 同一地址的重复导航（hash 变化、刷新）不重复记步骤
         session.actions.append(parsed)
+        session.actions_version += 1
         session.last_action_at = now
 
 
@@ -321,6 +324,20 @@ def _close_log(session: Session) -> None:
             session.log_handle = None
 
 
+def _delete_log(session: Session) -> None:
+    """清扫过期会话时连它的 `recording-<id>.log` 一起删，别让临时目录无限堆积。
+    句柄已在别处关掉；删不掉（占用/权限）就算了，绝不阻断清扫。"""
+    path = session.log_path
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    else:
+        session.log_path = None
+
+
 def _finish(session: Session, exit_code: int | None) -> None:
     """进程结束后的收口：状态、错误文案、句柄、写线程。"""
     with session.lock:
@@ -331,6 +348,9 @@ def _finish(session: Session, exit_code: int | None) -> None:
         session.finished_at = time.time()
     _end_writer(session)
     _close_log(session)
+    # bridge 异常退出时 kill_tree 因外壳已死会跳过，用启动时捕获的进程组补收孤儿 chromium。优雅 stop 下 no-op。
+    if session.process is not None:
+        process_tree.reap_after_exit(session.process, session.pgid)
     session.ready.set()
     session.reader_done.set()
 
@@ -378,6 +398,9 @@ def _close_session(session: Session) -> None:
         except subprocess.TimeoutExpired:
             process_tree.kill_tree(process)
         session.reader_done.wait(timeout=2.0)
+    # 外壳无论是自己退的（可能留下孤儿）还是被杀的，都补一刀兜底 —— 不只看 poll()。
+    if process is not None:
+        process_tree.reap_after_exit(process, session.pgid)
     _end_writer(session)
     _close_log(session)
 
@@ -424,37 +447,84 @@ def _sweep(now: float | None = None) -> None:
         ]
     for session in expired:
         _close_session(session)
+        _delete_log(session)
 
 
 # ==================== 对外接口 ====================
 
 
-def start(project_id: int, name: str, url: str) -> Session:
-    """起一场录制会话，等它报 `ready` 才算成功。"""
+def can_open_visible_window() -> bool:
+    """这台机器上能不能开出**可见**窗口（headed chromium）。
+
+    headed 必须有 X 显示：Linux 上没设 DISPLAY/WAYLAND_DISPLAY 时 chromium 起来就崩
+    （"Looks like you launched a headed browser without having a XServer running"）。
+    容器与无桌面服务器都属于这种；只有后端跑在用户自己桌面（Windows/macOS/Linux 桌面）时才可行。
+    """
+    if sys.platform.startswith("win") or sys.platform == "darwin":
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def start(project_id: int, name: str, url: str, *, headless: bool | None = None) -> Session:
+    """起一场录制会话，等它报 `ready` 才算成功。
+
+    `headless=None` 取全局 `settings.RECORDER_HEADLESS`（默认 True）；显式传 False 时
+    浏览器在后端所在机器上开一个可见窗口，用户直接操作那个窗口（本地桌面部署 = 自己的屏幕）。
+    """
     _ensure_janitor()
     _sweep()
     limit = max(1, int(settings.RECORDER_MAX_SESSIONS))
-    with _lock:
-        live = sum(1 for session in _sessions.values() if session.alive)
-    if live >= limit:
-        raise RecorderLimitError(f"同时最多 {limit} 场录制，请先停止正在进行的录制")
+    headless = settings.RECORDER_HEADLESS if headless is None else headless
+    # 没显示还要"可见窗口"只会崩在 chromium 里，启动失败的位置又离用户很远（前端只看到
+    # 一个英文崩溃横幅 + 永远转不完的"正在录制"）。这里就地降级：回执里 headless=true，
+    # 前端据此把画面改回弹窗内嵌画布（它本来就"以后端回执为准"）。
+    if not headless and not can_open_visible_window():
+        headless = True
 
     session_id = uuid.uuid4().hex
-    out_dir = _sessions_dir()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    log_path = out_dir / f"recording-{session_id}.log"
-    log_handle = io.open(log_path, "wb")
-    log_handle.write(f"$ {sys.executable} -m app.runner.recorder_bridge {url}\n".encode("utf-8"))
-    log_handle.write(
-        (
-            f"$ RECORDER_VIEWPORT={settings.RECORDER_VIEWPORT} "
-            f"RECORDER_HEADLESS={settings.RECORDER_HEADLESS}\n"
-        ).encode("utf-8")
+    session = Session(
+        id=session_id,
+        project_id=project_id,
+        name=name,
+        url=url,
+        started_at=time.time(),
+        headless=headless,
     )
-    log_handle.flush()
+    # 限额检查+占坑放同一段锁内（新场 status=starting 已计入 alive），否则并发 start 会 TOCTOU 超额。
+    with _lock:
+        live = sum(1 for s in _sessions.values() if s.alive)
+        if live >= limit:
+            raise RecorderLimitError(f"同时最多 {limit} 场录制，请先停止正在进行的录制")
+        _sessions[session_id] = session
 
-    command = [sys.executable, "-m", "app.runner.recorder_bridge", url]
+    out_dir = _sessions_dir()
+    log_path = out_dir / f"recording-{session_id}.log"
+    log_handle: IO[bytes] | None = None
     try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        log_handle = io.open(log_path, "wb")
+        log_handle.write(
+            f"$ {sys.executable} -m app.runner.recorder_bridge {url}\n".encode("utf-8")
+        )
+        log_handle.write(
+            (
+                f"$ RECORDER_VIEWPORT={settings.RECORDER_VIEWPORT} "
+                f"RECORDER_HEADLESS={'1' if headless else '0'}\n"
+            ).encode("utf-8")
+        )
+        log_handle.flush()
+        command = [sys.executable, "-m", "app.runner.recorder_bridge", url]
+        # 子进程环境就地构建。inherit_system=True：bridge 是我们的代码但要完整环境（驱动路径、系统 DLL）。
+        # PYTHONIOENCODING 保中文选择器不被写坏；PYTHONUNBUFFERED 保 ready 立刻到达；RECORDER_HEADLESS 按会话决定。
+        child_env = build_child_env(inherit_system=True)
+        child_env.update(
+            {
+                "PYTHONIOENCODING": "utf-8",
+                "PYTHONUNBUFFERED": "1",
+                "RECORDER_HEADLESS": "1" if headless else "0",
+                "RECORDER_VIEWPORT": settings.RECORDER_VIEWPORT,
+            }
+        )
         process = subprocess.Popen(
             command,
             # cwd 必须是后端包根：`-m app.runner.recorder_bridge` 靠它解析
@@ -462,25 +532,23 @@ def start(project_id: int, name: str, url: str) -> Session:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=log_handle,
-            env=_child_env(),
+            env=child_env,
             **process_tree.spawn_kwargs(creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)),
         )
-    except OSError:
-        log_handle.close()
+    except BaseException:
+        # 启动失败：退掉占的坑（否则永远起不来的占位会一直吃名额），顺手关日志句柄。
+        with _lock:
+            _sessions.pop(session_id, None)
+        if log_handle is not None:
+            log_handle.close()
         raise
 
-    session = Session(
-        id=session_id,
-        project_id=project_id,
-        name=name,
-        url=url,
-        started_at=time.time(),
-        log_path=log_path,
-        log_handle=log_handle,
-        process=process,
-    )
-    with _lock:
-        _sessions[session_id] = session
+    session.log_path = log_path
+    session.log_handle = log_handle
+    session.process = process
+    # 趁外壳还活着记下进程组（仅 POSIX）：异常退出后就查不到，reap_after_exit 靠它收残留 chromium。
+    if sys.platform != "win32":
+        session.pgid = process_tree.process_group(process)
 
     threading.Thread(
         target=_reader_loop, args=(session,), name=f"recorder-read-{session_id[:6]}", daemon=True
@@ -544,14 +612,17 @@ def submit_input(session_id: str, events: list[dict[str, Any]]) -> int:
 def _steps(session: Session) -> list[dict[str, str]]:
     """当前动作 → 真实步骤（渲染 + 解析）。
 
-    为什么不直接照动作拼标题：连续输入合并、新标签页包装这些规则只写在 `render_script` 里，
-    面板上看到的步骤必须与「停止后落库的那些步骤」**逐条相同** —— 各算一遍迟早对不上。
-    解析是纯函数、没有 IO，几十步的开销可以忽略。
+    不直接照动作拼标题：连续输入合并、新标签页包装等规则只写在 `render_script` 里，
+    面板步骤必须与停止后落库的逐条相同。按 `actions_version` 缓存，动作没变则复用上次解析。
+    解析放锁外，仅当期间无新动作（版本仍相等）才落缓存。
     """
     with session.lock:
+        version = session.actions_version
+        if session._steps_cache is not None and session._steps_cache_version == version:
+            return session._steps_cache
         actions = list(session.actions)
     parsed = parse_codegen_script(render_script(session.name, actions))
-    return [
+    steps = [
         {
             "action": step.action,
             "value": step.value,
@@ -560,6 +631,11 @@ def _steps(session: Session) -> list[dict[str, str]]:
         }
         for step in parsed.steps
     ]
+    with session.lock:
+        if session.actions_version == version:
+            session._steps_cache = steps
+            session._steps_cache_version = version
+    return steps
 
 
 def info(session_id: str, since: int = 0) -> dict[str, Any] | None:
@@ -571,6 +647,7 @@ def info(session_id: str, since: int = 0) -> dict[str, Any] | None:
     with session.lock:
         warnings = list(session.warnings)
         actions_total = len(session.actions)
+        apis = [dict(a) for a in session.apis]
     steps = _steps(session)
     return {
         "id": session.id,
@@ -585,10 +662,12 @@ def info(session_id: str, since: int = 0) -> dict[str, Any] | None:
         "frame_seq": session.frame_seq,
         "viewport": dict(session.viewport),
         "capture_version": session.capture_version,
+        "headless": session.headless,
         "actions_total": actions_total,
         "step_count": len(steps),
         "steps": steps[cursor:],
         "warnings": warnings,
+        "apis": apis,
     }
 
 
@@ -607,6 +686,52 @@ def stop(session_id: str) -> tuple[Session, str]:
     for note in unsupported_notes(actions):
         _warn(session, note)
     return session, script
+
+
+def list_active() -> list[dict[str, Any]]:
+    """当前仍在录制（starting/ready）的会话清单，供前端起录弹窗展示并逐条停止。
+
+    只回活着的：已停/出错的留给 info() 的孤儿逻辑，列表里不该再出现。
+    """
+    with _lock:
+        sessions = [s for s in _sessions.values() if s.alive]
+    out: list[dict[str, Any]] = []
+    for session in sessions:
+        out.append(
+            {
+                "id": session.id,
+                "project_id": session.project_id,
+                "name": session.name,
+                "url": session.url,
+                "current_url": session.current_url or session.url,
+                "status": session.status,
+                "started_at": session.started_at,
+                "duration_seconds": max(0, round(time.time() - session.started_at)),
+                "headless": session.headless,
+            }
+        )
+    out.sort(key=lambda item: item["started_at"])
+    return out
+
+
+def abort(session_id: str) -> bool:
+    """丢弃一场录制：杀进程树、从 _sessions 移除，**不生成脚本**。
+
+    与 stop() 的区别是「不派生用例」——用户主动关闭/撞上限清位时用。返回是否真的找到了会话。
+    幂等：已经不在了就回 False，不抛。
+    """
+    session = get(session_id)
+    if session is None:
+        return False
+    _close_session(session)
+    with session.lock:
+        if session.status not in {"error"}:
+            session.status = "stopped"
+        session.finished_at = session.finished_at or time.time()
+    with _lock:
+        _sessions.pop(session_id, None)
+    _delete_log(session)
+    return True
 
 
 def close_all() -> None:

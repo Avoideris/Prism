@@ -6,6 +6,7 @@ import {
   actorLabel,
   actorTypeLabel,
   buildAuditQuery,
+  buildSelectedAuditExportUrl,
   outcomeLabel,
   targetLabel,
   toIsoFromLocalInput,
@@ -173,5 +174,19 @@ describe("targetLabel", () => {
     expect(targetLabel(makeItem({ target_type: "user", target_id: "7" }))).toBe("user#7");
     // 只缺一半也要看得见，不能整段吞掉
     expect(targetLabel(makeItem({ target_type: "user", target_id: null }))).toBe("user#?");
+  });
+});
+
+describe("buildSelectedAuditExportUrl", () => {
+  it("sends each selected ID as a separate query parameter", () => {
+    expect(buildSelectedAuditExportUrl([5, 2], "csv")).toBe(
+      "/api/v1/audit-logs/export?ids=5&ids=2"
+    );
+    expect(buildSelectedAuditExportUrl([5, 2], "json")).toBe(
+      "/api/v1/audit-logs/export?ids=5&ids=2&format=json"
+    );
+  });
+  it("rejects empty selection", () => {
+    expect(() => buildSelectedAuditExportUrl([], "csv")).toThrow("至少选择");
   });
 });

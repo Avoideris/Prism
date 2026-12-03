@@ -5,7 +5,10 @@
 落库由 `core.audit.AuditMiddleware` 统一做 —— 端点里**不要**自己 `db.add(AuditLog)`。
 `detail` 里只放**字段名**，绝不放字段值（`UserCreate` / `UserUpdate` 带着口令）。
 """
+import json
+
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +36,124 @@ from app.schemas.system import (
 router = APIRouter(prefix="/system", tags=["系统管理"])
 
 
+# ==================== 部门（0043） ====================
+class DeptCreate(BaseModel):
+    name: str
+    description: str | None = None
+    sort_order: int = 0
+
+
+class DeptUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    sort_order: int | None = None
+
+
+class DeptOut(BaseModel):
+    id: int
+    name: str
+    description: str | None = None
+    sort_order: int = 0
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+@router.get("/departments", response_model=list[DeptOut])
+async def list_departments(
+    _: User = Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """部门列表：登录即可读（用户表单要下拉选部门，不该再卡权限）。"""
+    from app.models.system import Department
+
+    result = await db.execute(
+        select(Department).order_by(Department.sort_order.asc(), Department.id.asc())
+    )
+    return result.scalars().all()
+
+
+@router.post("/departments", response_model=DeptOut,
+    dependencies=[Depends(require_permission("user:manage"))])
+async def create_department(
+    data: DeptCreate,
+    request: Request,
+    current: User = Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """新建部门。权限点复用 user:manage（部门就是用户属性，不值得单独立点）。"""
+    from app.models.system import Department
+
+    exists = await db.scalar(select(Department).where(Department.name == data.name.strip()))
+    if exists:
+        raise HTTPException(status_code=400, detail="部门名已存在")
+    obj = Department(name=data.name.strip(), description=data.description, sort_order=data.sort_order)
+    db.add(obj)
+    await db.flush()
+    await db.refresh(obj)
+    mark_audit(
+        request, action="dept.create", target_type="department", target_id=obj.id,
+        summary=f"新建部门 {obj.name}",
+    )
+    return obj
+
+
+@router.put("/departments/{dept_id}", response_model=DeptOut,
+    dependencies=[Depends(require_permission("user:manage"))])
+async def update_department(
+    dept_id: int,
+    data: DeptUpdate,
+    request: Request,
+    current: User = Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.models.system import Department
+
+    obj = await db.get(Department, dept_id)
+    if not obj:
+        raise NotFoundError("部门不存在")
+    d = data.model_dump(exclude_unset=True)
+    if d.get("name"):
+        dup = await db.scalar(select(Department).where(Department.name == d["name"].strip(), Department.id != dept_id))
+        if dup:
+            raise HTTPException(status_code=400, detail="部门名已存在")
+    for key in ("name", "description", "sort_order"):
+        if key in d and d[key] is not None:
+            setattr(obj, key, d[key])
+    await db.flush()
+    await db.refresh(obj)
+    mark_audit(
+        request, action="dept.update", target_type="department", target_id=obj.id,
+        summary=f"更新部门 {obj.name}", detail={"fields": sorted(d.keys())},
+    )
+    return obj
+
+
+@router.delete("/departments/{dept_id}",
+    dependencies=[Depends(require_permission("user:manage"))])
+async def delete_department(
+    dept_id: int,
+    request: Request,
+    current: User = Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除部门。用户/项目上的 department_id 置 NULL（不级联删人，靠下次编辑重选）。"""
+    from app.models.system import Department
+
+    obj = await db.get(Department, dept_id)
+    if not obj:
+        raise NotFoundError("部门不存在")
+    from sqlalchemy import update
+    await db.execute(update(User).where(User.department_id == dept_id).values(department_id=None))
+    from app.models.project import Project
+    await db.execute(update(Project).where(Project.department_id == dept_id).values(department_id=None))
+    await db.delete(obj)
+    mark_audit(
+        request, action="dept.delete", target_type="department", target_id=dept_id,
+        summary=f"删除部门 {obj.name}",
+    )
+    return {"code": 200, "message": "已删除", "data": {"id": dept_id}}
+
+
 # ==================== 用户 ====================
 @router.get("/users", response_model=list[UserOut],
     dependencies=[Depends(require_permission("user:manage"))])
@@ -49,8 +170,7 @@ async def list_users(
     return result.scalars().all()
 
 
-# 权限点统一用 user:manage（前端 permissions.ts 可分配）；
-# 原 system:admin 不在前端清单内，配了也分不出去，等价"仅超管"。
+# 权限点统一用 user:manage（前端 permissions.ts 可分配）；原 system:admin 不在前端清单内，等价"仅超管"
 @router.post("/users", response_model=UserOut,
     dependencies=[Depends(require_permission("user:manage"))])
 async def create_user(
@@ -77,6 +197,7 @@ async def create_user(
         email=data.email,
         hashed_password=hash_password(data.password),
         nickname=data.nickname,
+        department_id=data.department_id,
     )
     db.add(obj)
     await db.flush()
@@ -133,6 +254,10 @@ async def update_user(
     for key in ("nickname", "email", "is_active"):
         if key in data and data[key] is not None:
             setattr(obj, key, data[key])
+    # department_id 单独处理：上面那组只写"非 None"，而"移出部门"正是显式传 null，
+    # 混进那个循环会被当成"没改"。exclude_unset 保证只有客户端真传了才进来。
+    if "department_id" in data:
+        obj.department_id = data["department_id"]
     if data.get("password"):
         obj.hashed_password = hash_password(data["password"])
     await db.flush()
@@ -143,8 +268,7 @@ async def update_user(
         target_type="user",
         target_id=obj.id,
         summary=f"更新用户：{obj.username}",
-        # 只记**改了哪些字段**。口令本身绝不入审计，但"改过口令"这件事必须留痕 ——
-        # 它是"账号是不是被人动过"最直接的线索。
+        # 只记改了哪些字段：口令本身绝不入审计，但"改过口令"必须留痕，是"账号是否被动过"最直接的线索
         detail={"fields": sorted(data.keys()), "username": obj.username},
     )
     return obj
@@ -174,8 +298,7 @@ async def delete_user(
             detail={"reason": "not_superuser"},
         )
         raise ForbiddenError("无权删除超级管理员")
-    # 先取名字再删：删完 ORM 对象上的属性就读不到了（expire_on_commit 虽为 False，
-    # 但 `db.delete` + 后续 commit 会把它变成已删除状态，取属性会抛）。
+    # 先取名字再删：db.delete + commit 后 ORM 对象变已删除状态，再取属性会抛
     username = obj.username
     await db.delete(obj)
     mark_audit(
@@ -184,8 +307,7 @@ async def delete_user(
         target_type="user",
         target_id=user_id,
         summary=f"删除用户：{username}",
-        # 用户名进审计：用户行删掉之后，`actor_name` / `detail` 是唯一还能告诉人
-        # "被删的是谁"的地方（审计刻意不给 actor_id / target_id 加外键）。
+        # 用户名进审计：用户行删掉后，actor_name/detail 是唯一还能说清"被删的是谁"的地方（审计不给 id 加外键）
         detail={"username": username},
     )
     return {"code": 200, "message": "已删除", "data": {"id": user_id}}
@@ -274,6 +396,41 @@ async def set_user_roles(
 
 
 # ==================== 角色 ====================
+
+def _norm_dept_ids(v) -> str | None:
+    """把入参 dept_ids（list[int] / JSON 文本 / 逗号串 / None）归一成 JSON 文本或 None。
+
+    存库格式统一为 JSON 数组文本（如 "[1,3]"），读端 app/core/scope.dept_ids_of 按同格式解析，
+    避免"有时存 list 有时存串"导致判据分叉。重复项去重并保序；坏元素丢弃（不放大权限）。
+    """
+    if v is None:
+        return None
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return None
+        try:
+            parsed = json.loads(s)
+        except (ValueError, TypeError):
+            parsed = s.split(",")
+        v = parsed if isinstance(parsed, (list, tuple)) else [parsed]
+    if not isinstance(v, (list, tuple)):
+        raise HTTPException(status_code=422, detail="dept_ids 必须是部门 id 数组")
+    out: list[int] = []
+    for item in v:
+        try:
+            i = int(item)
+        except (TypeError, ValueError):
+            continue
+        if i not in out:
+            out.append(i)
+    return json.dumps(out) if out else None
+
+
+# 数据域取值域：与 schemas/system._norm_data_scope 及 core/scope.DATA_SCOPES 一致
+_DATA_SCOPES = ("all", "dept", "dept_and_sub", "self", "custom")
+
+
 @router.get("/roles", response_model=list[RoleOut])
 async def list_roles(
     _: User = Depends(get_current_user_dep),
@@ -303,7 +460,13 @@ async def create_role(
             detail={"reason": "duplicate", "code": data.code},
         )
         raise HTTPException(status_code=409, detail="角色编码已存在")
-    obj = Role(**data.model_dump())
+    fields = data.model_dump()
+    # dept_ids 归一成 JSON 文本；且只在 data_scope=custom 时保留（其余取值下它无意义，
+    # 留着会让"改回 dept 后白名单还在"变成一颗静默的哑弹）。
+    fields["dept_ids"] = _norm_dept_ids(fields.pop("dept_ids", None))
+    if fields.get("data_scope") != "custom":
+        fields["dept_ids"] = None
+    obj = Role(**fields)
     db.add(obj)
     await db.flush()
     await db.refresh(obj)
@@ -333,12 +496,25 @@ async def update_role(
     if not obj:
         raise NotFoundError("角色不存在")
     data = payload.model_dump(exclude_unset=True)
-    # 改动前的权限串先取出来：只记 after 的话，"这个角色原来有什么权限"读不出来，
-    # 而"权限被悄悄加了一项"正是这类审计要回答的问题。
+    # 改动前的权限串先取出来：只记 after 读不出"原来有什么权限"，而"权限被悄悄加了一项"正是审计要回答的
     permissions_before = obj.permissions
+    # 数据域改动同样进审计：把角色的数据域从 dept 改成 all 是**放大可见范围**的动作。
+    scope_before = (obj.data_scope, obj.dept_ids)
     for key in ("name", "description", "permissions"):
         if key in data and data[key] is not None:
             setattr(obj, key, data[key])
+    # 数据域（0044）：data_scope 显式给值才改（None 表示"不改"）；dept_ids 跟着一起归一并落库。
+    if data.get("data_scope") is not None:
+        scope = data["data_scope"]
+        if scope not in _DATA_SCOPES:
+            raise HTTPException(status_code=422, detail="data_scope 取值非法")
+        obj.data_scope = scope
+    # dept_ids：显式传了才动它；且最终只在 scope=custom 时保留。
+    target_scope = obj.data_scope
+    if "dept_ids" in data:
+        obj.dept_ids = _norm_dept_ids(data["dept_ids"])
+    if target_scope != "custom":
+        obj.dept_ids = None
     await db.flush()
     await db.refresh(obj)
     mark_audit(
@@ -351,6 +527,9 @@ async def update_role(
             "fields": sorted(data.keys()),
             "permissions_before": permissions_before,
             "permissions_after": obj.permissions,
+            "data_scope_before": scope_before[0],
+            "data_scope_after": obj.data_scope,
+            "dept_ids_after": obj.dept_ids,
         },
     )
     return obj
@@ -559,9 +738,7 @@ async def update_menu(
         new_parent = await db.get(Menu, new_parent_id)
         if not new_parent:
             raise NotFoundError("父菜单不存在")
-        # 防环方向：新父亲不能是「被移动菜单自身或其后代」。
-        # 原先取的是 new_parent_id 的后代集再判 menu_id 是否在内 —— 方向反了，
-        # 于是把父菜单挂到自己孩子下会被放行，父子互指成环，整棵子树从树上消失。
+        # 防环方向：新父亲不能是被移动菜单自身或其后代，否则把父挂到自己孩子下会成环、整棵子树消失
         desc_ids = await _descendant_ids(db, menu_id)
         if new_parent_id in desc_ids:
             raise HTTPException(status_code=400, detail="不能把菜单移到自身后代下（成环）")

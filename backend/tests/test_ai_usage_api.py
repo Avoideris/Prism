@@ -118,17 +118,17 @@ async def _seed_rows(db, rows: list[dict]) -> None:
 
 
 # ==================== 1. 权限 ====================
-async def test_query_routes_carry_ai_manage(db):
+async def test_query_routes_carry_ai_usage(db):
     """判据落在**路由依赖树**上：受管前缀下不许有裸奔路由。
 
-    抄"源码里出现过 `require_permission(\"ai:manage\")`"是判据的第二个来源 ——
+    抄"源码里出现过 `require_permission(\"ai:usage\")`"是判据的第二个来源 ——
     路由改了它不跟着动。这里直接问路由自己。（`/usage/export` 的同款钉子
     在 `test_export_csv.py`，这里只管三条查询路由。）
     """
     import app.main as main_module
 
     found: dict[str, list[str]] = {}
-    for r in main_module.app.routes:
+    for r in _effective_routes(main_module.app):
         if getattr(r, "path", "") not in (URL, SUMMARY, DAILY):
             continue
         perms: list[str] = []
@@ -143,7 +143,7 @@ async def test_query_routes_carry_ai_manage(db):
 
     assert set(found) == {URL, SUMMARY, DAILY}, f"路由没注册上：{sorted(found)}"
     for path, perms in found.items():
-        assert perms == ["ai:manage"], f"{path} 的权限点不对：{perms}"
+        assert perms == ["ai:usage"], f"{path} 的权限点不对：{perms}"
 
 
 async def test_without_the_permission_it_is_403(db):
@@ -433,7 +433,7 @@ async def test_summary_groups_by_model_with_null_model_as_own_group(db):
     assert groups[("openai", "m")] == {
         "provider": "openai", "model": "m", "rows": 2,
         "prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12,
-        "gap_rows": 0,
+        "gap_rows": 0, "cost": 0.0,
     }
     assert groups[("claude", "m")]["gap_rows"] == 1
     none_group = groups[(None, None)]
@@ -485,7 +485,7 @@ async def test_daily_aggregates_by_utc_calendar_day(db):
     assert body[0] == {
         "day": "2026-09-01", "rows": 1,
         "prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10,
-        "gap_rows": 0,
+        "gap_rows": 0, "cost": 0.0,
     }
     d2 = body[1]
     assert d2["rows"] == 2, "user 行不该进按天聚合（它永远没有 token）"
@@ -505,3 +505,63 @@ async def test_daily_with_no_matching_rows_is_an_empty_list(db):
     app = _app(db, _User("ai:manage"))
     body = (await _get(app, DAILY, provider="claude")).json()
     assert body == []
+
+
+# ==================== 10. 首末日期（first_day / last_day） ====================
+async def test_summary_first_last_day_follow_the_filters(db):
+    """`first_day`/`last_day` 是当前筛选下最早/最晚有数据的 **UTC 日历日**。
+
+    给前端时间窗的快捷段定界用（ccusage 适配轮）：窗口控件的 min/max 必须来自
+    **数据本身**，不能用"今天"代替 —— 演示库停在 9 月 2 号的话，"近 7 天"该以
+    9 月 2 号为锚，而不是以打开页面的那天为锚（否则老数据窗口里全是空白）。
+    """
+    from datetime import datetime
+    await _seed_rows(
+        db,
+        [
+            {"provider": "openai", "model": "m", "total_tokens": 1,
+             "created_at": datetime(2026, 9, 1, 23, 59)},
+            {"provider": "openai", "model": "m", "total_tokens": 1,
+             "created_at": datetime(2026, 9, 2, 0, 1)},
+            {"provider": "claude", "model": "m", "total_tokens": 1,
+             "created_at": datetime(2026, 8, 20, 12, 0)},
+        ],
+    )
+    app = _app(db, _User("ai:manage"))
+
+    body = (await _get(app, SUMMARY)).json()
+    assert body["first_day"] == "2026-08-20"
+    assert body["last_day"] == "2026-09-02"
+
+    # 与筛选共收窄：只看 openai 时，8 月 20 号那行（claude）不参与定界。
+    narrowed = (await _get(app, SUMMARY, provider="openai")).json()
+    assert narrowed["first_day"] == "2026-09-01"
+    assert narrowed["last_day"] == "2026-09-02"
+
+
+async def test_summary_first_last_day_are_null_on_empty_window(db):
+    """空窗口：两个日期都是 `None`，不是 "None" 字符串、也不是某个默认值。"""
+    await _seed_rows(db, [{"provider": "openai", "model": "m", "total_tokens": 1}])
+    app = _app(db, _User("ai:manage"))
+    body = (await _get(app, SUMMARY, provider="nonexistent")).json()
+    assert body["rows"] == 0
+    assert body["first_day"] is None and body["last_day"] is None
+
+def _effective_routes(router):
+    from types import SimpleNamespace
+    router = getattr(router, "router", router)
+    result = []
+    for route in router.routes:
+        if hasattr(route, "effective_route_contexts"):
+            result.extend(
+                SimpleNamespace(
+                    path=context.path_format,
+                    methods=context.methods,
+                    dependant=context.dependant,
+                    original_route=context.original_route,
+                )
+                for context in route.effective_route_contexts()
+            )
+        else:
+            result.append(route)
+    return result

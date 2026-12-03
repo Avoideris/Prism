@@ -1,17 +1,11 @@
 """UI 用例执行器（基于 Playwright，探测式安装）。
 
-设计对齐 locust_runner 的渐进增强策略：
 - 装了 playwright → 用同步 Playwright API 真跑 UI 步骤（click/fill/check/wait）。
-- 没装 → 每步返回 skipped 并给出安装提示，用例整体 status=skipped（不伪装通过）。
+- 没装 → 每步返回 skipped 并给安装提示，用例整体 status=skipped（不伪装通过）。
 
-UiStep 语义（与前端 case-editor/UI_ACTIONS 一致）：
-    { action: click|fill|check|wait, element_id: int|null, value: str }
-
-element_id 解析由调用方（execution._exec_one）把项目内 Element 查成
-    { id, locator_type, locator_value, name }
-传入 runner 的 run(steps, elements, start_url)。
-
-结果结构与 ApiCaseRunner 对齐（CaseResult/StepResult），便于复用执行回写与 Allure 生成。
+UiStep：{ action: click|fill|check|wait, element_id: int|null, value: str }（与前端 UI_ACTIONS 一致）。
+element_id 由调用方查成 { id, locator_type, locator_value, name } 传入。
+结果结构与 ApiCaseRunner 对齐（CaseResult/StepResult），便于复用回写与 Allure 生成。
 """
 from __future__ import annotations
 
@@ -24,15 +18,15 @@ import tempfile
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 from app.config import settings
 from app.core.child_env import build_child_env
 from app.runner.varsub import join_base_url, render_vars, unresolved_error
 
-# 失败截图不继承步骤超时：会失败的步骤常故意设一两秒超时，而那恰恰最需要一张图。
-# 实测 1.5s 步骤超时下整页截图在 1525ms 抛 TimeoutError，异常又被外层 try 吞掉，
-# 症状是「图静默消失」。
+# 失败截图不继承步骤超时：会失败的步骤常设很短超时，而那恰恰最需要一张图（否则整页截图会超时静默消失）。
 SCREENSHOT_TIMEOUT_MS = 30000
+DEFAULT_NAVIGATION_TIMEOUT_MS = 45000
 
 
 @dataclass
@@ -46,6 +40,8 @@ class UiStepResult:
     duration_ms: int = 0
     assertions: list[dict[str, Any]] = field(default_factory=list)
     artifacts: list[dict[str, str]] = field(default_factory=list)
+    # capture_api 步骤的提取详情：每条 {name, value, ok, jsonpath}，供结果页展示抓到了什么
+    extractions: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -104,11 +100,9 @@ def element_locator(
     variables: dict[str, Any] | None,
     cache: dict[str, str] | None = None,
 ) -> str:
-    """元素引用 → Playwright 表达式。**先渲染变量再编译**。
+    """元素引用 → Playwright 表达式。先渲染变量再编译（否则 ${uid} 拿字面量匹配恒不命中、报"定位不到"）。
 
-    不渲染的话 `//tr[@data-id="${uid}"]` 会拿字面量去匹配，恒不命中，
-    而报错只会说「定位不到」，真因彻底消失。
-    locator_type 是受控枚举，刻意不渲染：渲染它只会造出一个不存在的定位器种类。
+    locator_type 是受控枚举，不渲染。
     """
     if not el:
         return ""
@@ -121,11 +115,9 @@ def inline_locator(
     variables: dict[str, Any] | None,
     cache: dict[str, str] | None = None,
 ) -> str:
-    """步骤内联选择器 → Playwright 表达式（只在没引用元素时才用得上）。
+    """步骤内联选择器 → Playwright 表达式（没引用元素时才用）。
 
-    元素库的意义是复用，不该是「用一次也得先入库」的门槛。
-    空白一律回空串：编译成 `xpath=` 是个合法但恒不命中的表达式，
-    会把「没填」伪装成「没找到」。
+    空白一律回空串：编译成 xpath= 是合法但恒不命中的表达式，会把"没填"伪装成"没找到"。
     """
     if not step:
         return ""
@@ -147,8 +139,7 @@ def step_placeholder_error(
 ) -> str | None:
     """步骤级占位符闸门：未命中就在动手之前判失败（§5.33）。
 
-    定位表达式两条来源都要看：元素引用看 locator_value，没元素时看步骤自己的 selector。
-    漏掉后者的话，`//tr[@id="${uid}"]` 里未命中的变量会退化成「定位不到」。
+    定位表达式两条来源都要看（元素引用 locator_value / 步骤 selector），否则未命中的变量会退化成"定位不到"。
     """
     step = step or {}
     return unresolved_error(
@@ -169,11 +160,8 @@ def step_placeholder_error(
 def _playwright_driver():
     """启动 Playwright 同步驱动，绕开 uvicorn --reload 留下的事件循环策略。
 
-    Windows 上 uvicorn --reload 会把**全局**策略换成 WindowsSelectorEventLoopPolicy，
-    Playwright 同步 API 在自己线程里 new_event_loop() 拿到的就是 Selector 循环，
-    起 node 驱动进程时直接 raise NotImplementedError —— 且该异常 str() 为空串，
-    界面上只剩一条「启动浏览器 失败」，原因一片空白。
-    这里临时换回 Proactor，出来立刻还原（否则会反过来影响 uvicorn 的 reload）。
+    Windows 上 --reload 把全局策略换成 SelectorEventLoop，Playwright 起 node 驱动时 raise
+    NotImplementedError（str() 为空串，界面只剩一句"启动浏览器失败"）。这里临时换回 Proactor、出来还原。
     """
     from playwright.sync_api import sync_playwright
 
@@ -222,11 +210,7 @@ def _launch_error_text(exc: BaseException) -> str:
 
 
 def _locator_diagnosis(page, expr: str) -> str:
-    """超时的三种常见成因分开说：没命中 / 命中多个 / 命中但点不到。
-
-    光一句 Timeout 15000ms 对排查毫无帮助 —— 三种成因的改法完全不同。
-    探测本身绝不能再抛异常（驱动已经没了也要静默返回空串）。
-    """
+    """超时的三种常见成因分开说：没命中/命中多个/命中但点不到（探测本身绝不再抛异常）。"""
     try:
         locator = page.locator(expr)
         count = locator.count()
@@ -265,21 +249,143 @@ def _capture_screenshot(page, case_name: str, case_id: int, idx: int, *, tag: st
         "type": "screenshot",
         "name": filename,
         "path": str(target.resolve()),
-        "url": f"{settings.UPLOAD_PUBLIC_PREFIX}/ui-screenshots/{filename}",
+        "url": f"/execution/screenshots/{filename}",
     }
+
+
+def _capture_masked_screenshot(page, case_name: str, case_id: int, idx: int, *, tag: str, sensitive_locators: list[str]) -> dict[str, str]:
+    selectors = ["input[type='password']", "input[autocomplete='current-password']", "input[autocomplete='new-password']"]
+    selectors.extend(selector for selector in sensitive_locators if selector)
+    saved: list[tuple[Any, list[dict[str, Any]]]] = []
+    try:
+        for selector in dict.fromkeys(selectors):
+            locator = page.locator(selector)
+            states = locator.evaluate_all("els => els.map(el => ({value: el.value, text: el.textContent, cssText: el.style.cssText, isInput: 'value' in el}))")
+            if not states:
+                continue
+            saved.append((locator, states))
+            locator.evaluate_all("els => els.forEach(el => { if ('value' in el) el.value = '********'; else el.textContent = '********'; el.style.setProperty('-webkit-text-security', 'disc', 'important'); el.style.setProperty('color', 'transparent', 'important'); el.style.setProperty('text-shadow', 'none', 'important'); })")
+        return _capture_screenshot(page, case_name, case_id, idx, tag=tag)
+    finally:
+        for locator, states in reversed(saved):
+            locator.evaluate_all("(els, states) => els.forEach((el, i) => { const state = states[i]; if (!state) return; if (state.isInput) el.value = state.value; else el.textContent = state.text; el.style.cssText = state.cssText; })", states)
+
+
+def _parse_scroll_deltas(raw: str) -> tuple[int, int]:
+    """滚动增量 `"dx,dy"` → (dx, dy) 像素。脏值当作不滚 (0, 0)，不抛（与录制侧同口径）。"""
+    text = (raw or "").strip()
+    if not text:
+        return (0, 0)
+    parts = text.split(",")
+
+    def _one(token: str) -> int:
+        try:
+            return int(float(token.strip()))
+        except (TypeError, ValueError):
+            return 0
+
+    dx = _one(parts[0]) if parts else 0
+    dy = _one(parts[1]) if len(parts) > 1 else 0
+    return (dx, dy)
+
+
+# capture_api 的响应缓冲上限：条数 + 单体字节。超限丢最旧/跳过，防长用例把内存吃满。
+_CAPTURE_MAX_ITEMS = 200
+_CAPTURE_MAX_BYTES = 1024 * 1024  # 1MB
+
+
+def _buffer_response(resp: Any, buf: list[dict[str, Any]]) -> None:
+    """page.on('response') 回调：只缓冲 JSON 响应。绝不抛（回调抛异常会污染页面事件循环）。"""
+    try:
+        req = resp.request
+        ctype = (resp.headers or {}).get("content-type", "")
+        if "json" not in ctype.lower():
+            return
+        body = resp.body()  # bytes
+        if body is None or len(body) > _CAPTURE_MAX_BYTES:
+            return
+        import json as _json
+
+        try:
+            parsed = _json.loads(body.decode("utf-8", "replace"))
+        except (ValueError, TypeError):
+            return
+        buf.append(
+            {
+                "url": resp.url,
+                "method": (req.method or "").upper(),
+                "status": resp.status,
+                "json": parsed,
+                "ts": time.time(),
+            }
+        )
+        # 环形：只留最近 N 条
+        if len(buf) > _CAPTURE_MAX_ITEMS:
+            del buf[: len(buf) - _CAPTURE_MAX_ITEMS]
+    except Exception:  # noqa: BLE001 — 任何采集失败都不该打断被测页面
+        pass
+
+
+def _url_matches(pattern: str, url: str) -> bool:
+    """URL 通配匹配：含 * 走 fnmatch（`**/api/*` 这类），否则按子串包含。空模式匹配一切。"""
+    import fnmatch
+
+    pattern = (pattern or "").strip()
+    if not pattern:
+        return True
+    if "*" in pattern or "?" in pattern:
+        # fnmatch 的 * 不跨 /，这里把 ** 归一成 * 再匹配，并额外做一次子串兜底
+        norm = pattern.replace("**", "*")
+        return fnmatch.fnmatch(url, norm) or fnmatch.fnmatch(url, f"*{norm}*")
+    return pattern in url
+
+
+def _find_captured(buf: list[dict[str, Any]], url_pattern: str, method: str) -> dict[str, Any] | None:
+    """从缓冲里取**最近**一条匹配项（符合"我点搜索→抓刚才那次搜索"语义）。"""
+    want_method = (method or "").strip().upper()
+    for item in reversed(buf):
+        if want_method and item["method"] != want_method:
+            continue
+        if _url_matches(url_pattern, item["url"]):
+            return item
+    return None
+
+
+def _apply_api_extractors(payload: Any, extractors: list[dict]) -> tuple[dict[str, Any], list[dict]]:
+    """按 JSONPath 从响应体提取字段。复用 api_runner 的 _jsonpath（通配/下标一致）。
+
+    返回 (variables_update, details)。details 每条 {name, value, ok} 供结果展示。
+    """
+    from app.runner.api_runner import ApiCaseRunner
+
+    out_vars: dict[str, Any] = {}
+    details: list[dict] = []
+    for ex in extractors or []:
+        name = str(ex.get("name") or "").strip()
+        path = str(ex.get("jsonpath") or "").strip()
+        if not name or not path:
+            continue
+        value = ApiCaseRunner._jsonpath(payload, path)
+        ok = value is not None
+        if ok:
+            out_vars[name] = value
+        details.append({"name": name, "value": value, "ok": ok, "jsonpath": path})
+    return out_vars, details
 
 
 def _step_name(idx: int, step: dict, el: dict | None) -> str:
     action = step.get("action", "?")
-    # 没引用元素时退回内联选择器原文：日志里「点击 //button[@id="ok"]」
-    # 比「点击（无元素）」有用得多。
+    # 没引用元素时退回内联选择器原文：日志里显示实际选择器比"（无元素）"有用。
     el_name = el.get("name") if el else ((step.get("selector") or "").strip() or "（无元素）")
     label = {
         "goto": "打开页面",
+        "reload": "刷新当前页面",
         "click": "点击",
         "fill": "输入",
         "clear": "清空",
         "hover": "悬停",
+        "scroll": "滚动",
+        "capture_api": "抓取接口",
         "check": "校验",
         "wait": "等待",
         "screenshot": "截图",
@@ -298,8 +404,7 @@ def _step_name(idx: int, step: dict, el: dict | None) -> str:
 
 
 def _safe_filename(value: str) -> str:
-    # 截图 URL 会经过浏览器、Next rewrite 和 Windows 编码层；文件名只保留 ASCII，
-    # 避免中文路径在部分浏览器/代理链路中变成 404。
+    # 文件名只保留 ASCII：中文路径在部分浏览器/代理链路会变成 404。
     cleaned = re.sub(r"[^0-9A-Za-z._-]+", "-", value).strip("-._")
     return cleaned[:80] or "ui-screenshot"
 
@@ -370,9 +475,7 @@ def _run_ui_assertions(
 def _run_expect_action(page, action: str, locator, value: str, timeout_ms: int) -> dict[str, Any] | None:
     """执行 UI 步骤中的 Playwright expect 动作。
 
-    UI 用例将断言建模为普通步骤（而不是另一个断言面板），这样生成的步骤
-    与 pytest-playwright 中的 ``expect(locator).to_*`` 语义一致，并天然带有
-    Playwright 的自动等待和超时行为。
+    UI 用例把断言建模为普通步骤，与 pytest-playwright 的 expect(locator).to_* 语义一致、天然带自动等待。
     """
     if not action.startswith("expect_"):
         return None
@@ -431,27 +534,37 @@ def run_ui_case(
     """
     result = UiCaseResult(case_id=case.get("id", 0), name=case.get("name", ""))
     start = time.time()
+    # 可变副本：capture_api 步骤会 variables.update() 回写提取结果供后续步骤 ${var} 用。
+    # 复制而非原地改，避免污染调用方（参数化 N 行共享同一 dict 时串值）。
+    variables = dict(variables or {})
+    private_values = [str(value) for key, value in variables.items()
+                      if key in {"AI_LOGIN_USERNAME", "AI_LOGIN_PASSWORD"} and value]
+    sensitive_locators: list[str] = []
+
+    def redact(value: str) -> str:
+        for secret in sorted(private_values, key=len, reverse=True):
+            if secret == value or len(secret) >= 3:
+                value = value.replace(secret, "[已隐藏]")
+        return value
+
     steps_raw = case.get("ui_steps") or []
-    # 作用域 = 整条用例：${$uuid} 在多个步骤里必须同值（跨步骤关联是常态），
-    # 但不能泄漏到下一条用例（参数化跑 N 行会拿到 N 个相同 uuid，撞唯一约束）。
+    # 作用域=整条用例：${$uuid} 多步骤同值，但不泄漏到下条用例（否则参数化 N 行拿 N 个相同 uuid 撞唯一约束）。
     eval_cache: dict[str, str] = {}
     # 录制脚本源码那处刻意不拦：JS 模板串里的 ${x} 是合法源码，在渲染层拒发会把纯录制用例全打死。
     script_source = case.get("script_source") or ""
     script_source = (render_vars(script_source, variables, eval_cache) or "").strip()
     start_url = render_vars(case.get("url") or "", variables, eval_cache) or ""
-    # 判据换成 is_absolute_url（在 join_base_url 里）：旧写法 startswith("http")
-    # 会把 ``httpbin/foo`` 这种相对路径当成完整地址，于是跳过拼接、再报「导航失败」。
+    # 判据用 is_absolute_url（在 join_base_url 里）：startswith("http") 会把 httpbin/foo 当完整地址、跳过拼接。
     start_url = join_base_url(base_url, start_url)
 
-    # 起始页地址未命中 → 在开浏览器之前就判失败。
-    # 此前是拿 ${没命中的名字} 去 goto，报「导航失败」，真因不在报文里。
+    # 起始页地址未命中 → 开浏览器前就判失败（否则拿 ${没命中的名字} 去 goto、报"导航失败"、真因丢失）。
     start_url_error = unresolved_error(
         {"起始页地址": start_url}, variables, aborted="未打开浏览器"
     )
     if start_url_error:
         result.status = "failed"
         result.steps.append(
-            UiStepResult(name="打开起始页", status="failed", error=start_url_error)
+            UiStepResult(name="打开起始页", status="failed", error=redact(start_url_error))
         )
         result.duration_ms = int((time.time() - start) * 1000)
         return result
@@ -466,7 +579,7 @@ def run_ui_case(
                     status="skipped",
                     action=s.get("action", ""),
                     # 值照样渲染：跳过执行不等于跳过取值，日志里要看得出「本该填什么」
-                    value=render_vars(s.get("value", ""), variables, eval_cache) or "",
+                    value=redact(render_vars(s.get("value", ""), variables, eval_cache) or ""),
                     locator=element_locator(el, variables, eval_cache)
                     or inline_locator(s, variables, eval_cache),
                     error="未安装 playwright（pip install playwright && playwright install chromium）",
@@ -477,24 +590,22 @@ def run_ui_case(
         return result
 
 
-    # 有步骤就走步骤引擎，录制脚本只作为「还没被解析成步骤」的老用例的兜底。
-    # 反过来（脚本优先）会让「按录制脚本重新生成步骤」这个功能失去意义：
-    # 用户解析出步骤、逐条编辑，执行时却仍跑那份旧脚本，改了完全不生效。
+    # 有步骤就走步骤引擎，录制脚本只作为未解析成步骤的老用例兜底。
+    # 反过来（脚本优先）会让"按录制脚本重新生成步骤"失去意义（改了步骤却仍跑旧脚本）。
     if script_source and not steps_raw:
         return _run_recorded_pytest(
             case, script_source, headless=headless, browser_channel=browser_channel
         )
 
-    # 相对起始页 + 没有 base_url = 拼不出完整地址，别开浏览器再报「导航失败」。
-    # 排在 playwright 判定与录制分支之后：前者那份「步骤全 skipped + 值已渲染」的结果是
-    # 排查参数化的唯一线索，后者根本不用 start_url。抢在它们前面报都是改判真因。
+    # 相对起始页 + 没有 base_url = 拼不出完整地址，别开浏览器再报"导航失败"。
+    # 排在 playwright 判定与录制分支之后（前者的 skipped 结果是排查参数化的线索，后者不用 start_url）。
     if start_url and not start_url.startswith("http"):
         result.status = "failed"
         result.steps.append(
             UiStepResult(
                 name="打开起始页",
                 status="failed",
-                error=(
+                error=redact(
                     f"起始页地址「{start_url}」是相对路径，但没有可用的 base_url，"
                     "拼不出完整地址（通常是执行时没有选择环境，或所选环境没配 base_url）"
                 ),
@@ -508,24 +619,30 @@ def run_ui_case(
     page = None
     try:
         with _playwright_driver() as p:
-            # channel 为空绝不能拼成空串：Playwright 会拿空串去找一个叫空串的
-            # 发行版并立即失败。不传该关键字才是「用自带内核」。
+            # channel 为空绝不能拼成空串（Playwright 会拿空串去找发行版失败）。不传该关键字才是"用自带内核"。
             launch_kwargs: dict[str, Any] = {"headless": headless}
             if browser_channel:
                 launch_kwargs["channel"] = browser_channel
             browser = p.chromium.launch(**launch_kwargs)
             page = browser.new_page()
             page.set_default_timeout(timeout_ms)
+            # 网络响应缓冲：capture_api 步骤从这里取页面自己发出的匹配请求。
+            # 只收 JSON，单体上限 1MB，环形保留最近 200 条（防内存爆）。
+            captured: list[dict[str, Any]] = []
+            page.on("response", lambda resp: _buffer_response(resp, captured))
 
             if start_url:
                 try:
-                    page.goto(start_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    page.goto(
+                        start_url, wait_until="domcontentloaded",
+                        timeout=max(timeout_ms, DEFAULT_NAVIGATION_TIMEOUT_MS),
+                    )
                 except Exception as exc:  # noqa: BLE001
                     result.status = "failed"
                     result.steps.append(
                         UiStepResult(
                             name="打开起始页", status="failed",
-                            error=f"导航失败: {exc}", duration_ms=0,
+                            error=redact(f"导航失败: {exc}"), duration_ms=0,
                         )
                     )
                     browser.close()
@@ -538,8 +655,7 @@ def run_ui_case(
                 action = s.get("action", "")
                 value = render_vars(s.get("value", "") or "", variables, eval_cache) or ""
 
-                # 元素引用永远优先；没引用元素时才看步骤自己写的选择器。
-                # 两者同时生效会让人以为能叠加，而实际只有一条生效 → 「改了不生效」且毫无线索。
+                # 元素引用永远优先，没引用元素时才看步骤自己的选择器（两者只有一条生效，别以为能叠加）。
                 loc_expr = element_locator(el, variables, eval_cache) or inline_locator(
                     s, variables, eval_cache
                 )
@@ -548,11 +664,10 @@ def run_ui_case(
                 t0 = time.time()
                 sr = UiStepResult(
                     name=name, status="passed", action=action,
-                    locator=loc_expr, value=value,
+                    locator=redact(loc_expr or ""), value=redact(value),
                 )
                 try:
-                    # 占位符闸门：未命中就在动手之前判失败（§5.33），
-                    # 否则字面量会被送进被测系统，真因消失在对方的 4xx 里。
+                    # 占位符闸门：未命中就在动手之前判失败（§5.33），否则字面量送进被测系统、真因消失在 4xx 里。
                     gate = step_placeholder_error(s, el, variables)
                     if gate:
                         raise _PlaceholderError(gate)
@@ -562,27 +677,36 @@ def run_ui_case(
                         if isinstance(step_timeout, (int, float)) and step_timeout > 0
                         else timeout_ms
                     )
+                    navigation_timeout = (
+                        int(step_timeout)
+                        if isinstance(step_timeout, (int, float)) and step_timeout > 0
+                        else max(timeout_ms, DEFAULT_NAVIGATION_TIMEOUT_MS)
+                    )
                     if action == "goto":
                         target_url = value
+                        if not target_url:
+                            legacy_selector = str(s.get("selector") or "").strip()
+                            parsed = urlparse(legacy_selector)
+                            if parsed.scheme.lower() in {"http", "https"} and parsed.hostname:
+                                target_url = legacy_selector
                         target_url = join_base_url(base_url, target_url)
                         if not target_url:
                             raise RuntimeError("打开页面步骤未填写页面地址")
-                        page.goto(target_url, wait_until="domcontentloaded")
+                        sr.value = redact(target_url)
+                        page.goto(target_url, wait_until="domcontentloaded", timeout=navigation_timeout)
+                    elif action == "reload":
+                        page.reload(wait_until="domcontentloaded", timeout=navigation_timeout)
                     elif action == "wait":
                         page.wait_for_timeout(int(value) if value else 0)
                     elif action == "screenshot":
-                        screenshot_dir = Path(settings.UPLOAD_DIR, "ui-screenshots")
-                        screenshot_dir.mkdir(parents=True, exist_ok=True)
-                        stamp = time.strftime("%Y%m%d-%H%M%S")
-                        filename = f"{_safe_filename(result.name)}-{result.case_id}-{stamp}-{i}.png"
-                        target = screenshot_dir / filename
-                        page.screenshot(path=str(target), full_page=True)
-                        sr.artifacts.append({
-                            "type": "screenshot",
-                            "name": filename,
-                            "path": str(target.resolve()),
-                            "url": f"{settings.UPLOAD_PUBLIC_PREFIX}/ui-screenshots/{filename}",
-                        })
+                        sr.artifacts.append(_capture_masked_screenshot(
+                            page, result.name, result.case_id, i, tag="step",
+                            sensitive_locators=sensitive_locators,
+                        ))
+                    elif action in {"slide_drag", "slide_gap"}:
+                        from app.runner.slider import perform_slider
+
+                        sr.assertions.append(perform_slider(page, s, loc_expr, timeout_ms=timeout_ms))
                     elif action.startswith("expect_"):
                         try:
                             expect_result = _run_expect_action(
@@ -596,19 +720,67 @@ def run_ui_case(
                             )
                             if expect_result:
                                 sr.assertions.append(expect_result)
+                                if expect_result.get("status") == "passed":
+                                    try:
+                                        sr.artifacts.append(_capture_masked_screenshot(
+                                            page, result.name, result.case_id, i, tag="passed",
+                                            sensitive_locators=sensitive_locators,
+                                        ))
+                                    except Exception:  # noqa: BLE001
+                                        sr.error = "通过断言已验证，但自动截图未取到"
                         except Exception as exc:  # noqa: BLE001
                             sr.assertions.append({
                                 "type": action.removeprefix("expect_"),
-                                "expected": value,
+                                 "expected": redact(value),
                                 "status": "failed",
-                                "error": str(exc),
+                                 "error": redact(str(exc)),
                             })
                             raise
-                    elif not el or not loc_expr:
+                    elif action == "scroll":
+                        # 两形态：引用了元素就滚到它可见，否则按 value("dx,dy") 整页滚轮。
+                        # 滚动可以不引用元素，所以必须排在「未引用元素定位器」守卫之前。
+                        if loc_expr:
+                            page.locator(loc_expr).scroll_into_view_if_needed()
+                        else:
+                            dx, dy = _parse_scroll_deltas(value)
+                            page.mouse.wheel(dx, dy)
+                    elif action == "capture_api":
+                        # 抓取接口：el 是接口元素（只提供 api_match 匹配条件），
+                        # 提取规则（抽哪些返回字段）来自步骤本身 s["extractors"]。
+                        # 从网络缓冲取最近匹配项，提取返回字段写进 variables 供后续 ${var} 用。
+                        # 排在「未引用元素定位器」守卫之前——接口元素没有 loc_expr。
+                        if not el:
+                            raise RuntimeError(f"步骤「{name}」未引用接口元素")
+                        match = el.get("api_match") or {}
+                        url_pattern = render_vars(str(match.get("url_pattern") or ""), variables, eval_cache) or ""
+                        method = str(match.get("method") or "")
+                        step_to = s.get("timeout_ms")
+                        wait_ms = int(step_to) if isinstance(step_to, (int, float)) and step_to > 0 else timeout_ms
+                        # 点击触发的请求可能还在路上：轮询等待窗口（默认用步骤/全局超时）。
+                        deadline = time.time() + wait_ms / 1000.0
+                        hit = _find_captured(captured, url_pattern, method)
+                        while hit is None and time.time() < deadline:
+                            page.wait_for_timeout(200)
+                            hit = _find_captured(captured, url_pattern, method)
+                        if hit is None:
+                            raise RuntimeError(
+                                f"未抓到匹配接口（{method or '任意'} {url_pattern or '任意URL'}）；"
+                                f"已缓冲 {len(captured)} 条响应"
+                            )
+                        # 提取规则来自步骤（在用例编辑器里配），不再从元素取
+                        extracted, details = _apply_api_extractors(hit["json"], s.get("extractors") or [])
+                        variables.update(extracted)  # ★ 回写供后续步骤 ${var} 渲染
+                        sr.extractions = details
+                        missing = [d["name"] for d in details if not d["ok"]]
+                        if missing:
+                            raise AssertionError(f"接口已抓到但这些字段取不到：{', '.join(missing)}")
+                    elif not loc_expr:
                         raise RuntimeError(f"步骤「{name}」未引用有效元素定位器")
                     elif action == "click":
                         page.click(loc_expr)
                     elif action == "fill":
+                        if value in private_values and loc_expr:
+                            sensitive_locators.append(loc_expr)
                         page.fill(loc_expr, value)
                     elif action == "clear":
                         page.fill(loc_expr, "")
@@ -641,19 +813,18 @@ def run_ui_case(
                         raise AssertionError(failed_assertion.get("error") or "UI 断言失败")
                 except Exception as exc:  # noqa: BLE001
                     sr.status = "failed"
-                    sr.error = _step_error_text(exc, page, loc_expr)
-                    # 占位符失败不截图：闸门在动手之前就拦下了，页面还没变化，
-                    # 而截图在重页面上要十几秒（且会继承不到步骤超时）。
+                    sr.error = redact(_step_error_text(exc, page, loc_expr))
+                    # 占位符失败不截图：闸门在动手前拦下、页面没变化，而重页面截图要十几秒。
                     if not isinstance(exc, _PlaceholderError):
                         try:
                             sr.artifacts.append(
-                                _capture_screenshot(
-                                    page, result.name, result.case_id, i, tag="failure"
+                                _capture_masked_screenshot(
+                                    page, result.name, result.case_id, i, tag="failure",
+                                    sensitive_locators=sensitive_locators,
                                 )
                             )
                         except Exception:  # noqa: BLE001
-                            # 截图失败不能改写真正的失败原因（原因首行永远是真因），
-                            # 但也不能静默——追一句说明。
+                            # 截图失败不改写真因（首行永远是真因），但追一句说明、不静默。
                             sr.error = f"{sr.error}\n（自动截图未取到）"
                 sr.duration_ms = int((time.time() - t0) * 1000)
                 result.steps.append(sr)
@@ -665,7 +836,7 @@ def run_ui_case(
         # 浏览器启动级失败
         result.status = "error"
         result.steps.append(
-            UiStepResult(name="启动浏览器", status="error", error=_launch_error_text(exc))
+            UiStepResult(name="启动浏览器", status="error", error=redact(_launch_error_text(exc)))
         )
 
     if result.steps and result.status == "passed":
@@ -678,10 +849,9 @@ def run_ui_case(
 
 
 def _collect_recorded_artifacts(shots_dir: Path, case_name: str, case_id: int) -> list[dict[str, str]]:
-    """把 pytest-playwright 落在临时目录里的失败截图搬进 uploads。
+    """把 pytest-playwright 落在临时目录里的失败截图搬进 uploads（临时目录 with 块一出去就删）。
 
-    临时目录 with 块一出去就被删了，不搬走等于没截。
-    这里绝不能抛：截图丢了不该把「脚本失败」改判成「执行器出错」。
+    绝不能抛：截图丢了不该把"脚本失败"改判成"执行器出错"。
     """
     out: list[dict[str, str]] = []
     try:
@@ -699,7 +869,7 @@ def _collect_recorded_artifacts(shots_dir: Path, case_name: str, case_id: int) -
                     "type": "screenshot",
                     "name": filename,
                     "path": str(dest.resolve()),
-                    "url": f"{settings.UPLOAD_PUBLIC_PREFIX}/ui-screenshots/{filename}",
+                    "url": f"/execution/screenshots/{filename}",
                 }
             )
     except Exception:  # noqa: BLE001
@@ -722,6 +892,8 @@ def _pytest_playwright_available() -> bool:
         return False
 
 
+
+
 def _run_recorded_pytest(
     case: dict,
     script_source: str,
@@ -738,9 +910,7 @@ def _run_recorded_pytest(
             script_path.write_text(script_source, encoding="utf-8")
             # 截图先落临时目录，成功收编后再拷进 uploads（失败的跑法不该留垃圾在 uploads）
             shots_dir = Path(temp_dir, "artifacts")
-            # codegen 产出的脚本用的是 pytest-playwright 的 page fixture，
-            # 没装该插件时 pytest 只会报 `unrecognized arguments: --headed` 或
-            # `fixture 'page' not found`，两句都看不出真因，所以先自己判一次。
+            # codegen 脚本用 pytest-playwright 的 page fixture，没装时 pytest 报的两句话看不出真因，先自己判一次。
             if not _pytest_playwright_available():
                 step.status = "failed"
                 step.error = (
@@ -765,11 +935,10 @@ def _run_recorded_pytest(
             ]
             if not headless:
                 command.append("--headed")
-            # channel 为空不能拼成 --browser-channel=：pytest-playwright 会拿空串去找
-            # 一个叫空串的发行版。与 chromium.launch 同一个坑。
+            # channel 为空不能拼成 --browser-channel=（会拿空串去找发行版，同 chromium.launch 的坑）。
             if browser_channel:
                 command.append(f"--browser-channel={browser_channel}")
-            # 用例脚本由用户写，pytest 会 import 它：环境里不能留 SECRET_KEY。
+            # 用例脚本由用户写、pytest 会 import 它，环境里不能留 SECRET_KEY。
             env = build_child_env(extra={"PYTHONUTF8": "1"})
             completed = subprocess.run(
                 command,

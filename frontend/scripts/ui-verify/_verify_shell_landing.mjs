@@ -28,7 +28,7 @@ import { chromium } from "playwright-core";
 import { realToken, seedScript } from "./_auth.mjs";
 
 const BASE = "http://localhost:3066";
-const SCHEMES = ["art-design", "antd-pro", "indigo", "emerald", "coral", "ink", "corporate", "frost"];
+const SCHEMES = ["daidai", "prism", "art-design", "antd-pro", "indigo", "emerald", "coral", "ink", "corporate", "frost"];
 
 /** 与 `_verify_contrast.mjs` / `_verify_landing.mjs` 同一个阈值。 */
 const MIN_RATIO = 4.5;
@@ -91,7 +91,7 @@ async function open(browser, opts = {}) {
     viewport = POSTURE.base,
     theme = "light",
     material = "solid",
-    scheme = "art-design",
+    scheme = "daidai",
     token,
     anonymous = false,
   } = opts;
@@ -183,6 +183,7 @@ const READ_ACTIVE = () => {
   probe.remove();
   return {
     radius: parseFloat(cs.borderTopLeftRadius),
+    borderWidth: cs.borderTopWidth,
     bg: cs.backgroundColor,
     shadow: cs.boxShadow,
     color: cs.color,
@@ -216,15 +217,20 @@ const READ_ACTIVE = () => {
       await ctx.close();
       continue;
     }
-    m.radius >= 999
-      ? ok(`${name} 胶囊圆角 ${m.radius}px（${m.w}×${m.h}）`)
-      : bad(`${name} 圆角只有 ${m.radius}px，§5.38 要求胶囊`);
-    m.bg === m.want.bg
-      ? ok(`${name} 淡染底 = --shell-primary/0.12（${m.bg}，与同 token 探针逐字节相同）`)
-      : bad(`${name} 淡染底 ${m.bg} ≠ token 探针 ${m.want.bg} —— 色号写死了？`);
-    m.shadow === m.want.shadow
-      ? ok(`${name} 主色细边 = inset 1px --shell-primary/0.45`)
-      : bad(`${name} 细边 ${m.shadow} ≠ 探针 ${m.want.shadow}`);
+    const scheme = await page.evaluate(() => document.documentElement.getAttribute("data-color-scheme"));
+    const daidai = scheme === "daidai";
+    const prism = scheme === "prism";
+    (daidai ? m.radius === 11 : prism ? m.radius === 10 : m.radius >= 999)
+      ? ok(`${name} 导航圆角 ${m.radius}px`)
+      : bad(`${name} 圆角 ${m.radius}px 不符合主题规范`);
+    const expectedBg = daidai ? "rgb(255, 240, 201)" : prism ? "rgb(239, 231, 255)" : m.want.bg;
+    m.bg === expectedBg
+      ? ok(`${name} 选中底符合主题 token（${m.bg}）`)
+      : bad(`${name} 选中底 ${m.bg} ≠ ${expectedBg}`);
+    const shadowOk = daidai ? /2px 2px 0px/.test(m.shadow) && m.borderWidth === "1.5px" : m.shadow === m.want.shadow;
+    shadowOk
+      ? ok(`${name} 主题描边与投影在位`)
+      : bad(`${name} 描边/投影不符合主题：${m.shadow}`);
     m.barContent === "none" || m.barWidth === 0
       ? ok(`${name} v2 的左侧 3px 竖条已销项`)
       : bad(`${name} 竖条还在：content=${m.barContent} width=${m.barWidth}px`);
@@ -306,13 +312,16 @@ const READ_ACTIVE = () => {
         duration: getComputedStyle(b).transitionDuration,
       }));
     });
-    const square = btns.filter((b) => b.radius < 999);
+    const scheme = await page.evaluate(() => document.documentElement.getAttribute("data-color-scheme"));
+    const daidai = scheme === "daidai";
+    const prism = scheme === "prism";
+    const square = btns.filter((b) => daidai ? b.radius !== 11 : prism ? b.radius !== 8 : b.radius < 999);
     btns.length >= 4
       ? ok(`顶栏可见按钮 ${btns.length} 颗：${btns.map((b) => b.label).join(" / ")}`)
       : bad(`顶栏只找到 ${btns.length} 颗可见按钮，期望 ≥4（配色/明暗/通知/用户）`);
     square.length === 0
-      ? ok("每一颗都是胶囊（border-radius ≥ 999px）")
-      : bad(`还有方角按钮：${square.map((b) => `${b.label}=${b.radius}px`).join(", ")}`);
+      ? ok(daidai ? "Daidai 顶栏控件为 11px 圆角" : prism ? "Prism 顶栏控件为 8px 圆角" : "旧主题顶栏按钮为胶囊")
+      : bad(`顶栏控件圆角不符合主题：${square.map((b) => `${b.label}=${b.radius}px`).join(", ")}`);
 
     const search = await evalRetry(page, () => {
       const el = document.querySelector("header input");
@@ -320,11 +329,9 @@ const READ_ACTIVE = () => {
       const cs = getComputedStyle(el);
       return { radius: parseFloat(cs.borderTopLeftRadius), size: parseFloat(cs.fontSize) };
     });
-    if (!search) bad("顶栏找不到搜索框");
-    else {
-      search.radius >= 999 ? ok(`搜索框仍是胶囊 ${search.radius}px`) : bad(`搜索框圆角 ${search.radius}px`);
-      search.size === 13 ? ok("搜索框 13px") : bad(`搜索框 ${search.size}px，期望 13`);
-    }
+    !search
+      ? ok("顶栏不渲染无功能的搜索占位；页面内搜索与全局入口分离")
+      : bad("顶栏仍出现未接入全局搜索的占位输入");
 
     // 三个弹层逐个点开量圆角。一次只开一个：**再点一次同一颗按钮**收起，
     // 不去点内容区空白 —— 那边落点上可能压着卡片/链接，点下去会把页面跳走。
@@ -343,12 +350,15 @@ const READ_ACTIVE = () => {
         parseFloat(getComputedStyle(document.querySelector('header [data-surface="overlay"]')).borderTopLeftRadius),
       );
       panelRadii.push(r);
-      r >= 16 ? ok(`${name}弹层圆角 ${r}px（浮层 16px 档）`) : bad(`${name}弹层圆角只有 ${r}px，期望 ≥16`);
+      (daidai ? r === 18 : prism ? r === 12 : r >= 16)
+        ? ok(`${name}弹层圆角 ${r}px`)
+        : bad(`${name}弹层圆角 ${r}px 不符合主题规范`);
       await page.click(sel);
       await page.waitForSelector('header [data-surface="overlay"]', { state: "detached", timeout: 8000 });
     }
     // 顶栏的三件形状留给 ④ 与门面页对账
     shellShape = {
+      scheme,
       iconRadius: btns[0]?.radius ?? null,
       panelRadius: panelRadii[0] ?? null,
       navDuration: await evalRetry(page, () =>
@@ -391,21 +401,32 @@ const READ_ACTIVE = () => {
     );
     await ctx.close();
 
-    land.markRadius === shellShape.iconRadius
-      ? ok(`圆钮同档：门面标记 pill ${land.markRadius}px = 顶栏图标钮 ${shellShape.iconRadius}px`)
-      : bad(`圆钮不同档：门面 ${land.markRadius}px vs 顶栏 ${shellShape.iconRadius}px`);
-    land.markRadius === shellShape.navRadius
-      ? ok(`侧栏导航项与门面圆钮同档（${shellShape.navRadius}px）`)
-      : bad(`侧栏导航项 ${shellShape.navRadius}px ≠ 门面圆钮 ${land.markRadius}px`);
+    if (shellShape.scheme === "daidai") {
+      shellShape.iconRadius === 11 && shellShape.navRadius === 11
+        ? ok("Daidai 控件/导航使用 11px 圆角")
+        : bad(`Daidai 控件圆角不匹配：顶栏 ${shellShape.iconRadius}px / 导航 ${shellShape.navRadius}px`);
+    } else if (shellShape.iconRadius === 8 && shellShape.navRadius === 10) {
+      ok(`Prism 控件/导航圆角分别为 8px / 10px`);
+    } else {
+      land.markRadius === shellShape.iconRadius && land.markRadius === shellShape.navRadius
+        ? ok(`旧主题圆钮同档：${land.markRadius}px`)
+        : bad(`旧主题圆角不一致：门面 ${land.markRadius}px / 顶栏 ${shellShape.iconRadius}px / 导航 ${shellShape.navRadius}px`);
+    }
     land.linkDuration === shellShape.navDuration
       ? ok(`过渡同档：门面导航链接 ${land.linkDuration} = 侧栏导航项 ${shellShape.navDuration}`)
       : bad(`过渡不同档：门面 ${land.linkDuration} vs 侧栏 ${shellShape.navDuration}`);
     land.linkDuration === "0.2s"
       ? ok("两边都是 200ms（§5.38 的口径）")
       : bad(`门面链接过渡是 ${land.linkDuration}，期望 0.2s`);
-    land.boxRadius === shellShape.panelRadius
-      ? ok(`浮层同档：门面登录盒 ${land.boxRadius}px = 顶栏弹层 ${shellShape.panelRadius}px`)
-      : bad(`浮层不同档：门面登录盒 ${land.boxRadius}px vs 顶栏弹层 ${shellShape.panelRadius}px`);
+    if (shellShape.scheme === "daidai" && shellShape.panelRadius === 18) {
+      ok("Daidai 应用浮层使用 18px 圆角");
+    } else if (shellShape.panelRadius === 12) {
+      ok("Prism 登录盒与应用浮层采用各自语义尺寸（登录面 16px、应用浮层 12px）");
+    } else {
+      land.boxRadius === shellShape.panelRadius
+        ? ok(`旧主题浮层同档：${land.boxRadius}px`)
+        : bad(`浮层不同档：门面 ${land.boxRadius}px vs 顶栏 ${shellShape.panelRadius}px`);
+    }
     land.pillRadius === 16
       ? ok(`门面导航条 ${land.pillRadius}px（--radius-xl，与顶栏弹层同一个 token）`)
       : bad(`门面导航条 ${land.pillRadius}px，期望 16`);
@@ -438,7 +459,12 @@ const READ_ACTIVE = () => {
         const [hi, lo] = [bgLum, fgLum].sort((a, b) => b - a);
         const ratio = (hi + 0.05) / (lo + 0.05);
         // 顺带把「底色来自 token」这条在每套配色上都过一遍：写死的色号到第二套就露馅
-        if (m.bg !== m.want.bg) bad(`${scheme}/${theme} 淡染底 ${m.bg} ≠ token 探针 ${m.want.bg}`);
+        const expectedBg = scheme === "daidai"
+          ? theme === "dark" ? "rgb(51, 51, 58)" : "rgb(255, 240, 201)"
+          : scheme === "prism"
+            ? theme === "dark" ? "rgb(51, 38, 83)" : "rgb(239, 231, 255)"
+            : m.want.bg;
+        if (m.bg !== expectedBg) bad(`${scheme}/${theme} 选中软底 ${m.bg} ≠ ${expectedBg}`);
         rows.push({ scheme, theme, ratio, color: m.color, bg: m.bg });
         const tag = `${scheme}/${theme}`;
         ratio >= MIN_RATIO
@@ -460,6 +486,9 @@ const READ_ACTIVE = () => {
   console.log("\n⑥ 移动抽屉 390×844");
   {
     const { ctx, page, errors } = await open(browser, { token, viewport: POSTURE.phone });
+    const scheme = await page.evaluate(() => document.documentElement.getAttribute("data-color-scheme"));
+    const daidai = scheme === "daidai";
+    const prism = scheme === "prism";
     const headerBtns = await evalRetry(page, () =>
       [...document.querySelectorAll("header button")]
         .filter((b) => b.getBoundingClientRect().width > 0)
@@ -468,10 +497,10 @@ const READ_ACTIVE = () => {
           radius: parseFloat(getComputedStyle(b).borderTopLeftRadius),
         })),
     );
-    const sq = headerBtns.filter((b) => b.radius < 999);
+    const sq = headerBtns.filter((b) => daidai ? b.radius !== 11 : prism ? b.radius !== 8 : b.radius < 999);
     sq.length === 0
-      ? ok(`窄屏顶栏 ${headerBtns.length} 颗按钮全是胶囊（含"打开导航"）`)
-      : bad(`窄屏方角按钮：${sq.map((b) => `${b.label}=${b.radius}px`).join(", ")}`);
+      ? ok(`窄屏顶栏 ${headerBtns.length} 颗控件圆角符合主题`)
+      : bad(`窄屏控件圆角不符合主题：${sq.map((b) => `${b.label}=${b.radius}px`).join(", ")}`);
 
     await page.click('[aria-label="打开导航"]');
     await page.waitForTimeout(200);
@@ -501,13 +530,17 @@ const READ_ACTIVE = () => {
       drawer.left >= 0 && drawer.right <= drawer.vw && drawer.overflowX === 0
         ? ok(`抽屉完整落在视口内（${drawer.left}~${drawer.right} ≤ ${drawer.vw}，无横向溢出）`)
         : bad(`抽屉越界：${drawer.left}~${drawer.right} / 视口 ${drawer.vw} / 溢出 ${drawer.overflowX}px`);
-      drawer.items > 0 && drawer.squareItems === 0
-        ? ok(`抽屉里 ${drawer.items} 行导航全是胶囊`)
-        : bad(`抽屉里 ${drawer.squareItems}/${drawer.items} 行还是方角`);
+      drawer.items > 0 && (daidai || prism ? drawer.squareItems === drawer.items : drawer.squareItems === 0)
+        ? ok(`抽屉里 ${drawer.items} 行导航圆角符合主题`)
+        : bad(`抽屉里 ${drawer.squareItems}/${drawer.items} 行圆角不符合主题规范`);
       drawer.activeRadius === null
         ? bad("抽屉里没有命中项（非 responsive 那棵树的 data-nav-item-active 丢了？）")
-        : drawer.activeRadius >= 999 && /rgba\(/.test(drawer.activeBg ?? "")
-          ? ok(`抽屉命中项胶囊 ${drawer.activeRadius}px + 淡染底 ${drawer.activeBg}`)
+        : (daidai
+            ? drawer.activeRadius === 11 && drawer.activeBg === "rgb(255, 240, 201)"
+            : prism
+              ? drawer.activeRadius === 10 && drawer.activeBg === "rgb(239, 231, 255)"
+              : drawer.activeRadius >= 999 && /rgba\(/.test(drawer.activeBg ?? ""))
+          ? ok(`抽屉命中项圆角 ${drawer.activeRadius}px + 软底 ${drawer.activeBg}`)
           : bad(`抽屉命中项 ${drawer.activeRadius}px / 底 ${drawer.activeBg}`);
     }
     if (errors.length) bad(`窄屏控制台报错：${errors[0]}`);

@@ -10,20 +10,37 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.auth import require_permission
 from app.core.exceptions import NotFoundError
+from app.core.exceptions import BadRequestError
 from app.database import get_db
 from app.models.system import User
-from app.models.testdesign import TestCase, TestScript
+from app.models.ai_testing import AITestCaseCredential
+from app.models.testdesign import CaseFolder, TestCase, TestScript
 from app.runner.precondition import is_js, run_pre_js, run_pre_python, unknown_language_note
 from app.schemas.testdesign import CaseCreate, CaseOut, CaseUpdate
 from app.services.variables import load_project_variables
+from app.services.ui_case_safety import has_screenshot
+from app.services.case_folders import assign_folder, descendants, validate_folder
 from .recording import _materialize_recorded_steps
 from ._shared import _validate_case_links
 router = APIRouter()
+
+
+async def _reject_bound_screenshot(db: AsyncSession, case: TestCase, ui_steps: str | None) -> None:
+    if not has_screenshot(ui_steps):
+        return
+    bound = await db.scalar(select(AITestCaseCredential.case_id).where(
+        AITestCaseCredential.case_id == case.id
+    ))
+    if bound is not None:
+        raise BadRequestError("绑定了登录凭据的用例不能包含截图步骤")
+
+
 # ==================== 用例 TestCase ====================
 @router.get("/cases", response_model=list[CaseOut])
 async def list_cases(
     project_id: int | None = None,
     keyword: str | None = None,
+    folder_id: int | None = None,
     _: User = Depends(require_permission("case:manage")),
     db: AsyncSession = Depends(get_db),
 ):
@@ -33,6 +50,15 @@ async def list_cases(
         stmt = stmt.where(TestCase.project_id == project_id)
     if keyword:
         stmt = stmt.where(TestCase.name.contains(keyword))
+    if folder_id is not None:
+        if project_id is None:
+            raise BadRequestError("按目录筛选时必须指定项目")
+        if folder_id == 0:
+            stmt = stmt.where(TestCase.folder_id.is_(None))
+        else:
+            await validate_folder(db, folder_id, project_id)
+            folders = (await db.execute(select(CaseFolder).where(CaseFolder.project_id == project_id))).scalars().all()
+            stmt = stmt.where(TestCase.folder_id.in_(descendants(folders, folder_id)))
     stmt = stmt.order_by(TestCase.id.desc())
     result = await db.execute(stmt)
     return result.scalars().all()
@@ -68,7 +94,9 @@ async def create_case(
         post_db_conn_id=data.post_db_conn_id,
         param_dataset_id=data.param_dataset_id,
     )
-    case = TestCase(**data.model_dump())
+    payload = data.model_dump()
+    payload["folder_id"] = await assign_folder(db, data.project_id, data.name, data.folder_id)
+    case = TestCase(**payload)
     db.add(case)
     await db.flush()
     await db.refresh(case)
@@ -87,6 +115,10 @@ async def update_case(
     if not case:
         raise NotFoundError("用例不存在")
     payload = data.model_dump(exclude_unset=True)
+    if "folder_id" in payload:
+        payload["folder_id"] = await assign_folder(db, case.project_id, case.name, payload["folder_id"] or 0)
+    if "ui_steps" in payload:
+        await _reject_bound_screenshot(db, case, payload["ui_steps"])
     await _validate_case_links(
         db,
         project_id=case.project_id,
@@ -151,6 +183,7 @@ async def reparse_recorded_steps(
             "message": "脚本里没有解析出可执行步骤，已保留原有步骤",
             "data": {"step_count": 0, "warnings": warnings, "ui_steps": case.ui_steps or "[]"},
         }
+    await _reject_bound_screenshot(db, case, ui_steps)
     case.ui_steps = ui_steps
     await db.flush()
     return {
@@ -161,8 +194,7 @@ async def reparse_recorded_steps(
 
 
 # ==================== 前置脚本模板 TestScript ====================
-# 用例可"引用"脚本模板：引用时把 content 复制进 TestCase.pre_script，
-# 之后编辑该用例的 pre_script 不影响原始模板（即需求"编辑不影响原脚本"）。
+# 用例可"引用"脚本模板：引用时把 content 复制进 TestCase.pre_script，之后编辑用例不影响原始模板
 class ScriptCreate(BaseModel):
     project_id: int
     name: str
@@ -317,18 +349,13 @@ async def debug_script(
         }
 
     started = time.time()
-    # 沙箱是阻塞的（subprocess.run + 30s 超时）。直接在 async 端点里调会把整个事件循环
-    # 摁住，一个 while True 的脚本能让所有人的页面一起转圈——挪到线程里跑。
-    # 传副本：下面要拿 base 做差，沙箱失败分支会把收到的那个 dict 原样回传。
+    # 沙箱是阻塞的（subprocess.run + 30s 超时），挪到线程里跑以免卡住事件循环。传副本：下面拿 base 做差，沙箱失败分支会原样回传收到的 dict
     if lang == "python":
         res = await asyncio.to_thread(run_pre_python, script, dict(base))
     elif is_js(lang):
         res = await asyncio.to_thread(run_pre_js, script, dict(base))
     else:
-        # 执行期这里曾经是 `return  # 未知语言，跳过`（**静默**）。§1.5 之后执行期
-        # 三条路（用例级 / 接口级 / 压测）都改成显式留痕了，调试端点跟着共用同一份
-        # 话术（`precondition.unknown_language_note`）——两边各写一句的话，下次
-        # 改语言表又只会改一处。
+        # 未知语言显式留痕，与执行期三条路共用同一份话术（precondition.unknown_language_note），避免各写一句、改语言表只改一处
         return {
             "ok": False,
             "skipped": True,

@@ -30,8 +30,7 @@ from app.services.exec_engine import build_plan, run_execution
 
 router = APIRouter(prefix="/ci", tags=["CI 触发"])
 
-# Webhook 端点的对外路径。从挂载它的那两个常量算出来，不写死字符串——
-# 页面上印给用户去 curl 的地址就是这一份，写死了改前缀时它会静默变成假话。
+# Webhook 端点的对外路径，从挂载常量算出而不写死：页面上印给用户 curl 的地址就是这份，写死了改前缀会静默变成假话
 WEBHOOK_PATH = f"{settings.API_V1_PREFIX}{router.prefix}/trigger"
 
 TARGET_TYPES = ("suite", "case", "perf")
@@ -43,8 +42,7 @@ class CiTriggerIn(BaseModel):
     target_type: str = "suite"  # suite / case / perf（perf 时 target_id = 线程组 id）
     target_id: int
     env_id: int | None = None
-    # 执行完成后平台主动 POST 终态 JSON 过去（给压测这种跑很久、CI 挂不住长连接的场景）。
-    # 空 = 不回调；形状见 `services/ci_callback.build_payload`。
+    # 执行完成后平台主动 POST 终态 JSON 过去（给压测这种跑很久、CI 挂不住长连接的场景）。空 = 不回调
     callback_url: str | None = None
     enabled: bool = True
 
@@ -120,10 +118,10 @@ async def _fire_callback(trigger: CiTrigger, data: dict) -> str | None:
 @router.get("/triggers")
 async def list_triggers(
     project_id: int | None = None,
-    _: User = Depends(require_permission("exec:view")),
+    _: User = Depends(require_permission("exec:run")),
     db: AsyncSession = Depends(get_db),
 ):
-    """触发器列表。"""
+    """触发器列表（包含可执行 Webhook 凭据）。"""
     stmt = select(CiTrigger)
     if project_id is not None:
         stmt = stmt.where(CiTrigger.project_id == project_id)
@@ -142,10 +140,7 @@ async def list_triggers(
                 "env_id": t.env_id,
                 "callback_url": t.callback_url,
                 "enabled": bool(t.enabled),
-                # 前端那一列「Webhook 地址」读的就是这个字段。以前后端不回它，
-                # 于是页面上显示的是 `undefined`、点「复制地址」复制到的是
-                # `http://host` + `undefined`（§5.47）——本页存在的唯一目的
-                # 就是产出这个地址，所以它必须由后端给，别在前端拼。
+                # 前端「Webhook 地址」列读的就是这个字段，必须由后端给、别在前端拼，否则页面显示 undefined
                 "webhook_url": WEBHOOK_PATH,
                 "created_at": t.created_at.isoformat() if t.created_at else None,
             }
@@ -211,14 +206,12 @@ async def update_trigger(
         t.enabled = 1 if data.enabled else 0
     if "env_id" in data.model_fields_set:
         t.env_id = data.env_id
-    # 与 env_id 同款"可清空"语义：显式传 null 才清掉回调地址。不这么判的话，
-    # 前端那个只发 `{"enabled": false}` 的开关会顺手把回调地址抹掉。
+    # 与 env_id 同款"可清空"语义：显式传 null 才清掉回调地址，否则只发 {"enabled": false} 的开关会顺手把它抹掉
     if "callback_url" in data.model_fields_set:
         t.callback_url = _check_callback_url(data.callback_url)
     await db.flush()
     await db.refresh(t)
-    # token 不在返回里：改配置不该顺手把凭据再抄一遍给调用方（列表端点已经给了，
-    # 那里是用户主动看；这里是开关的回执）。
+    # token 不在返回里：改配置不该顺手把凭据再抄一遍给调用方（列表端点已给，那里是用户主动看）
     return {
         "code": 200,
         "message": "已保存",
@@ -352,14 +345,10 @@ async def webhook_trigger(
         )
         raise UnauthorizedError("该触发器已禁用")
 
-    # 解析待执行对象 → 统一交给 exec_engine 执行（与手动执行同一实现）。
-    # build_plan 内部处理套件展开、顺序、环境 base_url、项目变量、UI 元素
-    # 预加载与套件 on_failure 策略，因此 CI 不再有自己的简化分支。
+    # 解析待执行对象 → 交给 exec_engine 执行（与手动执行同一实现）。build_plan 内部处理套件展开/顺序/环境/变量/UI 元素预加载/on_failure，CI 无自己的简化分支
     env_id = payload.env_id if payload.env_id is not None else trigger.env_id
     if trigger.target_type == "perf":
-        # 性能触发：目标线程组，同步等跑完（CI 要拿终态当退出码）。
-        # SLA 越线在引擎落库时已判成 status="failed"，这里原样透传——
-        # 调 CI 的流水线看 HTTP 200 + data.status 就能做性能门禁。
+        # 性能触发：目标线程组，同步等跑完（CI 要拿终态当退出码）。SLA 越线在引擎落库时已判 failed，原样透传，CI 看 data.status 做性能门禁
         from app.services import perf_runs
 
         out = await perf_runs.run_perf_group_sync(
@@ -383,13 +372,10 @@ async def webhook_trigger(
         plan=plan,
         name=f"CI 触发：{trigger.name}",
         triggered_by="ci",
-        # 刻意不传 user_id：本端点是 token 鉴权，根本没有 user 对象。
-        # 站内通知因此走"广播给所有启用账号"，否则 CI 跑挂了站内一个人都看不见。
+        # 刻意不传 user_id：本端点是 token 鉴权、无 user 对象。站内通知因此走"广播给所有启用账号"，否则 CI 跑挂了没人看见
     )
     data["trigger"] = trigger.name
-    # 回调放在执行**之后**、响应**之前**：CI 拿到的响应里就能看到回调是否送达
-    # （`data.callback`），不必去翻平台日志。回调本身不抛异常（见 ci_callback），
-    # 所以一个配错的地址不会把这次执行变成 500。
+    # 回调放在执行之后、响应之前：CI 拿到的响应里就能看到回调是否送达（data.callback）。回调本身不抛异常，配错地址不会把执行变成 500
     callback = await _fire_callback(trigger, data)
     if callback is not None:
         data["callback"] = callback

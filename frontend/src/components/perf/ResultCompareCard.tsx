@@ -2,12 +2,12 @@
 
 /**
  * 结果对比卡：勾两条压测结果后，按指标行出对照表 + RPS/平均响应逐秒双曲线。
- * 基准 = 勾选的第一条；指标行定义与曲线系列在 compare_helpers。
+ * 基准 = 勾选的第一条；指标行定义与曲线系列在 compareHelpers。
  */
 import { Columns2, X } from "lucide-react";
 import { Button, Card } from "@/components/ui";
 import { PerfTimelineChart, toCompareRows, deltaPct } from "../../app/(main)/execution/performance/charts";
-import { COMPARE_METRICS, compareSeries } from "@/components/perf/compare_helpers";
+import { COMPARE_METRICS, compareSeries } from "@/components/perf/compareHelpers";
 import { formatDateTime } from "@/lib/utils";
 import type { PerfResultItem } from "@/lib/hooks";
 

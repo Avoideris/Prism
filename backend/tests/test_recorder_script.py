@@ -127,6 +127,41 @@ def test_goto_round_trip():
     ]
 
 
+def test_page_scroll_round_trip():
+    """整页滚轮：无定位器，脚本走 `page.mouse.wheel(dx, dy)`，解析回来是 scroll 步骤且值是 "dx,dy"。"""
+    script, parsed = _record([Action("scroll", value="120,300")])
+    assert parsed.warnings == []
+    assert "page.mouse.wheel(120, 300)" in script
+    assert [(s.action, s.value) for s in parsed.steps] == [("scroll", "120,300")]
+    assert parsed.steps[0].locator is None
+
+
+def test_page_scroll_bad_value_falls_back_to_zero():
+    """滚动像素脏值不炸：当作没滚（0,0），步骤仍被记下来。"""
+    _, parsed = _record([Action("scroll", value="abc")])
+    assert parsed.warnings == []
+    assert [(s.action, s.value) for s in parsed.steps] == [("scroll", "0,0")]
+
+
+def test_element_scroll_round_trip():
+    """滚到元素可见：带定位器，脚本走 `scroll_into_view_if_needed()`，解析回来是 scroll + 该元素。"""
+    spec = locators.build("id", {"value": "footer"})
+    script, parsed = _record([Action("scroll", locator=spec)])
+    assert parsed.warnings == []
+    assert "#footer" in script and "scroll_into_view_if_needed()" in script
+    assert [(s.action, s.value) for s in parsed.steps] == [("scroll", "")]
+    assert parsed.steps[0].locator is not None
+    assert parsed.steps[0].locator.locator_value == "#footer"
+
+
+def test_scroll_action_from_payload_allows_missing_locator():
+    """bridge 上报的整页滚轮没有定位器也要收下（不像 click 那样强制要定位器）。"""
+    action = action_from_payload({"action": "scroll", "value": "0,500"})
+    assert action.action == "scroll"
+    assert action.value == "0,500"
+    assert action.locator is None
+
+
 def test_consecutive_fills_on_same_element_merge_to_last_value():
     """同元素连续输入合并成一步取末值（没人想在步骤里看「输入 a」「输入 ad」）。"""
     spec = locators.build("id", {"value": "user"})

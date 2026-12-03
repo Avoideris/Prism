@@ -40,7 +40,14 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
     // 这四个点是那三域的收口依据，与 seed.DEFAULT_MENUS 的 required_permission 一一对应。
     module: "AI 生态",
     perms: [
-      { key: "ai:manage", label: "AI 对话与模型" },
+      // §3.3：ai:manage 拆成三点。老点保留为兼容别名——0042 迁移已给存量角色补齐三个新点，
+      // 后端过渡期按"新点或旧点"双认；角色都改完后再摘掉这一行。
+      { key: "ai:chat", label: "AI 对话" },
+      { key: "ai:usage", label: "AI 用量查看" },
+      { key: "llm:manage", label: "大模型配置管理" },
+      { key: "mcp:manage", label: "MCP 服务管理" },
+      { key: "mcp:use", label: "使用 MCP 工具" },
+      { key: "ai:manage", label: "AI 生态（旧点·兼容）" },
       { key: "skill:manage", label: "Skills 管理" },
       { key: "kb:manage", label: "知识库管理" },
       { key: "notify:manage", label: "通知配置" },

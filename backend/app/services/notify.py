@@ -1,17 +1,10 @@
 """通知发送服务（邮箱 / 钉钉 / 飞书）。
 
-从 notify 路由下沉而来，供「执行/CI 完成后自动通知」与「手动测试发送」复用，
-避免发送逻辑散落在多处造成不一致。
+只管"怎么发"：SMTP、钉钉/飞书加签、线程池包阻塞 IO、按项目逐条扇出。
+"发不发"（阈值规则）与"发什么"（模板、默认文案、中文口径）在 `notify_rules` 里（留在本模块会成环）。
 
-**本模块只管"怎么发"**：SMTP、钉钉/飞书加签、线程池包阻塞 IO、按项目逐条扇出。
-"发不发"（阈值规则）与"发什么"（完成/失败模板、默认文案、状态/触发方式中文口径）
-都在 `app.services.notify_rules` 里——模板要用同一套口径，留在本模块会让它反向 import
-发送模块成环。
-
-设计点：
-- 同步发送用线程池包裹（SMTP 是阻塞 IO）。
-- 按项目拉取 enabled 通知配置并逐条发送，返回每配置发送结果，单条失败不阻断其它。
-- 规则判成"不发"的配置以 `skipped=True` + 原因出现在结果里，**不静默消失**。
+设计点：SMTP 阻塞 IO 用线程池包裹；按项目拉 enabled 配置逐条发、单条失败不阻断其它；
+规则判"不发"的配置以 `skipped=True` + 原因出现在结果里、不静默消失。
 """
 from __future__ import annotations
 
@@ -29,9 +22,7 @@ import httpx
 
 from app.models.execution import ExecutionRecord, NotifyConfig
 
-# 文案口径与规则都在 notify_rules；这里再导出一次是为了不破坏既有 import 面
-# （`exec_engine` 与测试都从本模块取 `build_exec_message` / `build_exec_inapp`）。
-# 新增代码请直接从 `app.services.notify_rules` 取，别把再导出当成第二个家。
+# 从 notify_rules 再导出一次以不破坏既有 import 面；新增代码请直接从 notify_rules 取。
 from app.services.notify_rules import (  # noqa: F401
     STATUS_LABEL,
     TRIGGER_LABEL,
@@ -157,8 +148,7 @@ async def notify_for_execution(
     from starlette.concurrency import run_in_threadpool
 
     default_content = build_exec_message(record)
-    # 标题走 status_label：邮件主题是最容易漏译的插值点（正文早就译了，主题
-    # 还在发「执行passed」）。收件箱列表里只看得到主题，漏在这儿等于全漏。
+    # 标题走 status_label：邮件主题/收件箱列表最容易漏译（正文早译了、主题还在发「执行passed」）
     subject = f"【ATP】执行{status_label(record.status)} - {record.name}"
 
     results: list[dict[str, Any]] = []

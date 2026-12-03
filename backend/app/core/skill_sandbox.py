@@ -1,38 +1,21 @@
 """技能执行沙箱：给从 git 导入的第三方代码套上资源上限与文件系统边界。
 
-**威胁模型**：技能是用户从 git 导入的第三方仓库，由 ``services/skill_runtime.py``
-以**后端进程同权限**跑在子进程里。此前唯一的约束是超时——也就是说，一个恶意或写坏的
-技能可以吃满内存拖垮整台机器、fork 炸弹、把几十 G 的垃圾写进磁盘，或者读走
-``~/.ssh/id_rsa``、``~/.aws/credentials``、``~/.netrc`` 这类凭据文件。
+威胁模型：技能以后端进程同权限跑在子进程里，此前唯一约束是超时——恶意技能可吃满内存、
+fork 炸弹、写满磁盘，或读走 ~/.ssh、~/.aws、~/.netrc 等凭据。
 
-**本模块能给的边界**（进程级，跨平台，不依赖容器）：
+本模块能给的边界（进程级、跨平台、不依赖容器）：
+1. 资源上限：CPU/内存/进程数/单文件大小。Windows 走 Job Object（ctypes 直调 kernel32），POSIX 走 setrlimit。
+2. 文件系统边界：每次执行开一次性 scratch 目录，TMP/TEMP 与 HOME/USERPROFILE 都指过去（无家目录可读）。
+3. 进程树收尾：Job Object 开 KILL_ON_JOB_CLOSE；POSIX 靠 start_new_session 的进程组。统一走 core.process_tree。
 
-1. **资源上限**：CPU 时间、内存、进程数、单文件大小。
-   Windows 走 Job Object（``ctypes`` 直调 kernel32，不引第三方依赖）；
-   POSIX 走 ``resource.setrlimit``。
-2. **文件系统边界**：每次执行开一个一次性 scratch 目录，把 ``TMP``/``TEMP`` 与
-   ``HOME``/``USERPROFILE`` 都指过去。第三方代码因此**没有家目录可读**，
-   顺手的临时文件也落在跑完即焚的目录里。
-3. **进程树收尾**：Job Object 上开 ``KILL_ON_JOB_CLOSE``，句柄一关整棵树跟着走；
-   POSIX 靠 ``start_new_session`` 的进程组。收尾统一走 ``core.process_tree``。
+给不了的边界（需容器）：网络白名单（allow_network=False 只把代理指黑洞端口，挡不住裸 socket）、
+低权限用户、只读根文件系统。
 
-**本模块给不了的边界**（需容器部署，见 ``docs/项目任务清单_2026-09-13.md`` §1.2）：
-
-- **网络白名单**：进程级没有可移植的网络隔离。``allow_network=False`` 只是把
-  ``HTTP(S)_PROXY`` 指向黑洞端口，挡得住守规矩的 HTTP 客户端，挡不住裸 socket。
-  真要断网得靠容器 ``--network none``。
-- **低权限用户**：Windows 上要 ``CreateProcessWithLogonW``，POSIX 上要 root 才能
-  ``setuid``。都属部署形态问题，不在进程内解决。
-- **只读根文件系统**：同样只能靠容器 ``--read-only``。
-
-**降级原则**：沙箱是加固，不是执行的前置条件。任何一步失败（OS 不给 Job Object、
-rlimit 不可设、容器里没权限）都只降级、不抛错——技能必须仍然能跑起来，否则
-"安全"直接变成了"不可用"。
+降级原则：沙箱是加固不是前置条件，任何一步失败都只降级、不抛错，技能必须仍能跑起来。
 """
 from __future__ import annotations
 
 import ctypes
-import os
 import shutil
 import subprocess
 import sys
@@ -131,11 +114,9 @@ class _JobExtendedLimitInformation(ctypes.Structure):
 
 
 class _WindowsJob:
-    """Job Object 包装：给整棵进程树套上限，并在句柄关闭时连带收掉全部子孙。
+    """Job Object 包装：给整棵进程树套上限，句柄关闭时连带收掉全部子孙。
 
-    为什么用 Job 而不是 ``taskkill /T``：``taskkill`` 靠**当时的父子关系**找树，
-    孙进程一旦自己 ``CreateProcess`` 后父进程退出（或改了父子链），就漏了。
-    Job 是内核级的归属关系，跑不掉。
+    用 Job 而非 taskkill /T：taskkill 靠当时的父子关系找树，孙进程逃父后会漏；Job 是内核级归属。
     """
 
     def __init__(self, handle: int):
@@ -196,12 +177,8 @@ class _WindowsJob:
     def assign(self, process_handle: int) -> bool:
         """把进程收进 Job。
 
-        **竞态说明**：Python 的 ``Popen`` 不支持 ``CREATE_SUSPENDED`` + 恢复主线程
-        （拿不到线程句柄），所以只能在进程起来之后立刻归队。理论上存在"技能在归队
-        前就 fork 出孙进程、那个孙进程逃出 Job"的窗口，但窗口只有 ``Popen`` 返回到
-        ``assign`` 之间那几微秒，而解释器 import 本身就要几十毫秒，实际不可利用。
-        要彻底消除得用 ``STARTUPINFOEX`` 的 ``PROC_THREAD_ATTRIBUTE_JOB_LIST``，
-        复杂度与收益不成比例。
+        竞态：Popen 不支持 CREATE_SUSPENDED，只能进程起来后立刻归队。理论上存在"归队前 fork 的
+        孙进程逃出 Job"的几微秒窗口，但解释器 import 就要几十毫秒，实际不可利用。
         """
         try:
             self._kernel32.AssignProcessToJobObject.argtypes = [
@@ -238,16 +215,11 @@ class _WindowsJob:
 
 # ==================== POSIX：setrlimit ====================
 def _posix_rlimit_hook(limits: SandboxLimits):
-    """返回 ``preexec_fn``：在 fork 之后、exec 之前给子进程设 rlimit。
+    """返回 preexec_fn：在 fork 之后、exec 之前给子进程设 rlimit。
 
-    刻意**不设** ``RLIMIT_NPROC``：它按 **UID** 计数而不是按进程树，后端与技能同 UID，
-    把子进程的 NPROC 压到 64 会让整个用户的 fork 能力被卡死（后端自己都再起不了子进程）。
-    fork 炸弹要挡只能在容器层用 ``--pids-limit``。
-
-    ``preexec_fn`` 在多线程进程里有理论死锁风险（子进程在 malloc 锁上等待）。这里
-    接受该风险：它只在 fork 与 exec 之间运行、只做 syscall，且 POSIX 上本就是容器部署
-    （容器 cgroup 才是硬边界，这层是纵深防御）。要完全规避得把 rlimit 塞进子进程引导
-    脚本，那会改变技能的 ``sys.argv``/``__file__`` 语义，代价更大。
+    不设 RLIMIT_NPROC：它按 UID 计数，后端与技能同 UID，压到 64 会卡死整个用户的 fork。
+    preexec_fn 有理论死锁风险（子进程在 malloc 锁上等待），但只在 fork 与 exec 之间做 syscall，
+    且 POSIX 上本就容器部署（cgroup 才是硬边界，这层是纵深防御）。
     """
 
     def _apply() -> None:
@@ -273,8 +245,8 @@ def _posix_rlimit_hook(limits: SandboxLimits):
 class SkillSandbox:
     """一次技能执行的沙箱句柄。
 
-    生命周期：``begin()`` → ``env_overlay()`` / ``spawn_kwargs()`` → ``adopt(proc)``
-    → ``terminate(proc)`` → ``close()``。除 ``begin`` 外都可安全地在 ``finally`` 里调。
+    生命周期：begin() → env_overlay()/spawn_kwargs() → adopt(proc) → terminate(proc) → close()。
+    除 begin 外都可安全地在 finally 里调。
     """
 
     def __init__(
@@ -302,27 +274,21 @@ class SkillSandbox:
 
     # ---------- 环境 ----------
     def env_overlay(self) -> dict[str, str]:
-        """叠加到 ``build_child_env()`` 之上的环境变量。
-
-        只增不改敏感项：敏感项的清理由 ``core.child_env`` 负责，两者职责不重叠。
-        """
+        """叠加到 build_child_env() 之上的环境变量。只增不改敏感项（敏感项清理归 core.child_env）。"""
         scratch = str(self.scratch_dir)
         overlay = {
             "TMP": scratch,
             "TEMP": scratch,
             "TMPDIR": scratch,
-            # 家目录：第三方代码最现实的凭据外带路径就是 ~/.ssh、~/.aws、~/.netrc、
-            # ~/.git-credentials。直接让它没有家目录可读，比拦语法可靠。
+            # 家目录：让第三方代码没有家目录可读（~/.ssh、~/.aws 等），比拦语法可靠。
             "HOME": scratch,
             "USERPROFILE": scratch,
             "XDG_CACHE_HOME": scratch,
             "XDG_CONFIG_HOME": scratch,
             "XDG_DATA_HOME": scratch,
-            # 字节码别写回技能目录：那目录是仓库里的受管素材，而且下次导入的代码
-            # 可能读到上一版留下的 .pyc。
+            # 字节码别写回技能目录（受管素材，且下次导入可能读到上一版 .pyc）。
             "PYTHONDONTWRITEBYTECODE": "1",
-            # pip 的缓存指到技能目录下的持久位置（不是 scratch）：HOME 被改到 scratch
-            # 后 pip 会每次重下，而重复安装同一 requirements 是常态。
+            # pip 缓存指到技能目录下的持久位置（非 scratch）：否则 HOME 改到 scratch 后每次重下。
             "PIP_CACHE_DIR": str(self.workdir / ".prism-pip-cache"),
         }
         if not self.limits.allow_network:
@@ -369,8 +335,7 @@ class SkillSandbox:
         if self._job is not None:
             self._job.close()
             self._job = None
-        # 子进程可能还有句柄没释放（Windows 上会锁文件），ignore_errors 避免
-        # "清理失败"反过来把一次成功的技能执行变成异常。
+        # 子进程可能还锁着文件（Windows），ignore_errors 避免清理失败把成功执行变成异常。
         shutil.rmtree(self.scratch_dir, ignore_errors=True)
 
 

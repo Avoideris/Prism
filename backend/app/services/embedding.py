@@ -2,16 +2,12 @@
 
 两条向量化通道：
 1. `local-hash`：n-gram 词袋 + 符号哈希的确定性嵌入，256 维、零依赖、可离线。
-2. **绑定到某条大模型配置**的远端 embeddings 接口（OpenAI 兼容 `POST {base_url}/embeddings`），
-   base_url / api_key 全部取自库里那条 LLMConfig，见 `app.services.knowledge.resolve_kb_provider`。
+2. 绑定到某条大模型配置的远端 embeddings 接口（OpenAI 兼容），base_url/api_key 取自库里的 LLMConfig。
 
-远端失败**不再静默回退 local-hash**。旧实现回退过：表面上"向量化成功"，实际库里混进了
-256 维的本地向量，而查询侧一旦用回远端（1536 维），`cosine_similarity` 因长度不等直接返 0 —
-检索永远零命中，且没有任何一处报错。所以这里改成抛 `EmbeddingError`，让调用方把文档标 failed、
-把原因显式回给用户。
+远端失败不静默回退 local-hash：混维度索引会让 cosine 恒返 0、检索零命中且无报错。
+改成抛 `EmbeddingError`，让调用方把文档标 failed、把原因显式回给用户。
 
-向量统一为定长 float 列表，JSON 存 SQLite。**同一知识库的 chunk 与 query 必须同模型同维度**，
-换模型必须重新向量化（见 `POST /knowledge/bases/{id}/revectorize`）。
+向量统一为定长 float 列表存 SQLite。同一知识库的 chunk 与 query 必须同模型同维度，换模型必须重新向量化。
 """
 from __future__ import annotations
 
@@ -21,8 +17,7 @@ from dataclasses import dataclass
 
 from app.core.httpclient import trust_env_for
 
-# 单次远端请求最多塞多少条文本：OpenAI 兼容接口普遍支持 input 数组，
-# 但整包过大容易触发网关的 body 上限，切成小批更稳。
+# 单次远端请求最多塞多少条文本：整包过大易触发网关 body 上限，切小批更稳。
 _REMOTE_BATCH = 32
 _REMOTE_TIMEOUT = 60
 
@@ -31,9 +26,7 @@ LOCAL_MODEL = "local-hash"
 
 class EmbeddingError(RuntimeError):
     """向量化失败（远端不可用、返回体不合规、维度不一致等）。
-
-    刻意是"响亮的失败"：调用方必须据此把文档标 failed 或拒绝这次检索，
-    绝不能兜成 local-hash —— 混维度的索引是静默零命中，事后极难定位。
+    刻意是"响亮的失败"：调用方须据此标 failed 或拒绝检索，绝不能兜成 local-hash（混维度静默零命中难定位）。
     """
 
 
@@ -141,11 +134,7 @@ def embed_batch(provider: EmbeddingProvider, texts: list[str]) -> list[list[floa
 
 
 def _is_remote_embedding_model(model: str) -> bool:
-    """是否走真实 OpenAI Embeddings API（需 settings.OPENAI_API_KEY 配置）。
-
-    仅为兼容"没绑大模型配置、但在 .env 里配了 OPENAI_API_KEY"的老用法保留。
-    新链路请用 EmbeddingProvider + embed_batch。
-    """
+    """是否走真实 OpenAI Embeddings API。仅兼容"没绑配置、但 .env 配了 OPENAI_API_KEY"的老用法。"""
     from app.config import settings
 
     return bool(
@@ -153,29 +142,6 @@ def _is_remote_embedding_model(model: str) -> bool:
         and model.startswith("text-embedding")
         and settings.OPENAI_API_KEY
     )
-
-
-def _embed_openai(text: str, model: str) -> list[float]:
-    """调用 OpenAI Embeddings API 返回真实向量维度。同步 httpx。"""
-    import httpx
-
-    from app.config import settings
-
-    base = (settings.OPENAI_BASE_URL or "https://api.openai.com/v1").rstrip("/")
-    resp = httpx.post(
-        f"{base}/embeddings",
-        headers={"Authorization": f"Bearer {settings.OPENAI_API_KEY}"},
-        json={"input": text, "model": model},
-        timeout=30,
-    )
-    # 同 `_embed_remote_batch`：带上响应体，别让真因停在一个只有状态码的异常名上
-    if resp.status_code >= 400:
-        detail = " ".join(resp.text.split())[:400]
-        raise EmbeddingError(
-            f"embeddings 接口返回 HTTP {resp.status_code}" + (f"：{detail}" if detail else "")
-        )
-    data = resp.json().get("data") or []
-    return list(data[0].get("embedding", [])) if data else []
 
 
 # 本地哈希嵌入维度（256 足够区分中小知识库的语义相似度）
@@ -209,21 +175,11 @@ def _hash_bucket(token: str) -> int:
     return h % EMBED_DIM
 
 
-def embed_text(text: str, model: str = "local-hash") -> list[float]:
-    """将单段文本编码为固定维度向量。
+def embed_text(text: str, model: str = LOCAL_MODEL) -> list[float]:
+    """将单段文本编码为固定维度的 local-hash 向量（256 维、离线、确定性）。
 
-    :param model: "local-hash"（默认，本机离线）或 OpenAI text-embedding-*（需配置 key）。
+    :param model: 仅兼容旧调用；本函数只产 local-hash 向量，远端向量化走 embed_batch。
     """
-    if _is_remote_embedding_model(model):
-        try:
-            vec = _embed_openai(text, model)
-            if vec:
-                return [float(x) for x in vec]
-            return vec  # 远程返回空，回退本地（下方 local-hash）
-        except Exception:  # noqa: BLE001
-            # 远程失败不阻断：回退本地哈希，保证检索可用（旧 chunk 维度需一致才生效）
-            pass
-
     vec = [0.0] * EMBED_DIM
     tokens = _tokenize(text)
     if not tokens:

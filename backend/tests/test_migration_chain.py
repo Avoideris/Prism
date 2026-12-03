@@ -6,12 +6,15 @@
 长出来的，`alembic_version` 表在、里面一行都没有。
 
 所以这里断的不是"命令没报错"（那句话在补 `0000_initial` 之前也能靠"根本没人跑"成立），
-而是**升完的库与 `Base.metadata` 逐表逐列逐索引对得上**；再加一条 head→base→head 的回滚往返。
+而是**升完的库与 `Base.metadata` 逐表逐列逐索引对得上**；再检查重复向前升级不动已有数据。
+
+`0000_initial` 使用当前 metadata 建表，无法重放历史中间态；生产启动只运行
+`alembic upgrade head`。部署恢复依赖部署前备份，不把逐版本 downgrade 当成可用恢复路径。
 
 会红的情形（这才是门禁的价值）：
 - 新增 revision 没加幂等判据 → `0000_initial` 建完就已经在了，再加一次炸在 duplicate column；
 - 新增 revision 加的列不在模型里 → 落到 `_EXTRA_OK` 之外，要作者显式登记；
-- downgrade 只在纸面上成立（本轮就抓到两条）→ 往返那条会红；
+- 重复部署误改已有数据 → 幂等升级那条会红；
 - 新增模型表/列没人建 → 这条门禁**测不出来**（`0000_initial` 走的就是 create_all，
   与模型天然同形）。它测的是"delta 们能不能在已就位的库上安全重放"。
 """
@@ -58,11 +61,6 @@ def _head_revision() -> str:
 def _upgrade_head(db_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{db_path.as_posix()}")
     command.upgrade(_alembic_config(db_path), "head")
-
-
-def _downgrade(db_path: Path, target: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{db_path.as_posix()}")
-    command.downgrade(_alembic_config(db_path), target)
 
 
 def _sync_engine(db_path: Path):
@@ -179,33 +177,22 @@ def test_dev_db_copy_upgrades_to_head(tmp_path, monkeypatch):
     assert (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns), "动到了真库"
 
 
-def test_downgrade_base_round_trip(tmp_path, monkeypatch):
-    """head → base → head 走得通，且回到 base 时表全清。
-
-    `alembic downgrade` 这条路此前**从来没被跑过**（`alembic_version` 一直是空的，
-    根本降不动），所以里面攒了两处只在纸面上成立的 downgrade：
-    - 0014 用裸 `drop_column` 摘 `knowledge_bases.embedding_llm_config_id`，
-      而模型上这列带外键，SQLite 直接拒绝（要走 batch 重建）；
-    - 0004 按写死的名字 `drop_constraint`，SQLite 的外键没有名字。
-    这条门禁就是防这两类东西再长回来——回滚是出事时才用的路，不能等到出事那天才发现它不通。
-    """
-    db_path = tmp_path / "round_trip.db"
+def test_repeated_upgrade_preserves_existing_project(tmp_path, monkeypatch):
+    """重复部署仍只向前升级，不重建已有表或清空业务数据。"""
+    db_path = tmp_path / "repeat_upgrade.db"
     _upgrade_head(db_path, monkeypatch)
-
-    _downgrade(db_path, "base", monkeypatch)
     engine = _sync_engine(db_path)
     try:
-        left = set(inspect(engine).get_table_names()) - {"alembic_version"}
-        assert not left, f"降到 base 之后还剩这些表：{sorted(left)}"
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO projects (name) VALUES ('must-survive')"))
     finally:
         engine.dispose()
-    assert _stamped_version(db_path) is None
 
-    # 再升回去：证明降级留下的不是个升不动的半残库
     _upgrade_head(db_path, monkeypatch)
     assert _stamped_version(db_path) == _head_revision()
     engine = _sync_engine(db_path)
     try:
-        assert set(inspect(engine).get_table_names()) - {"alembic_version"} == set(Base.metadata.tables)
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT name FROM projects")).scalars().all() == ["must-survive"]
     finally:
         engine.dispose()

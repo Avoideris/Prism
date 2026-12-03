@@ -5,6 +5,7 @@
  * 「处理中 · Ns」的秒数按服务端 generation_started_at 算，切页面不归零。
  */
 import { AlertTriangle, CheckCircle2, Loader2, MessageSquare, Plus, Trash2, XCircle } from "lucide-react";
+import { useBulkSelection, BulkToolbar, BulkCheckbox } from "@/components/ui/BulkActions";
 import { Button } from "@/components/ui";
 import { parseServerTime } from "@/lib/utils";
 import type { ChatSessionItem } from "@/lib/hooks";
@@ -23,7 +24,13 @@ export function SessionSidebar({
   onOpen,
   onNew,
   onDelete,
+  onBulkDelete,
+  protectedIds,
+  sendingSessionId,
 }: {
+  onBulkDelete: (id: number) => Promise<void>;
+  protectedIds: Set<number>;
+  sendingSessionId: number | null;
   sessions: ChatSessionItem[] | undefined;
   activeSession: number | null;
   /** 走秒时钟（页面每秒更新一次），处理中秒数用它算 */
@@ -32,8 +39,12 @@ export function SessionSidebar({
   onNew: () => void;
   onDelete: (id: number, e: React.MouseEvent) => void;
 }) {
+  const eligible = (s: ChatSessionItem) => s.generation_status !== "processing" && !s.live && !protectedIds.has(s.id) && sendingSessionId !== s.id;
+  const bulk = useBulkSelection((sessions ?? []).filter(eligible), "ai-chat-sessions");
   return (
       <aside className="lg:w-64 lg:shrink-0 lg:flex lg:flex-col">
+        <BulkToolbar selection={bulk} actions={[{ label: "批量删除会话", danger: true, confirm: "删除所选会话及其消息？正在生成的会话不会删除。", eligible, run: (s) => onBulkDelete(s.id) }]} />
+        <div className="flex flex-wrap gap-2 py-2 lg:hidden">{(sessions ?? []).map((s) => <label key={s.id} className="inline-flex max-w-full items-center gap-1 text-caption"><BulkCheckbox checked={bulk.selected.has(s.id)} onChange={() => bulk.toggle(s.id)} label={"选择" + s.title} disabled={bulk.busy || !eligible(s)} /><span className="truncate">{s.title}</span></label>)}</div>
         {/* <lg chip 行 */}
         <div className="flex items-center gap-2 lg:hidden">
           <Button size="sm" onClick={onNew}>
@@ -67,7 +78,7 @@ export function SessionSidebar({
         </div>
 
         {/* lg+ 完整侧栏 */}
-        <div className="hidden flex-1 flex-col rounded-lg border border-border bg-card lg:flex">
+        <div data-surface="panel" className="hidden flex-1 flex-col rounded-lg border border-border bg-card lg:flex">
           <div className="p-3">
             <Button className="w-full" onClick={onNew}>
               <Plus className="h-4 w-4" /> 新建对话
@@ -88,6 +99,7 @@ export function SessionSidebar({
                       : "text-muted-foreground hover:bg-muted/60")
                   }
                 >
+                  <BulkCheckbox checked={bulk.selected.has(s.id)} onChange={() => bulk.toggle(s.id)} label={"选择" + s.title} disabled={bulk.busy || !eligible(s)} />
                   <MessageSquare className="h-4 w-4 shrink-0 text-faint-foreground" />
                   <span className="flex-1 truncate">{s.title}</span>
                   {s.generation_status === "processing" ? (

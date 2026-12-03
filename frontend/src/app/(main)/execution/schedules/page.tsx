@@ -1,5 +1,7 @@
 "use client";
 
+import { useBulkSelection, BulkToolbar } from "@/components/ui/BulkActions";
+
 import { useMemo, useState } from "react";
 import Link from "next/link";
 import { AlarmClock, Pencil, Play, Plus, ScrollText, Trash2 } from "lucide-react";
@@ -8,6 +10,7 @@ import {
   Card,
   Column,
   EmptyState,
+  Field,
   Input,
   Modal,
   PageHeader,
@@ -31,6 +34,7 @@ import {
   useSchedules,
   useSuites,
 } from "@/lib/hooks";
+import { NoProjectGuide } from "@/components/project/NoProjectGuide";
 
 /** 浏览器多选项。顺序即执行顺序，`none` 就是「不启动本地浏览器」（Playwright 自带无头内核）。 */
 const BROWSER_OPTIONS = [
@@ -90,6 +94,7 @@ export default function SchedulesPage() {
   const activeProject = projectId ?? projects?.[0]?.id ?? null;
 
   const { data: tasks, isLoading } = useSchedules(activeProject);
+  const bulk = useBulkSelection<ScheduleTaskItem>(!activeProject || isLoading ? [] : tasks ?? [], `execution-schedules:${activeProject}`);
   const { data: cases } = useCases(activeProject);
   const { data: suites } = useSuites(activeProject);
   const { data: perfPlans } = usePerfPlans(activeProject);
@@ -104,6 +109,7 @@ export default function SchedulesPage() {
   const [editing, setEditing] = useState<ScheduleTaskItem | null>(null);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [err, setErr] = useState("");
+  const [nameErr, setNameErr] = useState("");
   const [busy, setBusy] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   // 用例类型筛选只在前端内存做：`GET /design/cases` 只认 project_id/keyword，
@@ -155,6 +161,7 @@ export default function SchedulesPage() {
     setEditing(null);
     setForm(EMPTY_FORM);
     setErr("");
+    setNameErr("");
     setOpen(true);
   }
 
@@ -183,11 +190,16 @@ export default function SchedulesPage() {
       workers: row.workers ?? EMPTY_FORM.workers,
     });
     setErr("");
+    setNameErr("");
     setOpen(true);
   }
 
   async function submit() {
     if (!activeProject) return;
+    if (!form.name.trim()) {
+      setNameErr("请输入任务名称");
+      return;
+    }
     setErr("");
     setSaving(true);
     try {
@@ -401,10 +413,15 @@ export default function SchedulesPage() {
         }
       />
 
+      {projects && projects.length === 0 ? (
+        <NoProjectGuide feature="定时任务" />
+      ) : (
+      <>
       <div className="flex items-center gap-3">
         <span className="text-small text-muted-foreground">项目</span>
         <Select
           className="w-56"
+          aria-label="选择项目"
           value={String(activeProject ?? "")}
           onChange={(e) => setProjectId(Number(e.target.value))}
         >
@@ -441,6 +458,18 @@ export default function SchedulesPage() {
         </div>
       ) : null}
 
+      <BulkToolbar selection={bulk} actions={[
+        { label: "批量启用", eligible: (row) => !row.enabled,
+          confirm: (rows) => `确定启用所选 ${rows.length} 个定时任务？`,
+          run: async (row) => { if (!activeProject) throw new Error("请先选择项目"); await updateSchedule(activeProject, row.id, { enabled: true }); } },
+        { label: "批量停用", eligible: (row) => row.enabled,
+          confirm: (rows) => `确定停用所选 ${rows.length} 个定时任务？已开始的执行不会因此中止。`,
+          run: async (row) => { if (!activeProject) throw new Error("请先选择项目"); await updateSchedule(activeProject, row.id, { enabled: false }); } },
+        { label: "批量删除", danger: true,
+          confirm: (rows) => `确定永久删除所选 ${rows.length} 个定时任务？此操作无法撤销。`,
+          run: async (row) => { if (!activeProject) throw new Error("请先选择项目"); await deleteSchedule(activeProject, row.id); } },
+      ]} />
+
       {isLoading ? (
         <p className="text-body text-muted-foreground">加载中…</p>
       ) : (tasks ?? []).length === 0 ? (
@@ -458,7 +487,7 @@ export default function SchedulesPage() {
           }
         />
       ) : (
-        <Table columns={columns} data={tasks ?? []} />
+        <Table columns={columns} data={tasks ?? []} selection={bulk} />
       )}
 
       <Modal
@@ -478,14 +507,17 @@ export default function SchedulesPage() {
         }
       >
         <div className="space-y-5">
-          <label className="block">
-            <span className="mb-1.5 block text-small text-muted-foreground">任务名称</span>
+          <Field label="任务名称" required error={nameErr}>
             <Input
               value={form.name}
-              onChange={(e) => patch({ name: e.target.value })}
+              error={!!nameErr}
+              onChange={(e) => {
+                patch({ name: e.target.value });
+                if (nameErr) setNameErr("");
+              }}
               placeholder="例如：每晚回归"
             />
-          </label>
+          </Field>
 
           <div className="grid grid-cols-2 gap-4">
             <label className="block">
@@ -664,6 +696,7 @@ export default function SchedulesPage() {
               </span>
               <div
                 data-schedule-cases
+                data-surface="panel"
                 className="scrollbar-hover max-h-56 space-y-1.5 overflow-y-auto rounded-lg border border-border bg-card p-3"
               >
                 {visibleCases.length === 0 ? (
@@ -695,6 +728,8 @@ export default function SchedulesPage() {
           ) : null}
         </div>
       </Modal>
+      </>
+      )}
     </div>
   );
 }

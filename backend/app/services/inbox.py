@@ -19,18 +19,13 @@ from app.models.mixins import utcnow
 from app.models.notification import (
     CATEGORY_AI_CHAT,  # noqa: F401  供调用方 from inbox import 用，别删
     CATEGORY_EXECUTION,  # noqa: F401
-    LEVEL_FAILURE,  # noqa: F401
-    LEVEL_SUCCESS,  # noqa: F401
     Notification,
 )
 from app.models.system import User
 
 # 每人保留的通知条数上限。超出后从最旧的开始裁。
-# 铃铛是"最近发生了什么"的提示，不是历史台账——完整历史在执行记录页和 AI 会话列表里，
-# 所以这里按业务要求只留 10 条：**保存的条数与铃铛展示的条数是同一个数**
-# （`api.v1.notifications.list_notifications` 的 limit 默认值直接取本常量）。
-# 两者相等不是巧合而是必须：未读数统计的是全部未读，若保存 200 而只展示 10，
-# 角标就能大于列表条数（点开看到 10 条、角标写 27）。
+# 铃铛是"最近发生了什么"的提示、非历史台账。保存条数与展示条数必须相等：否则未读角标
+# 会大于列表条数（保存 200 只展示 10 时角标能写 27）。list_notifications 的 limit 默认取本常量。
 RETENTION_PER_USER = 10
 
 
@@ -169,30 +164,16 @@ async def push_notification(
     source_id: int | None = None,
     merge: bool = False,
 ) -> None:
-    """写一条站内通知。**永不抛异常、永不使用调用方的 session。**
+    """写一条站内通知。永不抛异常、永不使用调用方的 session。
 
-    为什么自己开 session（照 `ai._write_generation_terminal` 已立的规矩）：
-    本函数的调用点全在关键路径上——`exec_engine.finalize()` 正在回写执行记录状态，
-    `ai.py` 的终态族正在把会话从 processing 改成终态，而后者整段 `except: rollback`
-    兜底。若通知与它们同事务，一次通知写失败（SQLite 写锁、字段超长……）就会连着把
-    **执行状态或生成终态一起回滚掉**，会话从此永久停在 processing——那是 `ai.py`
-    守得最紧的不变量。独立事务让这件事在结构上不可能发生。
-    代价是极端并发下可能丢一条通知：拿"丢通知"换"终态永不被通知拖坏"，方向明确。
-    正文用调用方传进来的内存值拼、不回读库，所以也不依赖调用方是否已 commit。
+    自己开 session：调用点全在关键路径（exec_engine.finalize、ai.py 终态族），与它们同事务时
+    一次通知写失败会连带回滚执行/生成终态、把会话永久卡在 processing。独立事务杜绝此事，
+    代价是极端并发下可能丢一条通知（方向明确）。正文用内存值拼、不回读库，不依赖调用方是否已 commit。
+    `async_session_maker` 在函数体内 import 以便单测 monkeypatch 换库；建 session 本身也在 try 里。
 
-    `async_session_maker` 在**函数体内** import：单测靠
-    `monkeypatch.setattr("app.database.async_session_maker", maker)` 换库，
-    模块顶层 import 会把它钉死在导入时刻的那个对象上。
-
-    连 **建 session 这一步本身**也在 try 里：库挂了 / 连接池耗尽时异常出在
-    `async_session_maker()` 上，若它露在 try 之外，"永不抛异常"就成了有条件的承诺——
-    而这正是通知能反噬终态的那条缝。
-
-    :param merge: 同 ``(user_id, category, level, source_id)`` 的旧条目**就地顶替**
-        而不新增行：更新正文、把 `created_at` 顶到现在、`read_at` 置回未读。
-        AI 会话的成功通知靠它保持"一个会话最多占一行"。合并键**带 level**，
-        所以成功通知不会盖掉同一会话的失败通知。`source_id` 为空时不合并
-        （`source_id IS NULL` 会匹配上所有无源条目，那是错的语义）。
+    :param merge: 同 ``(user_id, category, level, source_id)`` 的旧条目就地顶替而非新增
+        （更新正文、created_at 顶到现在、read_at 置未读）。合并键带 level，成功通知不会盖掉失败通知；
+        `source_id` 为空时不合并（IS NULL 会匹配所有无源条目）。
     """
     try:
         from app.database import async_session_maker

@@ -1,4 +1,5 @@
 "use client";
+import { useBulkSelection, BulkToolbar, BulkCheckbox } from "@/components/ui/BulkActions";
 
 import { useMemo, useState } from "react";
 import { Plus, Trash2, FileCode, Loader2, Pencil } from "lucide-react";
@@ -106,8 +107,10 @@ export function ApiFixtureModal({
   const [draft, setDraft] = useState<Draft>(EMPTY);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [nameErr, setNameErr] = useState("");
 
   const list = useMemo(() => fixtures ?? [], [fixtures]);
+  const bulk = useBulkSelection(open ? list : [], JSON.stringify([projectId, open]));
   const apiName = (id: number | null) =>
     (apis ?? []).find((a) => a.id === id)?.name ?? (id ? `接口 #${id}` : "未选择");
 
@@ -137,7 +140,12 @@ export function ApiFixtureModal({
   }
 
   async function save() {
-    if (!projectId || !draft.name.trim()) return;
+    if (saving || bulk.busy) return;
+    if (!projectId) return;
+    if (!draft.name.trim()) {
+      setNameErr("请输入夹具名称");
+      return;
+    }
     setSaving(true);
     setError("");
     try {
@@ -204,7 +212,7 @@ export function ApiFixtureModal({
 
   return (
     <Modal open={open} onClose={onClose} title="接口夹具（conftest 式共享前后置）" width="max-w-5xl">
-      <div className="flex flex-col gap-5 lg:flex-row">
+      <fieldset disabled={bulk.busy} className="flex min-w-0 flex-col gap-5 lg:flex-row">
         {/* 左：夹具列表 */}
         <div className="w-full shrink-0 space-y-2 lg:w-64">
           <div className="flex items-center justify-between">
@@ -217,6 +225,12 @@ export function ApiFixtureModal({
             </Button>
           </div>
 
+          {editing !== null && <p className="text-caption text-muted-foreground">请先保存或取消编辑，再执行批量操作。</p>}
+          <BulkToolbar selection={bulk} actions={[
+            { label: "批量启用", eligible: () => !saving && editing === null, confirm: "启用所选夹具？它们将在范围内自动执行前后置。", run: (f) => updateApiFixture(f.id, { enabled: 1 }) },
+            { label: "批量禁用", eligible: () => !saving && editing === null, confirm: "禁用所选夹具？范围内用例将不再自动执行它们。", run: (f) => updateApiFixture(f.id, { enabled: 0 }) },
+            { label: "批量删除", eligible: () => !saving && editing === null, danger: true, confirm: "删除所选夹具？范围内用例将不再自动执行这些前后置。", run: async (f) => { await deleteApiFixture(f.id); if (editing === f.id) setEditing(null); } },
+          ]} />
           {isLoading ? (
             <div className="flex items-center gap-2 py-6 text-small text-muted-foreground">
               <Loader2 className="h-4 w-4 animate-spin" />
@@ -239,6 +253,7 @@ export function ApiFixtureModal({
                   }
                 >
                   <div className="flex items-center gap-1.5">
+                    <BulkCheckbox checked={bulk.selected.has(f.id)} onChange={() => bulk.toggle(f.id)} label={"选择" + f.name} disabled={bulk.busy} />
                     <button
                       onClick={() => startEdit(f)}
                       className="min-w-0 flex-1 truncate text-left text-small font-medium text-foreground"
@@ -303,13 +318,24 @@ export function ApiFixtureModal({
 
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1.5 block text-small text-muted-foreground">夹具名称</label>
+                  <label className="mb-1.5 flex items-center gap-1 text-small text-muted-foreground">
+                    夹具名称<span className="text-destructive">*</span>
+                  </label>
                   <Input
                     className="w-full"
                     value={draft.name}
-                    onChange={(e) => patch({ name: e.target.value })}
+                    error={!!nameErr}
+                    onChange={(e) => {
+                      patch({ name: e.target.value });
+                      if (nameErr) setNameErr("");
+                    }}
                     placeholder="如：登录取 token"
                   />
+                  {nameErr && (
+                    <p role="alert" className="mt-1 text-caption text-destructive">
+                      {nameErr}
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label className="mb-1.5 block text-small text-muted-foreground">作用域</label>
@@ -589,7 +615,7 @@ export function ApiFixtureModal({
             </div>
           )}
         </div>
-      </div>
+      </fieldset>
     </Modal>
   );
 }

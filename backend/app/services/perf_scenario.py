@@ -1,17 +1,10 @@
 """压测场景求值：断言 / 提取变量 / 加权轮转——两条引擎（locust 子进程 / httpx）共用。
 
-**为什么独立成模块**：断言与提取的判定逻辑必须与功能测试**同源**（同一个人写的口径，
-"接口调试通过、压测却全失败"这种分叉才不会出现），所以直接复用 `runner/api_runner`
-的实现；但压测侧有两个特殊约束：
+断言与提取的判定逻辑与功能测试同源（复用 `runner/api_runner`），避免"调试通过、压测全失败"的分叉。
+压测侧两个约束：db 类型断言在组装 targets 时就过滤掉（子进程连不了库）；每个虚拟用户各持一份
+variables dict + 轻量 `ApiCaseRunner`（提取的 token 不能串号，variables 存引用、提取即时可见）。
 
-* 子进程连不了库 → `db` 类型断言在 `perf.py` 组装 targets 时就过滤掉，根本不进引擎；
-* 每个虚拟用户要有**自己的变量上下文**（登录接口提取的 token 只属于该用户，不能串号）
-  → 每用户一份 variables dict + 一个轻量 `ApiCaseRunner` 实例。构造是纯 dict 赋值、
-  零 I/O（已核实 `api_runner.ApiCaseRunner.__init__`），且 `self.variables = variables or {}`
-  存的是**引用**——提取结果 update 进这份 dict，断言渲染立即看得见。
-
-用例上下文是纯内存对象，多线程/多 greenlet 各持一个，无共享可变状态（_extract 是
-纯 classmethod，_jsonpath 是手写解析器、无第三方库线程安全问题）。
+用例上下文是纯内存对象，多线程/greenlet 各持一个、无共享可变状态。
 """
 from __future__ import annotations
 
@@ -24,9 +17,7 @@ from app.runner.api_runner import ApiCaseRunner
 # 单条错误摘要的截断长度：top_errors 要在报告里当表格读，整页 traceback 没人看
 ERR_SUMMARY_MAX = 120
 
-# 请求历史样本池上限（View Results Tree 对标）：每条带完整报文（截断后）。
-# 报文体上限放宽到 16KB（JSON API 的错误 payload 常超 4KB，截断会看不到关键信息）；
-# 100 条 × ~16KB ≈ 1.6MB，metrics JSON 可承受；要全量走导出而非内联。
+# 请求历史样本池上限（View Results Tree 对标）：每条带完整报文（截断后），报文体上限 16KB。
 REQUEST_SAMPLES_CAP = 100
 
 
@@ -109,9 +100,7 @@ class UserContext:
         elif is_js(lang):
             res = run_pre_js(script, self.variables)
         else:
-            # 修真（§1.5）：原来这里是 ``return None  # 未知语言，跳过``——**静默删**。
-            # 压测现场最难查的就是"脚本没跑"，因为压测只看吞吐与错误率，一个没生效的
-            # 前置脚本不会让任何指标变红。与用例级/接口级共用同一份话术留痕。
+            # 未知语言不静默删：压测只看吞吐与错误率，没生效的前置脚本不会让任何指标变红，故留痕（§1.5）。
             self.variables["_pre_skipped"] = unknown_language_note(lang)
             return None
         if res.get("skipped"):
@@ -370,10 +359,8 @@ def schedule_from(
             segs.append((t, t + ramp, users, prev))  # ramp 段：从 prev 线性爬到 users
             t += ramp
         else:
-            # **零爬坡跳变**：保留一个零宽段 (t, t, users, prev)——段边界驱动的
-            # 引擎靠它知道"此刻并发要从 prev 跳到 users"；users==prev 的 hold 段
-            # 不产跳变，两种情况由此区分（此前用 hold 段冒充导致跳变丢失，
-            # 用户阶梯 10→20→30…全部不切换——2026-09-09 真机取证）。
+            # 零爬坡跳变：保留零宽段 (t, t, users, prev) 让段边界驱动的引擎知道并发从 prev 跳到 users；
+            # users==prev 的 hold 段不产跳变，两者由此区分（用 hold 段冒充会丢跳变）。
             segs.append((t, t, users, prev))
         if hold > 0:
             segs.append((t, t + hold, users, users))  # hold 段：值恒为 users
@@ -440,8 +427,8 @@ def initial_start(
     segs: list[tuple[float, float, int, int]],
     stepping: bool,
     users: int,
-    spawn_rate: int,
-) -> tuple[int, int]:
+    spawn_rate: float,
+) -> tuple[int, float]:
     """压测起步的 (并发, 加压速率)。
 
     起点：恒并发阶梯（无 ramp 段 → steps 为空）用首段目标；有 step 且首段

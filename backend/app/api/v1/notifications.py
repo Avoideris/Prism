@@ -27,11 +27,8 @@ def _to_dict(n: Notification, source_deleted: bool = False) -> dict:
         "title": n.title,
         "body": n.body,
         "source_id": n.source_id,
-        # 源还在不在。True = **当初有源、现在没了**（记录被删，或 SQLite 把 id 让给了
-        # 新记录），前端据此退化成"只标已读、不跳转"并在行尾写明「已删除」。
-        # 为什么不干脆把 source_id 抹成 null 让前端那条老分支直接生效：
-        # 「当初就没有源」（push_notification 允许 source_id=None）和「源被删了」是两件事，
-        # 抹平之后前端就没法只对后者提示——会把无源通知也标成"已删除"，那是假话。
+        # 源还在不在。True = 当初有源、现在没了（记录被删或 SQLite 复用 id），前端退化成"只标已读、不跳转"并写「已删除」。
+        # 不抹成 null 生效老分支：因为"当初就没有源"（允许 source_id=None）与"源被删了"是两件事，抹平会把无源通知也标成"已删除"
         "source_deleted": source_deleted,
         "read_at": n.read_at,
         "created_at": n.created_at,

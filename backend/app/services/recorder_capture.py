@@ -1,31 +1,24 @@
 """注入页面的录制采集脚本（`add_init_script` 用）。
 
-**为什么是注入式而不是轮询 DOM 差异**：动作必须带「用户当时点的是哪个元素」这一事实，
-而点击/输入事件是唯一可靠来源。注入脚本只负责**汇报事实**：做了什么动作、候选定位器
-有哪些；候选串是否唯一、最终采用哪一个由 bridge 用 Playwright 引擎验证 ——
-页面里的 `querySelectorAll().length` 和 Playwright 的选择器引擎不是同一套语义
-（`role=` / `internal:` 这些引擎只有 Playwright 有）。
+注入式而非轮询 DOM：动作要带"用户点的是哪个元素"，点击/输入事件是唯一可靠来源。注入脚本只汇报事实
+（做了什么、候选定位器有哪些）；候选是否唯一、采用哪一个由 bridge 用 Playwright 引擎验证
+（页面的 querySelectorAll 与 Playwright 选择器引擎语义不同）。
 
-采集口径（与后端 `recorder_script` 的动作词表对齐，多一个就是「录了但步骤里看不见」）：
+采集口径（与 `recorder_script` 动作词表对齐）：
+- 同元素连续 input 合并成一次 fill（失焦/500ms 空闲/下次点击/录制结束时 flush）；
+- Enter/Tab/Escape → press（textarea 里 Enter 是换行）；select → select_option（先 value 再 label）；
+- checkbox/radio → set_checked；单击延后 220ms 上报（双击时撤掉，否则记成 click+click+dblclick）；
+- 滚轮 → scroll（无定位器，value="dx,dy" 像素）：连续滚动在 300ms 空闲内累加合并成一步，
+  下次点击/按键/失焦/录制结束时 flush（没人想在步骤里看到几十条「滚动」）；
+- iframe 内操作与 input[type=file] 无对应动作，照实上报 warning、不静默丢。
 
-- 同元素连续 `input` 合并成一次 `fill`，取最终值；落定时机 = 失焦 / 500ms 空闲 /
-  下一次点击 / 录制结束时由 bridge 主动 flush。
-- `Enter` / `Tab` / `Escape` → `press`（textarea 里的 Enter 是换行，不算按键动作）。
-- `select` → `select_option`（报可见文本：Playwright 的 `select_option` 只给字符串时
-  先按 value 匹配、再退回 label，与 codegen 录制器的口径一致）。
-- `checkbox` / `radio` → `set_checked`，值取 `"true"` / `"false"`。
-- 单击延后 220ms 上报：双击时把它撤掉，否则一次双击会记成 click + click + dblclick。
-- iframe 内的操作与 `input[type=file]` 没有对应步骤动作，**照实上报 warning**，
-  不静默丢（与 codegen_parser「翻不了的就报出来」同一口径）。
-
-脚本在每个 frame 里都会执行；非顶层 frame 一律只报一次 warning 后不再采集：frame 内算出的
-选择器离开了 frame 就没有意义，而 `frame_locator` 明确没有对应步骤动作。
+脚本在每个 frame 执行；非顶层 frame 只报一次 warning 后不再采集（frame 内选择器离开 frame 无意义）。
 """
 from __future__ import annotations
 
 # 采集口径一变就要改这个版本号：它会随会话日志与 ready 事件一起报出来，
 # 出问题时能直接分辨「是页面脚本旧了」还是「是 bridge 旧了」。
-SCRIPT_VERSION = "1"
+SCRIPT_VERSION = "2"
 
 INIT_SCRIPT = r"""
 (function () {
@@ -34,6 +27,7 @@ INIT_SCRIPT = r"""
 
   var FILL_IDLE_MS = 500;
   var CLICK_GRACE_MS = 220;
+  var SCROLL_IDLE_MS = 300;
   var TEXT_MAX = 4096;
   var warned = {};
 
@@ -184,6 +178,8 @@ INIT_SCRIPT = r"""
   var fillTimer = null;
   var pendingClick = null;
   var clickTimer = null;
+  var pendingScroll = null;
+  var scrollTimer = null;
 
   function settleFill() {
     if (fillTimer) { clearTimeout(fillTimer); fillTimer = null; }
@@ -201,6 +197,15 @@ INIT_SCRIPT = r"""
     send({ kind: "action", action: "click", candidates: click.candidates });
   }
 
+  function settleScroll() {
+    if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = null; }
+    if (!pendingScroll) return;
+    var scroll = pendingScroll;
+    pendingScroll = null;
+    // 无定位器：整页滚轮，累加后的像素 delta 作为 value（"dx,dy"）
+    send({ kind: "action", action: "scroll", value: scroll.dx + "," + scroll.dy });
+  }
+
   function isFileInput(el) {
     return el && el.tagName === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "file";
   }
@@ -212,6 +217,7 @@ INIT_SCRIPT = r"""
       return;
     }
     settleFill();
+    settleScroll();
     // 上一次待发的点击落在**另一个**元素上：它不可能是双击的前半，立刻落定，
     // 别再等 220ms —— 等下去会被这次的 pendingClick 顶掉，那一步就凭空消失了
     if (pendingClick && pendingClick.el !== event.target) settleClick();
@@ -266,6 +272,18 @@ INIT_SCRIPT = r"""
 
   document.addEventListener("focusout", settleFill, true);
 
+  // 滚轮：累加 delta，300ms 空闲内合并成一步（下次点击/按键/失焦/录制结束时落定）。
+  // 用的是 DOM wheel 事件 —— bridge 转发的 CDP mouseWheel 会在页面里触发真实 wheel。
+  document.addEventListener("wheel", function (event) {
+    settleFill();
+    settleClick();
+    if (!pendingScroll) pendingScroll = { dx: 0, dy: 0 };
+    pendingScroll.dx += Math.round(event.deltaX || 0);
+    pendingScroll.dy += Math.round(event.deltaY || 0);
+    if (scrollTimer) clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(settleScroll, SCROLL_IDLE_MS);
+  }, true);
+
   document.addEventListener("submit", function () {
     // 提交意味着这次输入结束了：先落定，免得最后一次输入卡在 500ms 空闲里
     settleFill();
@@ -277,6 +295,7 @@ INIT_SCRIPT = r"""
     if (event.key === "Enter" && el && el.tagName === "TEXTAREA") return; // 换行不算按键动作
     settleFill();
     settleClick();
+    settleScroll();
     send({ kind: "action", action: "press", candidates: candidatesFor(el), value: event.key });
   }, true);
 
@@ -284,6 +303,7 @@ INIT_SCRIPT = r"""
   window.__prismFlush = function () {
     settleClick();
     settleFill();
+    settleScroll();
   };
 })();
 """

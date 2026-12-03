@@ -33,6 +33,7 @@ export function PickHistoryDialog({
       onClick={onClose}
     >
       <div
+        data-surface="overlay"
         className="flex max-h-[75vh] w-full max-w-xl flex-col rounded-lg border border-border bg-background shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >

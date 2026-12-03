@@ -2,13 +2,9 @@
 
 import type { ScriptDebugResult } from "@/lib/hooks";
 
-/** 脚本模板调试的结果面板（`ScriptLibraryModal` 编辑态用）。
- *
- * 单独一个文件是为了能单测：跟着 Modal 走的话，测试会连 Monaco 一起 import 进来。
- *
- * `stale=true` 是「结果还在、但脚本已经被改过」——直接把面板清掉更省事，
- * 代价是打错一个字整块诊断就没了；留着又会让人拿旧结果验新脚本。
- * 所以留着、但把「这是改动前那一版的结果」写在脸上。
+/** 脚本模板调试的结果面板（ScriptLibraryModal 编辑态用）。
+ * 单独成文件是为了能单测（跟 Modal 走会连 Monaco 一起 import）。
+ * stale=true = 结果还在但脚本已改：不清掉面板，而是把「这是改动前那一版的结果」标在脸上，避免拿旧结果验新脚本。
  */
 export function ScriptDebugPanel({
   result,

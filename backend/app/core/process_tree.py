@@ -1,17 +1,10 @@
 """子进程的「起」与「杀」：每个子进程自成一个进程组，收的时候整棵树一起收。
 
-为什么单独抽一层：项目里有两处必须「杀整棵进程树」的场景——浏览器录制
-（codegen 外壳 → node driver → chrome）与技能执行（技能脚本 → 它自己起的孙进程）。
-两边原先各写一套、机制却必须完全一致，否则就会漏杀孤儿：只杀外壳的话，chrome 会在
-容器里一直占内存直到重启，技能起的孙进程同理。
-
-两个平台两套机制，**不能混**：
-
-- **Windows**：``taskkill /T`` 顺着父子关系找树（进程组 API 在这里不适用）；
-- **POSIX**：靠 ``start_new_session`` 给的独立进程组，``os.killpg`` 一次全发到。
-
-``taskkill`` 已在 ``tests/test_child_env_guard.py::TRUSTED_ARGV0`` 白名单里（可信二进制、
-命令行由我们自己拼），所以这里的调用点不需要 ``env=build_child_env(...)``。
+两处需要杀整棵树：浏览器录制（codegen → node → chrome）与技能执行（脚本 → 孙进程）。
+只杀外壳会漏杀孤儿（chrome 一直占内存）。两平台两套机制不能混：
+- Windows：taskkill /T 顺父子关系找树；
+- POSIX：靠 start_new_session 的独立进程组，os.killpg 一次全发。
+taskkill 已在 tests/test_child_env_guard.TRUSTED_ARGV0 白名单（可信二进制），调用点不需 env=build_child_env。
 """
 from __future__ import annotations
 
@@ -24,10 +17,8 @@ import sys
 def spawn_kwargs(*, creationflags: int = 0) -> dict[str, object]:
     """启动参数：让子进程自成一个进程组/会话，便于整棵树一起收。
 
-    POSIX 上给 ``start_new_session=True``；Windows 上进程组不参与杀树，只把调用点
-    自己的 ``creationflags``（如 ``CREATE_NO_WINDOW``）原样透传。**不要**在 Windows 上
-    顺手加 ``CREATE_NEW_PROCESS_GROUP``：它对 ``taskkill /T`` 没有帮助，却会让子进程
-    脱离父控制台，平添行为差异。
+    POSIX 给 start_new_session=True；Windows 只透传调用点的 creationflags（如 CREATE_NO_WINDOW）。
+    别在 Windows 上加 CREATE_NEW_PROCESS_GROUP：对 taskkill /T 无帮助，却让子进程脱离父控制台。
     """
     if sys.platform == "win32":
         return {"creationflags": creationflags} if creationflags else {}
@@ -35,10 +26,9 @@ def spawn_kwargs(*, creationflags: int = 0) -> dict[str, object]:
 
 
 def process_group(process: subprocess.Popen) -> int | None:
-    """取子进程自己的进程组 id；拿不到、或者跟后端自己同组就返回 None。
+    """取子进程自己的进程组 id；拿不到、或跟后端同组返回 None。
 
-    同组必须返回 None：那说明 ``start_new_session`` 没生效（比如有人把它删了），
-    这时候 ``killpg`` 会把 uvicorn 自己一起杀掉。
+    同组必须返回 None：说明 start_new_session 没生效，否则 killpg 会把 uvicorn 一起杀。
     """
     try:
         pgid = os.getpgid(process.pid)
@@ -58,12 +48,10 @@ def signal_group(pgid: int, sig: int) -> None:
 
 
 def kill_tree(process: subprocess.Popen, *, grace: float = 8.0) -> None:
-    """杀掉整棵进程树（外壳 + 它起的全部子孙）。
+    """杀掉整棵进程树（外壳 + 全部子孙）。
 
-    先礼后兵：POSIX 上先 ``SIGTERM`` 整组，``grace`` 秒内没退干净再 ``SIGKILL``；
-    Windows 上 ``taskkill /T`` 已经是强杀，没有中间态。
-
-    :param grace: 等 SIGTERM 生效的秒数。给子进程留出写日志/落盘的时间。
+    先礼后兵：POSIX 上先 SIGTERM 整组，grace 秒内没退再 SIGKILL；Windows 上 taskkill /T 直接强杀。
+    :param grace: 等 SIGTERM 生效的秒数，给子进程留写日志/落盘时间。
     """
     if process.poll() is not None:
         return
@@ -95,3 +83,22 @@ def kill_tree(process: subprocess.Popen, *, grace: float = 8.0) -> None:
             process.wait(timeout=3)
         except subprocess.TimeoutExpired:
             pass
+
+
+def reap_after_exit(process: subprocess.Popen, pgid: int | None = None) -> None:
+    """收尾兜底：外壳可能已退，但它起的子孙（chrome/孙进程）可能还活着。
+
+    kill_tree 在外壳已死时直接 return —— 那正是漏杀孤儿的口子。本函数专补这段，可重复调用。
+    - POSIX：外壳一死 getpgid 就查不到，故用启动时捕获的 pgid；组已空则 killpg 抛 ProcessLookupError（已吞）。
+    - Windows：子进程被重挂父后 taskkill /T 找不到 —— 平台限制。外壳还活着时按 pid 再强杀一次。
+    """
+    if sys.platform == "win32":
+        if process.poll() is None:
+            kill_tree(process)
+        return
+    if pgid is None:
+        pgid = process_group(process)
+    if pgid is not None:
+        signal_group(pgid, signal.SIGKILL)
+    elif process.poll() is None:
+        process.kill()

@@ -1,24 +1,12 @@
 /**
- * AI 会话页的「并行 run」状态：每个会话一条，互不干扰。
+ * AI 会话页的「并行 run」状态：每个会话一条，互不干扰。用按 key 索引的 map 取代单值流式态，
+ * 让 A 会话生成时 B 也能发、切会话文字/诊断不串。所有函数都是纯函数（复制后改）。
  *
- * 改之前页面是**单值**流式态（`sending` / `streamText` / `sentAt` / `lastDiag` 各一份），
- * 于是 A 会话在生成时 B 发不出去、切到 B 还会看到 A 的流式文字、A 的诊断会显示在 B 下面。
- * 这里把那些单值换成按 key 索引的 map，所有函数都是纯函数（复制后改），
- * 方便 `runs.test.ts` 直接钉住"A 跑着 B 也能发""文字不串会话"这类回归。
+ * key 两种形态：`s:<id>`（已有会话/重新挂流）、`new:<n>`（新会话未分配 id 时的草稿号）。
+ * key 一旦建出就不再变——拿到头帧只把 sessionId 写进那条 run（bindSession），不搬 key：
+ * setState 更新函数延迟执行，搬 key 会让回调在不存在的 key 上空转。
  *
- * key 的两种形态：
- * * `s:<id>` —— 从已有会话发起 / 重新挂上后台生成时用；
- * * `new:<n>` —— 新会话发第一句时后端还没分配 id，只能先用草稿号。
- *
- * **key 一旦建出来就不再变**：拿到头帧后只把 `sessionId` 写进那条 run（`bindSession`），
- * 不搬 key。这不是风格问题——之前的版本会把 `new:1` 搬到 `s:3`，于是页面那边要跟着
- * 改一个可变的 `let key`；而 `setState(prev => ...)` 的更新函数是**延迟执行**的，
- * 等 React 真跑它时读到的已经是改过的 key，`bindSession` 于是在一个不存在的 key 上
- * 静默空转：草稿 run 永远绑不上会话、发送按钮一直显示"停止"、下一条消息也发不出去。
- * 让 key 不变，页面每个回调都能捕获同一个常量，这类竞态就没有立足之地。
- *
- * 生成本身跑在后端（见 `app/services/chat_runs.py`），本模块只是"这一页当下看到了什么"，
- * 刷新后由数据库和重新挂流补齐，不是唯一真相。
+ * 生成本身跑在后端（app/services/chat_runs.py），本模块只是"这一页当下看到了什么"。
  */
 import type { ChatStreamDiag } from "@/lib/hooks";
 
@@ -92,9 +80,8 @@ export function startRun(
 }
 
 /**
- * 头帧到了：把会话 id 写进这条 run。**key 保持不变**（原因见模块开头）。
- *
- * 同一个会话上若已有别的条目（上一轮的终态残留），一并清掉。
+ * 头帧到了：把会话 id 写进这条 run（key 不变，原因见模块开头）。
+ * 同会话上若有别的残留条目，一并清掉。
  */
 export function bindSession(map: RunMap, key: string, sessionId: number): RunMap {
   const run = map[key];
@@ -163,11 +150,8 @@ export function runForSession(map: RunMap, sessionId: number): ChatRunView | nul
 }
 
 /**
- * 取「新对话」视图自己那条 run。
- *
- * 必须按 key 精确取：不能"随便找一条还没绑定的草稿"——用户在草稿还没拿到 id 时
- * 又点了一次「新建对话」，那条草稿就不属于眼前这个空白页了，借过来会让新页面显示
- * 别人的"停止"按钮、还把这一页的发送给挡住。
+ * 取「新对话」视图自己那条 run。必须按 key 精确取：用户在草稿未拿到 id 时又点「新建对话」，
+ * 那条草稿就不属于眼前这个空白页，借过来会串到别的页面。
  */
 export function runForKey(map: RunMap, key: string | null): ChatRunView | null {
   if (!key) return null;

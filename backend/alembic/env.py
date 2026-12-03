@@ -26,6 +26,29 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+def _widen_version_table(connection) -> None:
+    """把 alembic_version.version_num 放宽到 VARCHAR(64)，仅 MySQL 需要。
+
+    alembic 1.13 在建版本表时把这一列**硬编码**成 String(32)（没有配置项），而本仓库
+    存在 34 字符的 revision id：0011_recorded_scripts_skill_reason。SQLite 不校验
+    VARCHAR 长度，所以开发库一路正常；MySQL 在把 0011 写进版本表的那一刻报
+    1406 Data too long for column 'version_num'，迁移链在 0011 断掉、后端永远起不来。
+
+    alembic 建版本表用的是 checkfirst，这里先按 64 建好（或把已存在的列改宽），
+    它就会直接复用，不会再按 32 重建。放在迁移事务里执行，与其它 DDL 迁移一致。
+    """
+    if connection.dialect.name not in ("mysql", "mariadb"):
+        return
+    connection.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS alembic_version ("
+        " version_num VARCHAR(64) NOT NULL,"
+        " CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num))"
+    )
+    connection.exec_driver_sql(
+        "ALTER TABLE alembic_version MODIFY version_num VARCHAR(64) NOT NULL"
+    )
+
+
 def run_migrations_offline() -> None:
     context.configure(
         url=config.get_main_option("sqlalchemy.url"),
@@ -46,6 +69,7 @@ def run_migrations_online() -> None:
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)
         with context.begin_transaction():
+            _widen_version_table(connection)
             context.run_migrations()
 
 

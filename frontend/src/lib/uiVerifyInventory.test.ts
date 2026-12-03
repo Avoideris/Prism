@@ -101,27 +101,29 @@ describe("§1.11 ui-verify 脚本入库完整性", () => {
   });
 
   // 直接钉住原缺陷：`git ls-files` 不认 = 没有 git 兜底 = 下次清理就被当垃圾扫掉。
-  it("目录里每支 `.mjs` 都已被 git 跟踪", () => {
-    const onDisk = readdirSync(UI_VERIFY)
-      .filter((f) => f.endsWith(".mjs"))
-      .sort();
-    expect(onDisk.length).toBeGreaterThanOrEqual(50);
+  it.skipIf(!existsSync(resolve(ROOT, ".git")) && !existsSync(resolve(ROOT, "../.git")))(
+    "目录里每支 `.mjs` 都已被 git 跟踪", () => {
+      const onDisk = readdirSync(UI_VERIFY)
+        .filter((f) => f.endsWith(".mjs"))
+        .sort();
+      expect(onDisk.length).toBeGreaterThanOrEqual(50);
 
-    // 一次问全目录，别按文件 spawn —— 51 次 git 要 18 秒，一次只要 0.2 秒。
-    const listed = execFileSync("git", ["-C", ROOT, "ls-files", UI_VERIFY_REL], {
-      encoding: "utf-8",
-    })
-      .split("\n")
-      .map((s) => s.trim())
-      .filter((p) => p.endsWith(".mjs"));
-    const tracked = new Set(listed.map((p) => p.slice(p.lastIndexOf("/") + 1)));
-    expect(tracked.size, "git ls-files 一支都没列出来（当前不在 git 仓库里？）").toBeGreaterThanOrEqual(
-      50,
-    );
+      // 一次问全目录，别按文件 spawn —— 51 次 git 要 18 秒，一次只要 0.2 秒。
+      const listed = execFileSync("git", ["-C", ROOT, "ls-files", UI_VERIFY_REL], {
+        encoding: "utf-8",
+      })
+        .split("\n")
+        .map((s) => s.trim())
+        .filter((p) => p.endsWith(".mjs"));
+      const tracked = new Set(listed.map((p) => p.slice(p.lastIndexOf("/") + 1)));
+      expect(tracked.size, "git ls-files 一支都没列出来（当前不在 git 仓库里？）").toBeGreaterThanOrEqual(
+        50,
+      );
 
-    expect(
-      onDisk.filter((n) => !tracked.has(n)),
-      "新加的取证脚本要 `git add`，否则它只是本机的一份临时文件",
-    ).toEqual([]);
-  });
+      expect(
+        onDisk.filter((n) => !tracked.has(n)),
+        "新加的取证脚本要 `git add`，否则它只是本机的一份临时文件",
+      ).toEqual([]);
+    },
+  );
 });

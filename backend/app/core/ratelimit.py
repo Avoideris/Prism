@@ -1,23 +1,15 @@
 """登录失败限流与锁定。
 
-没有这一层时，`/auth/login` 是一个可以无限次尝试的口令预言机：单机每秒几十次、
-分布式更多，而本项目此前的默认超管口令是公开的固定值。即使口令改成随机的，
-无限次尝试本身也把「弱口令」从"用户的疏忽"变成"必然被找到的问题"。
+没有这一层时 /auth/login 是可无限尝试的口令预言机，弱口令必然被找到。
 
-两个维度同时生效，各自解决一类攻击：
+两个维度同时生效：
+- (username, ip)：单账号定点爆破。5 次失败锁 15 分钟。
+- ip：一个来源横扫多个用户名（撞库）。5 分钟内 20 次失败锁 15 分钟。
 
-- ``(username, ip)``：针对单个账号的定点爆破。5 次失败锁 15 分钟。
-- ``ip``：一个来源横扫多个用户名（撞库）。5 分钟内 20 次失败锁 15 分钟。
-
-**状态存哪儿：进程内为主，Redis 可用时自动升级。** 只写 Redis 的方案在本项目里
-是假的安全措施——``docker-compose.yml`` 把 redis 放在 ``profiles: ["redis"]``，
-默认部署根本不启动它，限流会静默失效，比没有更糟。反过来只写进程内则在多 worker
-下每个进程各算一份（阈值实际放大 N 倍），所以 Redis 在时用它做跨进程真值。
-Redis 探测与回退照抄 ``services/exec_stream.py:41-59``：ping 失败即恒定回退、
-不重试，避免热路径上每次请求都去连一个连不上的地址。
-
-**时间源用 ``time.monotonic()``**：``time.time()`` 会被 NTP 校时或手工改钟往回拨，
-那一下会把所有记录变成"未来时间戳"，锁定窗口凭空延长到下次校时。
+状态存哪儿：进程内为主，Redis 可用时自动升级。只写 Redis 不行（默认部署不启动 redis，限流会静默失效）；
+只写进程内则多 worker 下各算一份（阈值放大 N 倍），故 Redis 在时用它做跨进程真值。探测/回退照抄
+services/exec_stream.py：ping 失败即恒定回退不重试。
+时间源用 time.monotonic()：time.time() 会被 NTP/改钟往回拨，把记录变成未来时间戳、锁定窗口凭空延长。
 """
 from __future__ import annotations
 
@@ -70,14 +62,9 @@ async def _get_redis() -> Any:
 def client_ip(request: Any) -> str:
     """取客户端 IP。
 
-    默认**不信**任何代理头：``X-Forwarded-For`` 是请求方随手就能伪造的字段，
-    默认信任它等于给每个攻击者发一把绕过限流的钥匙（每次请求换一个假 IP 即可）。
-    只有部署方在 ``TRUST_PROXY_HEADERS`` 明确声明"我前面确实有个会重写这个头的
-    反代"时才读它。
-
-    注意默认 compose 部署下前端容器会代理后端请求，此时所有请求的 peer IP 都是
-    前端容器的地址 —— IP 维度会退化成"整个前端一个桶"，真正起作用的是 username
-    维度。要让 IP 维度生效，得在反代上正确设置 XFF 并打开 TRUST_PROXY_HEADERS。
+    默认不信任何代理头（X-Forwarded-For 可伪造，信任等于放开限流），仅当 TRUST_PROXY_HEADERS
+    声明前面有会重写该头的反代时才读。注意默认 compose 下 peer IP 恒为前端容器，
+    此时 IP 维度退化成"整个前端一个桶"，真正起作用的是 username 维度。
     """
     if getattr(settings, "TRUST_PROXY_HEADERS", False):
         xff = (request.headers.get("x-forwarded-for") or "").strip()
@@ -137,11 +124,7 @@ async def check_login_allowed(username: str, ip: str) -> int | None:
 
 
 async def _redis_count(redis: Any, key: str, window: int) -> int:
-    """在 Redis 上累计一次失败并返回当前计数；出错返回 0（当作没有跨进程信息）。
-
-    Redis 中途掉线不该让登录接口 500——进程内计数已经生效，这里只是把它升级成
-    跨 worker 的真值。
-    """
+    """在 Redis 上累计一次失败并返回当前计数；出错返回 0（Redis 掉线不该让登录 500，进程内计数已生效）。"""
     try:
         rkey = f"prism:fail:{key}"
         count = int(await redis.incr(rkey))
@@ -166,8 +149,7 @@ async def record_failure(username: str, ip: str) -> None:
     redis = await _get_redis()
 
     for key, limit, window in (
-        # 单账号维度不设滑窗：连续 5 次就锁，中间隔多久都算。定点爆破放慢速度
-        # 不该换来豁免，而成功登录会把计数清零，正常用户不受影响。
+        # 单账号维度不设滑窗：连续 5 次就锁（放慢爆破不换豁免）；成功登录会清零，正常用户不受影响。
         (_user_key(username, ip), MAX_USER_FAILURES, LOCKOUT_SECONDS),
         (_ip_key(ip), MAX_IP_FAILURES, IP_WINDOW_SECONDS),
     ):
@@ -189,8 +171,7 @@ async def record_failure(username: str, ip: str) -> None:
 async def record_success(username: str, ip: str) -> None:
     """登录成功：清掉该账号的失败计数。
 
-    刻意**不清** IP 维度：撞库时攻击者会时不时猜中一个弱口令账号，若一次成功就
-    把整个 IP 的计数清零，等于给他一个免费的重置按钮。
+    不清 IP 维度：撞库时一次猜中就清零整个 IP，等于给攻击者一个免费重置按钮。
     """
     key = _user_key(username, ip)
     _failures.pop(key, None)

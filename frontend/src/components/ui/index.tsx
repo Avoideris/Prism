@@ -4,8 +4,9 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Search as SearchIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { BulkCheckbox, type useBulkSelection } from "./BulkActions";
 
-// 右键菜单原语单独成文件（用到 portal / 视口夹紧 / 键盘导航），此处统一出口
+// 右键菜单原语见 ./ContextMenu，此处统一出口
 export {
   ContextMenu,
   useContextMenu,
@@ -13,10 +14,7 @@ export {
   type ContextMenuState,
 } from "./ContextMenu";
 
-/* ============================================================
-   UI 原语 —— Minimal 极简留白 / token 驱动
-   原则：发丝分层取代厚边框阴影；主色隐身；数字即视觉。
-   ============================================================ */
+/* UI 原语 —— token 驱动的极简控件。 */
 
 /** 页面标题栏：AntD Pro 页头 —— 标题 + 描述 + 右侧操作区。间距收敛。 */
 export function PageHeader({
@@ -48,7 +46,7 @@ export function PageHeader({
           <p className="text-body text-muted-foreground">{description}</p>
         )}
       </div>
-      {/* 换行发生在按钮之间，而不是按钮内部（长描述挤压时不再把「新增接口」折成两行） */}
+      {/* 换行发生在按钮之间，不折断按钮内文案 */}
       {actions && (
         <div className="flex flex-wrap items-center gap-2 sm:justify-end">{actions}</div>
       )}
@@ -75,13 +73,13 @@ export function Button({
     ghost: "text-primary hover:bg-primary/8",
   };
   const sizes = {
-    sm: "h-7 px-2.5 text-small gap-1 rounded-sm",
-    md: "h-8 px-4 text-body gap-1.5 rounded-md",
+    sm: "h-7 px-2.5 text-small gap-1 rounded-md",
+    md: "h-8 px-4 text-body gap-1.5 rounded-sm",
   };
-  // 按钮文案不参与换行：窄容器下整体收缩，不把「新增接口」折成两行
 
   return (
     <button
+      data-ui-control="button"
       className={cn(
         "inline-flex shrink-0 items-center justify-center whitespace-nowrap font-normal transition-[color,background-color,border-color,box-shadow] disabled:pointer-events-none disabled:opacity-40",
         variants[variant],
@@ -95,10 +93,7 @@ export function Button({
   );
 }
 
-/** 连体按钮 C8 —— macOS 工具条 ButtonGroup：首尾外圆角、中间直角、段间 1px 分隔线。
- *  水平排列；选中态用 filter:brightness 收紧而非 scale（scale 是 transform，会破坏玻璃）。
- *  各段圆角按位置覆盖：首段 rounded-l-md、尾段 rounded-r-md、中间段 rounded-none；
- *  段间用 -ml-px + border-l 叠出 1px 缝，与 macOS 工具条的金属分隔线同源。 */
+/** 连体按钮 —— 首尾外圆角、中间直角、段间 1px 分隔线。 */
 export function ButtonGroup<T extends string | number>({
   options,
   value,
@@ -145,7 +140,7 @@ export function ButtonGroup<T extends string | number>({
   );
 }
 
-/** 章节标 —— 发丝开段 + 可选朱砂编号 + h2 + 右侧 action。结构即信息:多数 Card 包裹可被取代。 */
+/** 章节标 —— 发丝开段 + 可选编号 + h2 + 右侧 action。 */
 export function SectionLabel({
   index,
   title,
@@ -168,8 +163,7 @@ export function SectionLabel({
   );
 }
 
-/** 卡片容器 —— AntD 卡片：8px 圆角 + 1px 细边框，极淡阴影由 data-surface 统一给。
- *  lift：hover 时抬到 e3。仅用于可点击卡与指标卡。抬起只动阴影不动 transform（transform 会破坏玻璃）。 */
+/** 卡片容器 —— 8px 圆角 + 1px 边框。lift：hover 抬到 e3，只动阴影不动 transform。 */
 export function Card({
   children,
   className,
@@ -191,41 +185,31 @@ export function Card({
   );
 }
 
-/**
- * 状态 → 中文。**唯一来源**（§1.12g 从 `StatusBadge` 内部提出来）。
- *
- * 提出来的理由：执行记录的筛选框也要显示同一套中文 —— 各写一份的话，
- * 列表里显示「排队中」而筛选框里显示 `queued`，用户对不上是同一个东西；
- * 而且两份表会各自漏键（`error` 就这么在界面上以英文原值露过一次）。
- *
- * `?? status` 的兜底把认不出的值**原样透出**（而不是"未知"）：新增枚举时
- * 露出原值才有人来补一行 —— 这是本仓对枚举文案的统一处置。
- */
+/** 状态 → 中文，全站唯一来源。`?? status` 把未知值原样透出，便于补键。 */
 export const STATUS_LABELS: Record<string, string> = {
   passed: "通过",
   installed: "已安装",
   completed: "已完成",
   failed: "失败",
-  // error 此前没进这张表：`?? status` 会把它原样渲染成英文 `error`，
-  // 而且落到灰色兜底色上——一个跑挂了的执行显示成中性灰，语言和严重度一起错。
-  // 执行记录的状态枚举是 pending / queued / running / passed / failed / error
-  // （见后端 `core/exec_vocab.py::EXEC_STATUSES`）。
+  // 执行状态枚举：pending/queued/running/passed/failed/error（后端 core/exec_vocab.py）
   error: "错误",
   running: "运行中",
   processing: "处理中",
   queued: "排队中",
   pending: "待完成",
   idle: "未启用",
+  // 施压机状态（perf_agents.status）：三态讲的是「这台还能不能干活」，与执行状态同表不同轴。
+  online: "在线",
+  busy: "在跑",
+  offline: "掉线",
 };
 
-/** 取状态的中文文案。筛选框、详情弹窗等**一律走这个**，别在别处再写一张表。 */
+/** 取状态中文文案；各处一律走这个。 */
 export function statusLabel(status: string): string {
   return STATUS_LABELS[status] ?? status;
 }
 
-/** 状态徽章 C9 —— macOS 药丸：rounded-full + 状态色圆点 + 低饱和底，替代方形 tag。
- *  running 仍走朱砂生命色：圆点保留脉冲（既是状态色又显"活着"），其余状态圆点静止。
- *  底色降到 /8 tint，药丸在密集表格里不抢列宽。 */
+/** 状态徽章 —— 药丸 + 状态色圆点；running 圆点脉冲，其余静止。 */
 export function StatusBadge({ status }: { status: string }) {
   const map: Record<string, string> = {
     passed: "bg-success/8 text-success",
@@ -236,22 +220,24 @@ export function StatusBadge({ status }: { status: string }) {
     已完成: "bg-success/8 text-success",
     failed: "bg-destructive/8 text-destructive",
     失败: "bg-destructive/8 text-destructive",
-    // error = 跑挂了（非断言失败），与 failed 分色：notify 那边同样是 ⚠️ vs ❌
+    // error = 跑挂了（非断言失败），与 failed 分色
     error: "bg-warning/8 text-warning",
     错误: "bg-warning/8 text-warning",
     running: "bg-vermilion/8 text-vermilion",
     运行中: "bg-vermilion/8 text-vermilion",
     processing: "bg-vermilion/8 text-vermilion",
     处理中: "bg-vermilion/8 text-vermilion",
-    // queued = 已入执行队列、等消费循环认领（§1.3）。与 pending 同属"还没跑"，但语义
-    // 不同：pending 是"建了行但没进队列"（老库遗留 / CI 同步路径），queued 是"排上队了，
-    // 马上会跑"。用 accent 区分，否则密集表格里两种"没跑"看起来一模一样。
+    // queued=已入队待认领；pending=建了行但没进队列。用 accent 区分两种"没跑"。
     queued: "bg-accent/8 text-accent",
     排队中: "bg-accent/8 text-accent",
     pending: "bg-muted text-muted-foreground",
     待执行: "bg-muted text-muted-foreground",
     待完成: "bg-muted text-muted-foreground",
     idle: "bg-muted text-muted-foreground",
+    // 在线=健康、可被派活（绿）；在跑=正在施压（朱红，与 running 同档）；掉线=失联（红）。
+    online: "bg-success/8 text-success",
+    busy: "bg-vermilion/8 text-vermilion",
+    offline: "bg-destructive/8 text-destructive",
     未启用: "bg-muted text-muted-foreground",
   };
   const dot: Record<string, string> = {
@@ -275,16 +261,18 @@ export function StatusBadge({ status }: { status: string }) {
     待执行: "bg-muted-foreground/50",
     待完成: "bg-muted-foreground/50",
     idle: "bg-muted-foreground/50",
+    online: "bg-success",
+    busy: "bg-vermilion",
+    offline: "bg-destructive",
     未启用: "bg-muted-foreground/50",
   };
-  // queued **刻意不进 live**：圆点脉冲表示"正在动"，而排队中是"等着被认领"——
-  // 让它一起脉冲会让"队列卡住了"看起来和"正在跑"一样，恰是本轮要能分辨的症状。
-  const live = status === "running" || status === "运行中" || status === "processing" || status === "处理中";
+  // queued 不进 live：脉冲表示"正在动"，排队中是"等着被认领"，两者要能分辨。
+  // busy（施压机正在打流）也属于「正在动」，所以一并进 live。
+  const live = status === "running" || status === "运行中" || status === "processing" || status === "处理中" || status === "busy";
   return (
     <span
       className={cn(
-        // whitespace-nowrap 必须有：药丸在窄列里（如 width:90px 的状态列）会把
-        // "待完成"这类三字标签逐字换行，圆点+文字被压成竖排药丸。
+        // whitespace-nowrap 必须有：否则窄列里标签会逐字竖排
         "inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-small font-medium",
         map[status] ?? "bg-muted text-muted-foreground"
       )}
@@ -312,6 +300,7 @@ export function MethodBadge({ method }: { method: string }) {
   };
   return (
     <span
+      data-ui-control="badge"
       className={cn(
         "inline-flex min-w-[52px] justify-center rounded border border-border px-1.5 py-0.5 text-small font-semibold tracking-wide",
         map[method.toUpperCase()] ?? "text-muted-foreground"
@@ -342,16 +331,7 @@ export function EmptyState({
 
 /**
  * 表单字段容器：标签 + 必填星号 + 子控件 + 错误提示。
- *
- * 全站表单的必填提示统一从这里出（红边 + 字段下方红字），替代过去各页面
- * "校验不过就静默 return"的做法——用户看不到任何反馈，只会觉得按钮没反应。
- *
- * 用法：
- *   <Field label="项目名称" required error={errors.name}>
- *     <Input value={...} onChange={...} error={!!errors.name} />
- *   </Field>
- *
- * error 传字符串时显示该文案；传 true 显示默认文案「该项为必填项」。
+ * error 传字符串显示该文案；传 true 显示默认「该项为必填项」。
  */
 export function Field({
   label,
@@ -389,7 +369,7 @@ export function Field({
   );
 }
 
-/** 错误态红边样式——Input/Textarea/Select 共用，经 error prop 或手拼 className 都能生效。 */
+/** 错误态红边——Input/Textarea/Select 共用。 */
 export function errorBorder(hasError: boolean | undefined): string {
   return hasError ? "border-destructive focus:border-destructive focus:ring-destructive/15" : "";
 }
@@ -401,6 +381,7 @@ export function Input({
 }: React.InputHTMLAttributes<HTMLInputElement> & { error?: boolean }) {
   return (
     <input
+      data-ui-control="field"
       className={cn(
         "h-8 rounded-md border border-input bg-card px-3 text-body text-foreground outline-none transition-colors placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/15",
         errorBorder(error),
@@ -418,6 +399,7 @@ export function Textarea({
 }: React.TextareaHTMLAttributes<HTMLTextAreaElement> & { error?: boolean }) {
   return (
     <textarea
+      data-ui-control="field"
       className={cn(
         "rounded-md border border-input bg-card px-3 py-2 text-body text-foreground outline-none transition-colors placeholder:text-faint-foreground focus:border-ring focus:ring-2 focus:ring-ring/15",
         errorBorder(error),
@@ -436,6 +418,7 @@ export function Select({
 }: React.SelectHTMLAttributes<HTMLSelectElement> & { error?: boolean }) {
   return (
     <select
+      data-ui-control="field"
       className={cn(
         "h-8 rounded-md border border-input bg-card px-2.5 text-body text-foreground outline-none transition-colors focus:border-ring focus:ring-2 focus:ring-ring/15",
         errorBorder(error),
@@ -458,13 +441,9 @@ export function SearchInput({
   return (
     <div
       className={cn(
-        // 盒子尺寸挂在外层：className 是传给这个 div 的，尺寸类写在这里才真正生效。
-        // 之前 input 自己硬编码 h-8 w-64，调用方传的 h-11 w-full 只拉宽了外层壳子，
-        // 里面那截 256px 的输入框纹丝不动，右边留出一大片死白、placeholder 还被截断。
+        // 盒子尺寸挂在外层：className 传给这个 div，尺寸类写这里才生效。
         "relative h-8",
-        // grow：占满容器（长查询框场景）。聚焦展宽只留给默认的紧凑态——
-        // 全宽状态下再展宽只会把框缩到 w-72，所以两者互斥，用显式开关而不是让
-        // 调用方去猜要不要补一个 focus-within 覆盖。
+        // grow：占满容器，与聚焦展宽互斥（全宽下展宽反而会缩小）。
         grow ? "w-full" : "w-64 transition-[width] duration-200 focus-within:w-72",
         className,
       )}
@@ -480,8 +459,7 @@ export function SearchInput({
   );
 }
 
-/** 分段控件 C1 —— AntD Segmented：方角小圆角滑块。二到四个互斥项的首选。
- *  滑块用绝对定位 + left/width 百分比动画：transform 会新建 backdrop root 破坏玻璃。 */
+/** 分段控件 —— 方角滑块，2~4 个互斥项首选。滑块用 left/width 动画避开 transform。 */
 export function Segmented<T extends string>({
   options,
   value,
@@ -501,6 +479,7 @@ export function Segmented<T extends string>({
   return (
     <div
       role="tablist"
+      data-ui-control="segmented"
       className={cn(
         "relative inline-flex h-8 items-center rounded-md border border-input bg-muted p-0.5",
         className
@@ -573,7 +552,7 @@ export function Switch({
 }
 
 
-/** Slider C10 — track 4px, thumb 20px + e2. For perf concurrency/duration. No transform on track. */
+/** Slider — track 4px, thumb 20px。track 不用 transform。 */
 export function Slider({
   value,
   onChange,
@@ -647,7 +626,7 @@ export function Slider({
   );
 }
 
-/* —— 表格 —— hairline 行分隔、窄屏横移；表头克制列名(去大写)、行距通透 —— */
+/* —— 表格 —— */
 
 export interface Column<T> {
   key: string;
@@ -661,7 +640,9 @@ export function Table<T extends { id: number | string }>({
   data,
   empty = "暂无数据",
   onRowContextMenu,
+  selection,
 }: {
+  selection?: ReturnType<typeof useBulkSelection<T>>;
   columns: Column<T>[];
   data: T[];
   empty?: string;
@@ -673,6 +654,7 @@ export function Table<T extends { id: number | string }>({
       <table className="w-full text-body">
         <thead>
           <tr className="border-b border-border bg-muted/60 text-left text-body font-medium text-foreground">
+            {selection && <th className="w-12 px-4 py-3"><BulkCheckbox checked={selection.all} partial={selection.partial} onChange={selection.toggleAll} label="选择当前页全部" disabled={selection.busy}/></th>}
             {columns.map((c) => (
               <th key={c.key} className="px-4 py-3" style={{ width: c.width }}>
                 {c.title}
@@ -683,7 +665,7 @@ export function Table<T extends { id: number | string }>({
         <tbody>
           {data.length === 0 ? (
             <tr>
-              <td colSpan={columns.length} className="px-4 py-16 text-center text-body text-muted-foreground">
+              <td colSpan={columns.length + (selection ? 1 : 0)} className="px-4 py-16 text-center text-body text-muted-foreground">
                 {empty}
               </td>
             </tr>
@@ -696,6 +678,7 @@ export function Table<T extends { id: number | string }>({
                 }
                 className="border-b border-border transition-colors last:border-0 hover:bg-muted/40"
               >
+                {selection && <td className="px-4 py-3"><BulkCheckbox checked={selection.selected.has(row.id)} onChange={()=>selection.toggle(row.id)} label={`选择记录 ${row.id}`} disabled={selection.busy || !selection.canSelect(row.id)}/></td>}
                 {columns.map((c) => (
                   <td key={c.key} className="px-4 py-3 text-foreground">
                     {c.render ? c.render(row) : (row as Record<string, unknown>)[c.key] as React.ReactNode}
@@ -710,8 +693,7 @@ export function Table<T extends { id: number | string }>({
   );
 }
 
-/* —— 模态框 Sheet —— 20px 大圆角（macOS 级），e4 浮层海拔由 data-surface 统一给。
-   遮罩不带 blur：双层模糊（遮罩 blur + 玻璃面 blur）会互相取消且使文字发虚。 */
+/* —— 模态框 Sheet —— 20px 圆角；遮罩不带 blur（避免双层模糊使文字发虚）。 */
 
 export function Modal({
   open,
@@ -729,14 +711,8 @@ export function Modal({
   footer?: React.ReactNode;
   width?: string;
   /**
-   * 正文改成纵向 flex：让唯一的子元素能**跟着弹窗一起变矮**（自己带滚动区的面板用）。
-   *
-   * 为什么不是让子元素写 `h-full`：弹窗本体是 `max-h` + 高度 auto，也就是"高度由内容决定"，
-   * 于是子元素的 `height:100%` 按 CSS 规则退化成 auto —— 实测面板在矮视口下仍是天然高度
-   * 625px，把正文顶出 46px 的第二个滚动条（`_verify_builtins_panel.mjs` 量过）。
-   * 正文变成 flex 容器后，子元素靠 flex-shrink 收到正文的实际高度，不依赖百分比解析。
-   *
-   * 默认关：正文里若有固定高度的东西（Monaco 之类），`flex` 下会被压扁而不是溢出滚动。
+   * 正文改成纵向 flex，让带滚动区的子面板跟弹窗一起变矮（靠 flex-shrink 收到实际高度）。
+   * 默认关：固定高度内容（如 Monaco）在 flex 下会被压扁而非溢出滚动。
    */
   fill?: boolean;
 }) {
@@ -747,10 +723,7 @@ export function Modal({
     if (!open) return;
     const onEsc = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      // 弹窗套弹窗时，两层的监听都挂在 document 上、同一阶段触发，一次 Esc 会关掉两层
-      // ——外层那些没保存的编辑跟着没了。判据取"文档顺序里的最后一个面板"：所有面板
-      // 同为 z-50，等 z-index 下正是后出现的那个盖在上面，所以这条规则跟**看到的**
-      // 层序是同一个（stopPropagation 治不了这种同节点同阶段的两个监听）。
+      // 弹窗套弹窗时只关最上层：取文档顺序里最后一个面板（同 z-50 时即视觉最上层）。
       const panels = document.querySelectorAll("[data-modal-panel]");
       if (panels.length && panels[panels.length - 1] !== panelRef.current) return;
       onClose();
@@ -760,10 +733,7 @@ export function Modal({
   }, [open, onClose]);
 
   if (!open || !mounted) return null;
-  // 挂到 body 上，不留在声明处：`position:fixed` 会被祖先的 `overflow:hidden` 裁掉，
-  // 而玻璃档下 `[data-surface="overlay"]` 带 `backdrop-filter`——它会给 fixed 后代
-  // 新建包含块，于是嵌套的弹窗按外层面板定位，直接被裁进面板里。主题选择器全都挂在
-  // html 上（`data-material` / `.dark`），portal 到 body 不影响取色。
+  // portal 到 body：避免祖先 overflow:hidden 或 backdrop-filter 裁剪/错位。主题选择器挂在 html 上，不影响取色。
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4">
       <div
@@ -844,16 +814,11 @@ export function Tabs({
   );
 }
 
-/* —— 浮层原语 C5 Popover / C6 Tooltip ——
-   硬约束：玻璃面及其祖先不得用 transform——transform 新建 backdrop root，让
-   backdrop-filter 采样空背景而闪白。因此浮层居中一律走 left:0/right:0 + mx-auto（块级
-   自动外边距），绝不用 -translate-x-1/2。箭头用 clip-path 切三角，不用旋转方块（旋转=transform）。 */
+/* —— 浮层原语 Popover / Tooltip —— 禁用 transform（会破坏玻璃）：居中用 mx-auto，箭头用 clip-path。 */
 
-/** 浮层箭头：8px 小三角，底色取 popover 面（玻璃态下与浮层同源合成）。
-    旋转方块会带入 transform 破坏玻璃；改用 clip-path 切三角，无 transform。
-    居中靠 left:0/right:0 + mx-auto（横向），top:0/bottom:0 + my-auto（纵向）。 */
+/** 浮层箭头：8px 三角，用 clip-path 切（不用旋转方块，避免 transform）。 */
 function PopoverArrow({ side }: { side: "top" | "bottom" | "left" | "right" }) {
-  /* 箭头本身无 backdrop-filter；定位禁用 transform，避免祖先合成层被带偏。 */
+  /* 定位禁用 transform，避免祖先合成层被带偏。 */
   const base =
     "absolute h-2 w-2 bg-popover [data-material=glass]:bg-[var(--glass-bg-strong)]";
   const clip = {
@@ -880,8 +845,7 @@ function cssVar(decl: string): React.CSSProperties {
     : {};
 }
 
-/** C5 Popover —— 加密玻璃 + --e4 浮层，clip-path 箭头。
- *  定位用 flex 包裹层居中，data-surface 自身禁止 transform（否则 backdrop-filter 白闪）。 */
+/** Popover —— 玻璃浮层 + clip-path 箭头；surface 禁 transform。 */
 export function Popover({
   open,
   onOpenChange,
@@ -964,7 +928,7 @@ export function Popover({
   );
 }
 
-/** C6 Tooltip —— 小玻璃片，--radius-sm，延迟 400ms。surface 禁用 transform。 */
+/** Tooltip —— 小玻璃片，延迟 400ms。 */
 export function Tooltip({
   content,
   children,
@@ -1107,10 +1071,7 @@ export function MetricCard({
   );
 }
 
-/**
- * 错误/警告横幅：全站统一的提示条（此前 ~13 处手写同一串 className，一处改样式
- * 十处追）。tone="destructive"（默认）用于失败，tone="warning" 用于中断/降级。
- */
+/** 错误/警告横幅：全站统一提示条。tone destructive（默认）失败 / warning 中断降级。 */
 export function ErrorBanner({
   children,
   tone = "destructive",
@@ -1131,36 +1092,15 @@ export function ErrorBanner({
   );
 }
 
-/* ============================================================
-   分页条（§1.12d）
-   ============================================================ */
+/* —— 分页条 —— */
 
-/** 可选每页条数。**上限与后端 `core/pagination.MAX_PAGE_SIZE` 对齐**：
- *  给出 500 这种选项，后端会静默截断到 200，而"共 3 页"的算法是按 500 算的 ——
- *  页码与内容对不上。所以这里只列后端真能给的档位。 */
+/** 每页条数选项，上限与后端 core/pagination.MAX_PAGE_SIZE 对齐（超出会被截断）。 */
 export const PAGE_SIZE_OPTIONS = [20, 50, 100, 200] as const;
 
 /**
- * 列表页脚 —— 全站**唯一**的分页控件。
- *
- * ## 为什么 `total` / `pages` 必须由后端给
- *
- * 前端拿 `items.length` 只能数出"本页有几条"。恰好满页时，"还有没有下一页"
- * 就无从判断：满页可能是最后一页，也可能后面还有 800 条。要判断只能"多要一条
- * 看看有没有"—— 那就是另一份实现，且每个列表都要写一遍。
- * 后端 `core/pagination.page_payload` 已经算好 `total` 与 `pages`（`ceil` 的唯一口径），
- * 这里只负责显示，**一个除法都不做**。
- *
- * ## `pages === 0` 是合法状态，不是异常
- *
- * `total === 0` 时后端给 `pages: 0`（"共 0 条、第 0 页"），而不是"共 0 条、第 1 页"
- * ——后者自相矛盾。所以这里在 `pages === 0` 时**不渲染页码**，只留"共 0 条"。
- * 写成 `第 1 / 0 页` 或 `Math.max(pages, 1)` 都会把后端刻意区分开的两件事又抹平。
- *
- * ## 这一栏存在的意义就是"别让用户以为看到了全部"
- *
- * 分页之前，执行记录与报告列表各取最近 50 条且**不显示任何提示**：
- * 用户看到 50 行就认为库里有 50 条。`共 N 条` 这句话本身就是这次修复的一部分。
+ * 列表页脚 —— 全站唯一的分页控件。
+ * `total`/`pages` 由后端 core/pagination.page_payload 算好，这里只显示、不做除法。
+ * `pages === 0`（total 为 0）时不渲染页码，只留「共 0 条」。
  */
 export function Pagination({
   page,

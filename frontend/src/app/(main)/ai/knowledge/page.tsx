@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useBulkSelection, BulkToolbar, BulkCheckbox } from "@/components/ui/BulkActions";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Plus, Trash2, Pencil, RefreshCw } from "lucide-react";
 import {
   PageHeader,
@@ -8,6 +9,7 @@ import {
   Card,
   Modal,
   Input,
+  Field,
   Textarea,
   Select,
   EmptyState,
@@ -15,6 +17,7 @@ import {
   Segmented,
 } from "@/components/ui";
 import { apiErrorMessage } from "@/lib/api";
+import { success, apiError } from "@/lib/toast";
 import {
   useKnowledgeBases,
   useLLMConfigs,
@@ -60,34 +63,51 @@ export default function KnowledgePage() {
   const [editing, setEditing] = useState<KnowledgeBaseItem | null>(null);
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState<KBForm>(EMPTY_FORM);
+  const [nameErr, setNameErr] = useState("");
   const [busyKb, setBusyKb] = useState<number | null>(null);
+  const busyKbRef = useRef<number | null>(null);
 
   const [activeKb, setActiveKb] = useState<number | null>(null);
+  const activeKbRef = useRef(activeKb); activeKbRef.current = activeKb;
+  const searchRequest = useRef(0);
   const [query, setQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const [searchMode, setSearchMode] = useState<KBSearchMode>("hybrid");
   const [hits, setHits] = useState<KBSearchHit[]>([]);
   const [searchMeta, setSearchMeta] = useState<KBSearchMeta | null>(null);
   const [searchError, setSearchError] = useState("");
+  const selectKnowledgeBase = useCallback((id: number | null) => {
+    if (activeKbRef.current === id) return;
+    activeKbRef.current = id;
+    searchRequest.current += 1;
+    setActiveKb(id);
+    setHits([]);
+    setSearchMeta(null);
+    setSearchError("");
+    setSearching(false);
+  }, []);
   const deepKb = useDeepLinkParam("kb");
   useEffect(() => {
     if (deepKb == null) return;
     const id = Number(deepKb);
     if (!Number.isFinite(id) || id <= 0) return;
-    setActiveKb(id);
-  }, [deepKb]);
+    selectKnowledgeBase(id);
+  }, [deepKb, selectKnowledgeBase]);
+
 
   // 只有启用中的配置能做向量化（停用的配置后端会直接拒绝，别让它出现在下拉里）
   const embedConfigs = (llmConfigs ?? []).filter((c) => c.enabled);
 
   function openCreate() {
     setEditing(null);
+    setNameErr("");
     setForm(EMPTY_FORM);
     setOpen(true);
   }
 
   function openEdit(kb: KnowledgeBaseItem) {
     setEditing(kb);
+    setNameErr("");
     setForm({
       name: kb.name,
       description: kb.description ?? "",
@@ -113,7 +133,10 @@ export default function KnowledgePage() {
   }
 
   async function handleSave() {
-    if (!form.name.trim()) return;
+    if (!form.name.trim()) {
+      setNameErr("请输入知识库名称");
+      return;
+    }
     setSaving(true);
     try {
       if (editing) {
@@ -146,28 +169,31 @@ export default function KnowledgePage() {
       setForm(EMPTY_FORM);
       setEditing(null);
     } catch (e) {
-      alert((editing ? "保存失败：" : "创建失败：") + apiErrorMessage(e));
+      apiError(e, editing ? "保存失败" : "创建失败");
     } finally {
       setSaving(false);
     }
   }
 
   async function handleRevectorize(kb: KnowledgeBaseItem) {
+    if (busyKbRef.current !== null || bulk.busy) return;
+    busyKbRef.current = kb.id;
     setBusyKb(kb.id);
     try {
       const res = await revectorizeKnowledgeBase(kb.id);
       const recovered = res.recovered_docs ? `，并补回 ${res.recovered_docs} 份此前失败的文档` : "";
-      alert(
+      success(
         `已用「${res.provider}」重算 ${res.chunk_count} 条切片（${res.dim ?? "?"} 维）${recovered}。`
       );
       // 索引换了向量空间，上一次的检索结果不再可比，清掉免得看着像还生效
-      if (activeKb === kb.id) {
+      if (activeKbRef.current === kb.id) {
         setHits([]);
         setSearchMeta(null);
       }
     } catch (e) {
-      alert("重新向量化失败：" + apiErrorMessage(e));
+      apiError(e, "重新向量化失败");
     } finally {
+      busyKbRef.current = null;
       setBusyKb(null);
     }
   }
@@ -176,30 +202,49 @@ export default function KnowledgePage() {
     if (!confirm(`删除知识库「${kb.name}」及其全部文档与切片?`)) return;
     try {
       await deleteKnowledgeBase(kb.id);
-      if (activeKb === kb.id) setActiveKb(null);
+      if (activeKbRef.current === kb.id) selectKnowledgeBase(null);
     } catch (e) {
-      alert("删除失败：" + apiErrorMessage(e));
+      apiError(e, "删除失败");
     }
   }
 
   async function handleSearch() {
     if (!activeKb || !query.trim()) return;
+    const requestId = ++searchRequest.current;
+    const requestedKb = activeKb;
+    const requestedQuery = query;
+    const requestedMode = searchMode;
     setSearching(true);
     setSearchError("");
     try {
-      const result = await searchKnowledgeBase(activeKb, query, 5, searchMode);
+      const result = await searchKnowledgeBase(requestedKb, requestedQuery, 5, requestedMode);
+      if (searchRequest.current !== requestId) return;
       setHits(result.hits);
       setSearchMeta(result.meta ?? null);
     } catch (e) {
       // 维度不一致会走到这里：后端那句"请先重新向量化"必须落在页面上，不能只弹一下就没
-      setHits([]);
-      setSearchMeta(null);
-      setSearchError(apiErrorMessage(e, "检索失败"));
+      if (searchRequest.current === requestId) {
+        setHits([]);
+        setSearchMeta(null);
+        setSearchError(apiErrorMessage(e, "检索失败"));
+      }
     } finally {
-      setSearching(false);
+      if (searchRequest.current === requestId) setSearching(false);
     }
   }
 
+  const bulk = useBulkSelection(kbs ?? [], "knowledge-bases");
+  async function bulkRevectorize(kb: KnowledgeBaseItem) {
+    if (busyKbRef.current !== null) throw new Error("知识库正在重新向量化");
+    busyKbRef.current = kb.id; setBusyKb(kb.id);
+    try { await revectorizeKnowledgeBase(kb.id); if (activeKbRef.current === kb.id) { setHits([]); setSearchMeta(null); } }
+    finally { busyKbRef.current = null; setBusyKb(null); }
+  }
+  async function bulkDeleteKnowledge(kb: KnowledgeBaseItem) {
+    if (busyKbRef.current !== null) throw new Error("知识库正在重新向量化，请稍后删除");
+    await deleteKnowledgeBase(kb.id);
+    if (activeKbRef.current === kb.id) selectKnowledgeBase(null);
+  }
   const active = kbs?.find((k) => k.id === activeKb);
 
   return (
@@ -215,6 +260,10 @@ export default function KnowledgePage() {
         }
       />
 
+      <BulkToolbar selection={bulk} actions={[
+        { label: "批量重新向量化", confirm: "重新向量化所选知识库？将重算文档切片索引。", eligible: (kb) => busyKb !== kb.id && (kb.embedding_llm_config_id === null || embedConfigs.some((c) => c.id === kb.embedding_llm_config_id)), run: bulkRevectorize },
+        { label: "批量删除", danger: true, confirm: "删除所选知识库及其全部文档与切片？此操作不可恢复。", eligible: () => busyKb === null, run: bulkDeleteKnowledge },
+      ]} />
       {isLoading ? (
         <div className="py-12 text-center text-body text-muted-foreground">加载中…</div>
       ) : !kbs || kbs.length === 0 ? (
@@ -229,11 +278,15 @@ export default function KnowledgePage() {
       ) : (
         <div className="border-y divide-y divide-border">
           {kbs.map((kb) => (
-            <button
+            <div
               key={kb.id}
-              onClick={() => setActiveKb(kb.id)}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(event) => { if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); selectKnowledgeBase(kb.id); } }}
+              onClick={() => selectKnowledgeBase(kb.id)}
               className="group flex w-full items-center gap-5 py-5 text-left transition-colors hover:bg-muted/40 sm:gap-6"
             >
+              <BulkCheckbox checked={bulk.selected.has(kb.id)} onChange={() => bulk.toggle(kb.id)} label={"选择" + kb.name} disabled={bulk.busy} />
               <span className="eyebrow w-7 shrink-0 sm:w-8">
                 {String(kb.id).padStart(2, "0")}
               </span>
@@ -301,7 +354,7 @@ export default function KnowledgePage() {
               >
                 <Trash2 className="h-4 w-4" />
               </span>
-            </button>
+            </div>
           ))}
         </div>
       )}
@@ -327,7 +380,7 @@ export default function KnowledgePage() {
           <Segmented<KBSearchMode>
             className="w-full max-w-xs"
             value={searchMode}
-            onChange={setSearchMode}
+            onChange={(mode) => { searchRequest.current += 1; setSearchMode(mode); setSearching(false); }}
             options={[
               { value: "hybrid", label: "混合检索" },
               { value: "semantic", label: "语义检索" },
@@ -340,7 +393,7 @@ export default function KnowledgePage() {
             grow
             placeholder="输入查询语句,测试知识库检索命中片段"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => { searchRequest.current += 1; setQuery(e.target.value); setSearching(false); }}
             onKeyDown={(e) => e.key === "Enter" && handleSearch()}
             className="h-11 sm:flex-1"
           />
@@ -416,15 +469,18 @@ export default function KnowledgePage() {
         }
       >
         <div className="space-y-4">
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">知识库名称</label>
+          <Field label="知识库名称" required error={nameErr}>
             <Input
               className="w-full"
               value={form.name}
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              error={!!nameErr}
+              onChange={(e) => {
+                setForm({ ...form, name: e.target.value });
+                if (nameErr) setNameErr("");
+              }}
               placeholder="如:接口测试规范"
             />
-          </div>
+          </Field>
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">描述</label>
             <Textarea

@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import zipfile
 from pathlib import Path
@@ -64,18 +65,9 @@ def _fresh_staging_path(install_path: str) -> str:
         suffix += 1
 
 
-# 技能清单可能出现的位置，顺序即优先级：仓库根 → skills/ 容器 → 顶层一目录一技能
-# → 各家 agent 约定的隐藏目录。
-#
-# `*/SKILL.md`（顶层一个目录一个技能）是实测补上的必需项：
-# github.com/liyeshunag/skills 正是这种布局（PRD-generate-testcase/skill.md、
-# github-generate-testcase/skill.md、github-web-testcase-generator/SKILL.md 三个），
-# 而旧列表只认 `skills/*/SKILL.md`——少了 skills/ 这层包装就一个都扫不到，导入落
-# pending 并报"仓库中未找到 SKILL.md"，可仓库里明明有三个技能。这就是那条
-# 「已安装 skill 卡在待完成」的真因。
-#
-# 大小写两种都列：Windows 文件系统不区分大小写，Linux 区分，只写一种会在 Linux 上漏。
-# 重复命中交给下面的 seen 去重。
+# 技能清单可能出现的位置，顺序即优先级：仓库根 → skills/ 容器 → 顶层一目录一技能 → 各家 agent 约定的隐藏目录。
+# */SKILL.md（顶层一目录一技能）必需：有仓库正是这种布局，只认 skills/*/SKILL.md 会一个都扫不到。
+# 大小写两种都列：Windows 不区分、Linux 区分，只写一种会在 Linux 上漏；重复命中交给 seen 去重。
 _MANIFEST_PATTERNS = (
     "SKILL.md", "skill.md",
     "skills/*/SKILL.md", "skills/*/skill.md",
@@ -129,38 +121,36 @@ def _manifest_metadata(path: Path) -> tuple[str | None, str | None]:
     )
 
 
-def _parse_github(url_or_repo: str) -> tuple[str, str]:
-    """解析 GitHub 输入：完整 URL 或 owner/repo，返回 (name, clone_url)。
+_GITHUB_SOURCE_ERROR = "仅支持 GitHub 官方 HTTPS、SSH 仓库地址或 owner/repo"
+_REPO_PATH = r"([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)"
 
-    用户从浏览器地址栏复制来的常常是网页地址而不是仓库地址——
-    ``.../tree/main``、``.../tree/main/sub/dir`` 都常见。git clone 不认网页
-    路径，原样传过去只会得到 "repository not found"，再被错误分类成
-    "仓库不存在或无权访问"，把人往凭据方向引。所以网页段在这里剥掉，
-    clone 一律指到仓库根；子目录里的技能由 _skill_manifests 的通配模式去找。
-    """
-    s = url_or_repo.strip()
-    if s.startswith(("http://", "https://", "git@")):
-        # 先剥出 host 与路径：git@host:owner/repo.git 的路径在冒号后，
-        # https://host/owner/repo 的路径在第一个 / 后。不剥的话路径第 0 段
-        # 是主机名，owner/repo/tree 的下标就全错位了。
-        if s.startswith("git@"):
-            host, path = "https://github.com", s.split(":", 1)[-1]
-        else:
-            scheme, _, rest = s.partition("//")
-            host_part, _, path = rest.partition("/")
-            host = f"{scheme}//{host_part}"
-        parts = [p for p in path.split("/") if p]
-        # 前 2 段是 owner/repo；第 3 段起若是 tree/blob 等网页段，后面的全是网页路径。
-        web_segments = {"tree", "blob", "raw", "commits", "issues", "pulls", "releases"}
-        if len(parts) > 2 and parts[2] in web_segments:
-            repo_name = parts[1].removesuffix(".git")
-            return repo_name, f"{host}/{'/'.join(parts[:2])}"
-        name = s.rstrip("/").split("/")[-1].replace(".git", "")
-        return name, s
-    # owner/repo 形式
-    name = s.rstrip("/").split("/")[-1]
-    clone_url = f"https://github.com/{s.strip('/')}.git"
-    return name, clone_url
+
+def _parse_github(url_or_repo: str) -> tuple[str, str]:
+    """Validate the source and construct a GitHub repository URL from its path."""
+    source = url_or_repo.strip()
+    match = re.fullmatch(_REPO_PATH, source)
+    prefix = "https://github.com/"
+    suffix = ".git"
+    if match is None:
+        suffix = ""
+        match = re.fullmatch(
+            r"(?i:https://github\.com)(?::443)?/" + _REPO_PATH
+            + r"(?:/(?:tree|blob|raw|commits|issues|pulls|releases)(?:/[^\r\n]*)?)?/?",
+            source,
+        )
+    if match is None:
+        prefix = "git@github.com:"
+        match = re.fullmatch(
+            r"(?:git@(?i:github\.com):|ssh://git@(?i:github\.com)(?::22)?/)" + _REPO_PATH,
+            source,
+        )
+    if match is None:
+        raise BadRequestError(_GITHUB_SOURCE_ERROR)
+    owner, repo = match.groups()
+    name = repo.removesuffix(".git")
+    if name in {"", ".", ".."}:
+        raise BadRequestError(_GITHUB_SOURCE_ERROR)
+    return name, f"{prefix}{owner}/{repo if repo.endswith('.git') else repo + suffix}"
 
 
 def _apply_github_mirror(clone_url: str) -> str:
@@ -178,13 +168,11 @@ def _apply_github_mirror(clone_url: str) -> str:
     return clone_url
 
 
-# clone 超时：本机实测光连接 github.com 就要 21 秒，30 秒必然在传输阶段被砍。
-# 给到 120 秒让「网络慢」和「网络不通」能被区分开。
+# clone 超时：光连接 github.com 就要约 21 秒，给到 120 秒让「网络慢」和「不通」能区分开
 _CLONE_TIMEOUT_SECONDS = 120
 
 
-# ls-remote 只取 ref→sha 的映射表，不传仓库内容，所以不该沿用 clone 的 120 秒。
-# 本机实测连不通 github.com 要 21 秒才失败，30 秒能让「慢」跑完、「不通」如实报错。
+# ls-remote 只取 ref→sha，不传仓库内容，不沿用 clone 的 120 秒。连不通约 21 秒失败，30 秒能区分「慢」与「不通」
 _LS_REMOTE_TIMEOUT_SECONDS = 30
 
 # 检查更新的网络并发上限。一仓库一次探测，串行会把 N 个仓库的失败时间叠成 N×21 秒。
@@ -243,6 +231,10 @@ def _remote_sha(clone_url: str, ref: str = "HEAD") -> tuple[str | None, str | No
     「镜像改写」和「把 git 的英文 stderr 翻成能照做的中文」做好了，检查更新
     再写一套的结果就是同一个网络故障在两个入口给出两种说法。
     """
+    try:
+        _, clone_url = _parse_github(clone_url)
+    except BadRequestError:
+        return None, _GITHUB_SOURCE_ERROR
     fetch_url = _apply_github_mirror(clone_url)
     try:
         done = subprocess.run(
@@ -255,8 +247,7 @@ def _remote_sha(clone_url: str, ref: str = "HEAD") -> tuple[str | None, str | No
         return None, _classify_clone_failure(e, clone_url)
     out = done.stdout.decode("utf-8", errors="replace").strip()
     if not out:
-        # 命令成功但没有匹配的 ref：仓库存在、分支不对。这句必须与网络故障区分开，
-        # 否则用户会照着"配代理"的建议白折腾。
+        # 命令成功但没有匹配的 ref：仓库存在、分支不对。必须与网络故障区分，否则用户照"配代理"建议白折腾
         return None, f"远端没有 {ref} 这个引用，仓库可能改了默认分支"
     # 输出形如 "<sha>\t<ref>"，多行时取第一行
     return out.splitlines()[0].split()[0], None
@@ -298,10 +289,7 @@ def _classify_clone_failure(exc: Exception, clone_url: str) -> str:
             f"仓库已下载但不是技能仓库：{detail}。"
             "需要根目录有 SKILL.md，或 skills/*/SKILL.md、.agents/skills/*/SKILL.md 布局。"
         )
-    # 传输层失败的关键词。必须逐字对上 git/curl 真实吐出的措辞，否则分类静默失效、
-    # 用户拿到的还是那句 "clone 失败（CalledProcessError）：<原始英文>"。
-    # 实测踩过的坑：本机 clone 报的是 "Recv failure: Connection was reset"，
-    # 而这里原先只列了 "connection reset" —— 中间多一个 was 就匹配不上。
+    # 传输层失败关键词。必须逐字对上 git/curl 的真实措辞（如 "Recv failure: Connection was reset"），否则分类静默失效
     transport_markers = (
         "could not resolve host", "failed to connect", "connection refused",
         "connection reset", "connection was reset", "recv failure", "send failure",
@@ -314,22 +302,81 @@ def _classify_clone_failure(exc: Exception, clone_url: str) -> str:
         return f"仓库不存在或无权访问：{clone_url}。请核对地址；私有仓库需改用带凭据的地址或「本地导入」。"
     if any(k in low for k in ("authentication failed", "permission denied", "403")):
         return f"没有访问权限：{clone_url}。私有仓库请用带 token 的地址，或改用「本地导入」。"
-    # "fatal: unable to access '<url>'" 是 git 所有传输失败的统一前缀，兜底放在最后：
-    # 403/404 也带这句，所以必须等上面两条更精确的分支先判完，否则会把权限问题误报成断网。
+    # "fatal: unable to access '<url>'" 是 git 传输失败的统一前缀，403/404 也带它，故兜底放最后、等更精确的分支先判
     if "unable to access" in low:
         return f"网络不可达：{detail}。{net_hint}"
     return f"clone 失败（{type(exc).__name__}）：{detail}"
 
 
+_MAX_SKILL_ZIP_FILES = 2000
+_MAX_SKILL_ZIP_ENTRIES = 4096
+_MAX_SKILL_ZIP_CENTRAL_DIR_BYTES = 4 * 1024 * 1024
+_MAX_SKILL_ZIP_EXPANDED_BYTES = 100 * 1024 * 1024
+
+
+def _preflight_skill_zip(raw: bytes) -> None:
+    """Bound ZIP directory metadata before ZipFile materializes every entry."""
+    search_start = max(0, len(raw) - (22 + 65535))
+    search_end = len(raw)
+    signature = b"PK" + bytes((5, 6))
+    end_record = None
+    while True:
+        pos = raw.rfind(signature, search_start, search_end)
+        if pos < 0:
+            break
+        if pos + 22 <= len(raw):
+            record = struct.unpack_from("<4s4H2LH", raw, pos)
+            if pos + 22 + record[-1] == len(raw):
+                end_record = (pos, record)
+                break
+        search_end = pos
+    if end_record is None:
+        raise BadRequestError("无效的 zip 压缩包")
+
+    pos, record = end_record
+    (
+        _,
+        disk,
+        directory_disk,
+        disk_entries,
+        total_entries,
+        directory_size,
+        directory_offset,
+        _,
+    ) = record
+    if disk or directory_disk or disk_entries != total_entries:
+        raise BadRequestError("不支持分卷 zip 压缩包")
+    has_zip64_sentinel = 0xFFFF in (disk_entries, total_entries) or 0xFFFFFFFF in (
+        directory_size,
+        directory_offset,
+    )
+    if has_zip64_sentinel:
+        raise BadRequestError("不支持 ZIP64 压缩包")
+    if total_entries > _MAX_SKILL_ZIP_ENTRIES:
+        raise BadRequestError(f"压缩包条目数超过限制（最多 {_MAX_SKILL_ZIP_ENTRIES} 个）")
+    if directory_size > _MAX_SKILL_ZIP_CENTRAL_DIR_BYTES:
+        raise BadRequestError("压缩包中央目录超过 4MB 限制")
+    if directory_offset + directory_size > pos:
+        raise BadRequestError("无效的 zip 中央目录范围")
+
+
 def _safe_extract_zip(raw: bytes, dest_dir: str) -> int:
-    """将 zip 字节安全解压到 dest_dir，防目录穿越（zip-slip）。返回解压文件数。"""
+    """Safely extract a bounded ZIP archive and return its file count."""
+    _preflight_skill_zip(raw)
     count = 0
     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-        if zf.testzip() is not None:
-            raise BadRequestError("压缩包损坏")
+        members = zf.infolist()
+        files = [member for member in members if not member.is_dir()]
+        if len(files) > _MAX_SKILL_ZIP_FILES:
+            raise BadRequestError(
+                f"压缩包文件数超过限制（最多 {_MAX_SKILL_ZIP_FILES} 个）"
+            )
+        if sum(member.file_size for member in files) > _MAX_SKILL_ZIP_EXPANDED_BYTES:
+            raise BadRequestError("压缩包解压后超过 100MB 限制")
+
         dest_abs = os.path.abspath(dest_dir)
-        for member in zf.infolist():
-            # 拒绝绝对路径与穿越到 dest 之外的成员
+        copied = 0
+        for member in members:
             target = os.path.abspath(os.path.join(dest_dir, member.filename))
             if target != dest_abs and not target.startswith(dest_abs + os.sep):
                 raise BadRequestError(f"压缩包含非法路径：{member.filename}")
@@ -338,7 +385,11 @@ def _safe_extract_zip(raw: bytes, dest_dir: str) -> int:
                 continue
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with zf.open(member) as src, open(target, "wb") as out:
-                shutil.copyfileobj(src, out)
+                while chunk := src.read(1024 * 1024):
+                    copied += len(chunk)
+                    if copied > _MAX_SKILL_ZIP_EXPANDED_BYTES:
+                        raise BadRequestError("压缩包解压后超过 100MB 限制")
+                    out.write(chunk)
             count += 1
     return count
 

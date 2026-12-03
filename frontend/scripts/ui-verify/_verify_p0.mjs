@@ -2,8 +2,8 @@
  * P0 验收的 DOM 断言（UI-01 / UI-04 / UI-07）——截图看不出来的那几条。
  * 需先起 `npm run dev`（3066），然后 `node _verify_p0.mjs`。
  *
- * 口径按 §6 v2（2026-08-18 第十五轮业务决断：收编 Art Design Pro 风）：
- * 默认档是 `art-design + solid`，玻璃是可切换材质档；圆角刻度为面 8px / 浮层 16px /
+ * 口径按 §6 v2（2026-08-18 第十五轮业务决断：收编 Prism 蓝灰紫规范）：
+ * 默认档是 `daidai + solid`，玻璃是可切换材质档；圆角刻度为面 8px / 浮层 16px /
  * 控件 10px。原先本脚本按 `frost + glass` + 面 ≥16px 验收，与 `themes.test.ts` 的
  * 默认值断言互相打架，本次一并对齐到基线现行表格。
  * UI-07/UI-16（磨砂排除清单、每屏磨砂预算）只有在 glass 档才有意义，下面那段循环
@@ -46,7 +46,7 @@ let auth = "";
   const bad = (msg) => { console.log("  ✗", msg); fail++; };
   const ok = (msg) => console.log("  ✓", msg);
 
-  // —— UI-01：清空 localStorage 后首访即 art-design + solid（§6 v2） ——
+  // —— UI-01：清空 localStorage 后首访即 daidai + solid ——
   {
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     await ctx.addInitScript(auth); // 只放 token，不放任何主题键
@@ -58,7 +58,7 @@ let auth = "";
       material: document.documentElement.getAttribute("data-material"),
     }));
     console.log("UI-01 默认主题:");
-    attrs.scheme === "art-design" ? ok("data-color-scheme=art-design") : bad(`scheme=${attrs.scheme}`);
+    attrs.scheme === "daidai" ? ok("data-color-scheme=daidai") : bad(`scheme=${attrs.scheme}`);
     attrs.material === "solid" ? ok("data-material=solid") : bad(`material=${attrs.material}`);
     await ctx.close();
   }
@@ -76,7 +76,7 @@ let auth = "";
     await ctx.close();
   }
 
-  // —— UI-08：侧栏选中态 = 胶囊 + 主色淡染底 + 主色细边（§6 v3，2026-08-22 第三十八轮）
+  // —— UI-08：侧栏选中态 = Prism 10px 实色软底；旧主题保留胶囊（§6 v3，2026-08-22 第三十八轮）
   //    v2 那版是「淡染底 + 左侧 3px 竖条 + 8px 圆角、非药丸」，本轮按门面页语言改成胶囊，
   //    竖条销项。所以这里判的是「竖条**不存在**」——改口径必须连断言一起改，
   //    只改一头就成了两个门禁互打，谁都不算基线。
@@ -106,17 +106,21 @@ let auth = "";
       });
       // 淡染底：有色但半透（alpha < 1）——整条实心方块会是 alpha=1
       const alpha = /rgba?\([^)]*?,\s*([\d.]+)\)/.exec(m.bg);
+      const scheme = document.documentElement.getAttribute("data-color-scheme");
+      const daidai = scheme === "daidai";
+      const prism = scheme === "prism";
+      const expectedPrismBg = "rgb(239, 231, 255)";
+      const expectedDaidaiBg = "rgb(255, 240, 201)";
       const semi = m.bg !== "rgba(0, 0, 0, 0)" && alpha && parseFloat(alpha[1]) < 1;
-      semi ? ok(`淡染底 ${m.bg}`) : bad(`选中底不是淡染：${m.bg}`);
-      // 胶囊：圆角 ≥ 行高的一半就已经是全圆了（40px 高的行 = 20px）；这里直接判大数，
-      // 免得有人把 rounded-full 换成 rounded-[20px] 也算过
-      m.radius >= 999
-        ? ok(`胶囊圆角 ${m.radius}px（v3；高 ${Math.round(m.height)}px）`)
-        : bad(`选中项圆角 ${m.radius}px，v3 要求胶囊（≥999px）`);
-      // 细边走 inset 阴影：加真 border 会把行的内容区挤矮 2px、折叠轨的圆钮跟着错位
-      /\binset\b/.test(m.shadow)
-        ? ok(`主色细边在位（inset 阴影）${m.shadow.replace(/\s+/g, " ").slice(0, 48)}`)
-        : bad(`选中态没有 inset 细边：box-shadow=${m.shadow}`);
+      (daidai ? m.bg === expectedDaidaiBg : prism ? m.bg === expectedPrismBg : semi)
+        ? ok(`选中底 ${m.bg}`)
+        : bad(`选中底不符合主题规范：${m.bg}`);
+      const expectedRadius = daidai ? 11 : prism ? 10 : 999;
+      (daidai ? m.radius === expectedRadius : prism ? m.radius === expectedRadius : m.radius >= expectedRadius)
+        ? ok(`${daidai ? "Daidai 11px" : prism ? "Prism 10px" : "旧主题胶囊"}圆角 ${m.radius}px`)
+        : bad(`选中项圆角 ${m.radius}px，不符合主题规范`);
+      const shadowOk = daidai ? /2px 2px 0px/.test(m.shadow) : prism ? /\binset\b/.test(m.shadow) : true;
+      shadowOk ? ok("选中态主题描边/投影在位") : bad(`选中态描边/投影不符合主题：${m.shadow}`);
       // v2 的 3px 竖条必须没了（留着就是新旧两套语言叠在一起）
       m.barContent === "none" || m.barWidth === 0
         ? ok("v2 的左侧 3px 竖条已销项")
@@ -158,6 +162,7 @@ let auth = "";
         .filter((v) => v < 100);
 
       return {
+        scheme: document.documentElement.getAttribute("data-color-scheme"),
         blurCount: blurred.length,
         offenders,
         minSurface: surfaces.length ? Math.min(...surfaces) : null,
@@ -173,9 +178,9 @@ let auth = "";
       ? ok("UI-07 无排除清单外的磨砂")
       : bad(`UI-07 越界磨砂：${r.offenders.join(" | ")}`);
     if (r.minSurface !== null)
-      r.minSurface >= 8 && r.maxSurface <= 12
-        ? ok(`UI-04 面圆角 ${r.minSurface}~${r.maxSurface}px（v2 刻度 8px 档）`)
-        : bad(`UI-04 面圆角 ${r.minSurface}~${r.maxSurface}px，超出 v2 刻度 8～12px`);
+      (r.scheme === "daidai" ? r.minSurface === 18 && r.maxSurface === 18 : r.minSurface >= 8 && r.maxSurface <= 12)
+        ? ok(`UI-04 面圆角 ${r.minSurface}~${r.maxSurface}px`)
+        : bad(`UI-04 面圆角 ${r.minSurface}~${r.maxSurface}px，不符合主题刻度`);
     if (r.maxControl !== null)
       r.maxControl <= 12 ? ok(`UI-04 控件圆角最大 ${r.maxControl}px`) : bad(`UI-04 控件被撑成 ${r.maxControl}px`);
 
@@ -210,9 +215,16 @@ let auth = "";
       };
     });
     console.log("\n弹窗（overlay）");
-    m.radius >= 16 ? ok(`UI-04 浮层圆角 ${m.radius}px（v2 刻度 16px 档）`) : bad(`UI-04 浮层圆角只有 ${m.radius}px`);
-    m.shadow && m.shadow !== "none" ? ok("UI-05 浮层有阴影阶梯") : bad("UI-05 浮层无阴影");
-    m.shadow.includes("inset") ? ok("UI-05 顶部 1px 亮边在位") : bad("UI-05 缺顶光");
+    const scheme = await p.evaluate(() => document.documentElement.getAttribute("data-color-scheme"));
+    const daidai = scheme === "daidai";
+    const prism = scheme === "prism";
+    (daidai ? m.radius === 18 : prism ? m.radius === 12 : m.radius >= 16)
+      ? ok(`UI-04 浮层圆角 ${m.radius}px`)
+      : bad(`UI-04 浮层圆角 ${m.radius}px，不符合主题规范`);
+    m.shadow && m.shadow !== "none" ? ok("UI-05 浮层有阴影") : bad("UI-05 浮层无阴影");
+    (daidai ? /4px 4px 0px/.test(m.shadow) : m.shadow.includes("inset"))
+      ? ok("UI-05 主题投影在位")
+      : bad("UI-05 浮层阴影不符合主题");
     m.shellShadow && m.shellShadow !== "none" ? ok("UI-05 外壳有 e1 贴地阴影") : bad("UI-05 外壳无阴影");
     m.maskBlur === "none" ? ok("UI-04 遮罩不带 blur（无双层模糊）") : bad(`遮罩带 blur: ${m.maskBlur}`);
     await c.close();

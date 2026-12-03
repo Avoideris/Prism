@@ -1,53 +1,33 @@
-"""AI 调用计量查询 API（§1.12c 的读侧 · §1.12f）。
+"""AI 调用计量查询 API（读侧）。
 
-写入侧全在 `api/v1/ai/_shared.py::_record_usage`（把上游报的用量落进
-`chat_messages` 的四列），这里只做**读**：跨会话的分页 + 过滤 + 汇总。
-
-## 为什么需要它
-
-§1.12c 把 `prompt_tokens` / `completion_tokens` / `total_tokens` / `usage_note`
-落进了库，但**没有任何查询入口** —— 想知道"这个月用了多少 token、哪家在漏计量"，
-只能自己连库敲 SQL（任务清单 §23.5 记的就是这条缺口）。这一层把它变成能查的东西。
-
-## 三个刻意的决定
-
-**① 权限点用现成的 `ai:manage`，不新立权限点。**
-§1.1b 立的规矩是**权限点按「端点域」切、不按「页面」切**，而 `/api/v1/ai` 整个前缀
-已经受 `ai:manage` 管。新立一个点要同时改词表 + 菜单三处 + 给存量角色补勾，
-而它并不带来任何"这一页该不该单独授权"的区分度 —— 能管 AI 配置的人本来就该能看用量。
-
-**② NULL 就是 NULL，绝不当 0。**
-`total_tokens IS NULL` 有两种完全不同的成因：
-「这轮压根没连上模型」（正常，见 `models/ai.py` 对 `model` 的注释）与
-「连上了、但上游没回 usage」（**计量有洞**，靠 `usage_note` 标注）。
-把 NULL 渲染成 0 会让"洞"与"没用过"变成同一个数 —— 而这一列唯一的用途就是对账。
-所以端点原样返回 `None`，并另给 `usage_note` 与 `model` 让调用方自己分辨；
-汇总里也**分开计数**（`gap_rows` 只数 `usage_note IS NOT NULL` 的）。
-> 汇总的 `*_tokens` 用 `SUM`，无行可加时是 0 —— 那是"合计"的正确语义，
-> 与"某一行没有这个数"不是一件事，所以行级的 NULL 与这里的 0 不冲突。
-
-**③ 只统计 assistant 行。**
-`_record_usage` 只对 assistant 消息写这四列；把 user 行也捞进来只会多出一片
-全 NULL 的行，看上去像"到处都是洞"。
-
-## 过滤值里的空串
-
-一律按"没传"处理，归一的唯一实现在 `app.core.query`（§1.12f 与审计查询收口到一起）。
+写入侧在 api/v1/ai/_shared.py::_record_usage；这里只做读：跨会话的分页 + 过滤 + 汇总。
+几个刻意的决定：
+- 权限点 ai:usage（兼容期双认 ai:manage）。
+- NULL 就是 NULL 绝不当 0：total_tokens 为 NULL 分"没连上模型"与"连上但上游没回 usage（计量有洞，靠 usage_note 标注）"两种，端点原样返回 None，汇总分开计数（gap_rows 只数 usage_note 非空）。
+- 只统计 assistant 行（写用量的只有它们）。
+过滤值里的空串一律按"没传"处理，归一实现在 app.core.query。
 """
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.auth import require_permission
-from app.core.csv_export import csv_response, ensure_exportable, stamped_filename
+from app.core.audit import mark_audit
+from app.core.csv_export import (
+    EXPORT_FORMATS,
+    csv_response,
+    ensure_exportable,
+    json_response,
+    stamped_filename,
+)
 from app.core.pagination import PageParams, page_params, page_payload, paginate
-from app.core.query import blank_to_none
+from app.core.query import blank_to_none, check_vocabulary
 from app.database import get_db
-from app.models.ai import ChatMessage
+from app.models.ai import ChatMessage, LLMConfig
 from app.schemas.common import PageOut
 
 router = APIRouter()
@@ -111,6 +91,8 @@ class ChatUsageByModel(BaseModel):
     completion_tokens: int
     total_tokens: int
     gap_rows: int
+    #: 该（供应商,模型）的费用：按配置里的 price_input/price_output（每 1M token）算；没配价为 0。
+    cost: float = 0.0
 
 
 class DailyUsageOut(BaseModel):
@@ -128,6 +110,8 @@ class DailyUsageOut(BaseModel):
     completion_tokens: int
     total_tokens: int
     gap_rows: int
+    #: 当天费用：按各模型配置的 price_input/price_output 加权算；没配价的模型不计入。
+    cost: float = 0.0
 
 
 class ChatUsageSummaryOut(BaseModel):
@@ -139,8 +123,14 @@ class ChatUsageSummaryOut(BaseModel):
     total_tokens: int
     #: `usage_note IS NOT NULL` 的行数 = 计量有洞的行数（**不是**"没连上"的行数）。
     gap_rows: int
+    #: 全窗口总费用：by_model 各组 cost 之和（没配价的模型不计入）。
+    cost: float = 0.0
     by_provider: list[ChatUsageByProvider]
     by_model: list[ChatUsageByModel]
+    #: 当前筛选下最早/最晚有数据的 UTC 日历日（`YYYY-MM-DD`，与 `/usage/daily` 同口径），
+    #: 空窗口为 None。给前端时间窗控件的快捷段定界用。
+    first_day: str | None
+    last_day: str | None
 
 # ==================== 过滤条件（两个端点共用，唯一一份）====================
 def _conditions(
@@ -184,11 +174,40 @@ def _gap_count_expr():
     )
 
 
+async def _price_map(db: AsyncSession) -> dict[str, tuple[float, float]]:
+    """模型名 → (输入单价, 输出单价)，单价是「每 1M token」的金额。
+
+    按 model 名聚合：同名模型配了多条时取最后一条有价的（够用，用量统计不区分同名不同配置）。
+    没配价的模型不进这张表，调用方据此按 0 计费并标「未配价」。
+    """
+    rows = (
+        await db.execute(
+            select(LLMConfig.model, LLMConfig.price_input, LLMConfig.price_output)
+        )
+    ).all()
+    out: dict[str, tuple[float, float]] = {}
+    for model_name, pin, pout in rows:
+        if not model_name:
+            continue
+        if pin is None and pout is None:
+            continue
+        out[model_name] = (float(pin or 0.0), float(pout or 0.0))
+    return out
+
+
+def _calc_cost(model_name: str | None, prompt: int, completion: int, prices: dict[str, tuple[float, float]]) -> float:
+    """按单价表算费用：prompt/1e6*输入价 + completion/1e6*输出价。没配价回 0。"""
+    if not model_name or model_name not in prices:
+        return 0.0
+    pin, pout = prices[model_name]
+    return round((prompt or 0) / 1_000_000 * pin + (completion or 0) / 1_000_000 * pout, 6)
+
+
 # ==================== 端点 ====================
 @router.get(
     "/usage",
     response_model=PageOut[ChatUsageOut],
-    dependencies=[Depends(require_permission("ai:manage"))],
+    dependencies=[Depends(require_permission("ai:usage", aliases=("ai:manage",)))],
 )
 async def list_ai_usage(
     params: PageParams = Depends(page_params),
@@ -231,7 +250,7 @@ async def list_ai_usage(
 @router.get(
     "/usage/summary",
     response_model=ChatUsageSummaryOut,
-    dependencies=[Depends(require_permission("ai:manage"))],
+    dependencies=[Depends(require_permission("ai:usage", aliases=("ai:manage",)))],
 )
 async def summarize_ai_usage(
     provider: Annotated[str | None, Query(description="同 `/usage`")] = None,
@@ -269,6 +288,10 @@ async def summarize_ai_usage(
                 func.coalesce(func.sum(ChatMessage.completion_tokens), 0),
                 func.coalesce(func.sum(ChatMessage.total_tokens), 0),
                 _gap_count_expr(),
+                # min/max 的 UTC 日历日（与 `/usage/daily` 同一个 func.date 口径）。
+                # 不 coalesce：空窗口本来就是 None，由 out 模型原样透出。
+                func.min(func.date(ChatMessage.created_at)),
+                func.max(func.date(ChatMessage.created_at)),
             ).where(*conds)
         )
     ).one()
@@ -310,33 +333,42 @@ async def summarize_ai_usage(
         )
     ).all()
 
+    prices = await _price_map(db)
+    by_model = [
+        ChatUsageByModel(
+            provider=g[0], model=g[1], rows=g[2],
+            prompt_tokens=g[3], completion_tokens=g[4],
+            total_tokens=g[5], gap_rows=g[6],
+            cost=_calc_cost(g[1], g[3], g[4], prices),
+        )
+        for g in grouped_model
+    ]
+    total_cost = round(sum(m.cost for m in by_model), 6)
+
     return ChatUsageSummaryOut(
         rows=row[0],
         prompt_tokens=row[1],
         completion_tokens=row[2],
         total_tokens=row[3],
         gap_rows=row[4],
+        cost=total_cost,
+        # func.date 在 SQLite 下返回 str、MySQL 下返回 date，str() 归一，否则 pydantic 的 str 字段在 MySQL 下会 500
+        first_day=str(row[5]) if row[5] is not None else None,
+        last_day=str(row[6]) if row[6] is not None else None,
         by_provider=[
             ChatUsageByProvider(
                 provider=g[0], rows=g[1], total_tokens=g[2], gap_rows=g[3]
             )
             for g in grouped
         ],
-        by_model=[
-            ChatUsageByModel(
-                provider=g[0], model=g[1], rows=g[2],
-                prompt_tokens=g[3], completion_tokens=g[4],
-                total_tokens=g[5], gap_rows=g[6],
-            )
-            for g in grouped_model
-        ],
+        by_model=by_model,
     )
 
 
 @router.get(
     "/usage/daily",
     response_model=list[DailyUsageOut],
-    dependencies=[Depends(require_permission("ai:manage"))],
+    dependencies=[Depends(require_permission("ai:usage", aliases=("ai:manage",)))],
 )
 async def usage_daily(
     provider: Annotated[str | None, Query(description="同 `/usage`")] = None,
@@ -361,10 +393,12 @@ async def usage_daily(
         end=end,
     )
     day_expr = func.date(ChatMessage.created_at).label("day")
+    # 按 (天, 模型) 分组：算费用要按各自模型的单价加权，再汇总到天。
     rows = (
         await db.execute(
             select(
                 day_expr,
+                ChatMessage.model,
                 func.count(ChatMessage.id),
                 func.coalesce(func.sum(ChatMessage.prompt_tokens), 0),
                 func.coalesce(func.sum(ChatMessage.completion_tokens), 0),
@@ -372,19 +406,38 @@ async def usage_daily(
                 _gap_count_expr(),
             )
             .where(*conds)
-            .group_by(day_expr)
+            .group_by(day_expr, ChatMessage.model)
             .order_by(day_expr)
         )
     ).all()
+
+    prices = await _price_map(db)
+    # 把 (天,模型) 行汇总回「天」：token 相加，cost 按各模型单价加权累加。
+    by_day: dict[str, dict] = {}
+    for r in rows:
+        day = str(r[0])
+        model_name, cnt, pt, ct, tt, gap = r[1], r[2], r[3], r[4], r[5], r[6]
+        acc = by_day.setdefault(
+            day,
+            {"rows": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "gap_rows": 0, "cost": 0.0},
+        )
+        acc["rows"] += cnt
+        acc["prompt_tokens"] += pt
+        acc["completion_tokens"] += ct
+        acc["total_tokens"] += tt
+        acc["gap_rows"] += gap
+        acc["cost"] += _calc_cost(model_name, pt, ct, prices)
     return [
         DailyUsageOut(
-            # str() 归一不可省：SQLite 的 date() 返回 str，MySQL 的 DATE() 返回
-            # datetime.date，而 pydantic v2 不会把 date 隐式强转成 str（直接 500）。
-            # 两种库 str() 后都是 "YYYY-MM-DD"。
-            day=str(r[0]), rows=r[1], prompt_tokens=r[2],
-            completion_tokens=r[3], total_tokens=r[4], gap_rows=r[5],
+            day=day,
+            rows=a["rows"],
+            prompt_tokens=a["prompt_tokens"],
+            completion_tokens=a["completion_tokens"],
+            total_tokens=a["total_tokens"],
+            gap_rows=a["gap_rows"],
+            cost=round(a["cost"], 6),
         )
-        for r in rows
+        for day, a in sorted(by_day.items())
     ]
 
 
@@ -392,6 +445,13 @@ async def usage_daily(
 USAGE_CSV_HEADER = [
     "id", "时间", "会话id", "供应商", "模型",
     "输入token", "输出token", "合计token", "计量缺口", "耗时ms",
+]
+
+#: JSON 导出的键（与 _usage_csv_row 的列同序等长；中文表头不能当机读键）
+USAGE_JSON_KEYS = [
+    "id", "created_at", "session_id", "provider", "model",
+    "prompt_tokens", "completion_tokens", "total_tokens", "usage_note",
+    "duration_ms",
 ]
 
 def _usage_csv_row(r: ChatMessage) -> list:
@@ -404,28 +464,32 @@ def _usage_csv_row(r: ChatMessage) -> list:
 
 @router.get(
     "/usage/export",
-    dependencies=[Depends(require_permission("ai:manage"))],
+    dependencies=[Depends(require_permission("ai:usage", aliases=("ai:manage",)))],
 )
 async def export_ai_usage(
+    request: Request,
     provider: Annotated[str | None, Query(description="同 `/usage`")] = None,
     model: Annotated[str | None, Query(description="同 `/usage`")] = None,
     session_id: Annotated[int | None, Query(description="同 `/usage`")] = None,
     gaps: Annotated[bool | None, Query(description="同 `/usage`")] = None,
     start: Annotated[datetime | None, Query(description="同 `/usage`")] = None,
     end: Annotated[datetime | None, Query(description="同 `/usage`")] = None,
+    format: Annotated[str, Query(description="导出格式：csv（默认）/ json")] = "csv",
     db: AsyncSession = Depends(get_db),
 ):
-    """把**当前筛选下的全部**计量行导出成 CSV（§1.12h）。
+    """把**当前筛选下的全部**计量行导出成 CSV 或 JSON（`?format=`，§1.12h）。
 
     与列表端点的差别只有三点，与审计的导出端点**完全同构**：
     **不分页**（对账要全部行）、**有上限且超限响亮报错**（绝不静默截断）、
-    **权限点与列表相同**（`ai:manage`）。
+    **权限点与列表相同**（`ai:usage`）。
 
     **token 为 NULL 时 CSV 里是空单元格**，不是 `0`：`NULL` 有两种成因
     （没连上 / 连上了但上游没给），写成 0 会让"洞"与"没用过"变成同一个数 ——
     而导出唯一的用途就是对账（见 `core/csv_export.py` 的 docstring ①）。
     缺口原因写在「计量缺口」那一列。
     """
+    fmt = blank_to_none(format) or "csv"
+    check_vocabulary("format", fmt, EXPORT_FORMATS)
     conds = _conditions(
         provider=blank_to_none(provider),
         model=blank_to_none(model),
@@ -436,6 +500,22 @@ async def export_ai_usage(
     )
     stmt = select(ChatMessage).where(*conds)
     total = await db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    # 敏感的读：显式标注强制留痕（GET 默认不记）。标在 ensure_exportable 之前，
+    # 超限被 400 拒掉的尝试同样留痕
+    mark_audit(
+        request,
+        action="ai_usage.export",
+        target_type="chat_usage",
+        summary=f"导出 AI 计量 {total} 条",
+        detail={
+            "rows": total,
+            "format": fmt,
+            "filters": {
+                "provider": provider, "model": model, "session_id": session_id,
+                "gaps": gaps, "start": start, "end": end,
+            },
+        },
+    )
     ensure_exportable(total, what="计量记录")
 
     rows = (
@@ -443,6 +523,12 @@ async def export_ai_usage(
             stmt.order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
         )
     ).scalars().all()
+    if fmt == "json":
+        return json_response(
+            stamped_filename("ai-usage", ext="json"),
+            USAGE_JSON_KEYS,
+            (_usage_csv_row(r) for r in rows),
+        )
     return csv_response(
         stamped_filename("ai-usage"), USAGE_CSV_HEADER, (_usage_csv_row(r) for r in rows)
     )

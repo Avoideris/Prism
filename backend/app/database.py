@@ -21,11 +21,8 @@ if settings.DATABASE_URL.startswith("sqlite"):
     def _sqlite_pragmas(dbapi_conn, _record):  # pragma: no cover - 连接级副作用
         """SQLite 并发前置条件：WAL + busy_timeout。
 
-        默认的 rollback journal 下"一个写事务锁全库"，读也会被挡。AI 会话改成
-        多个后台生成并行之后，几条 run 收尾写库 + 每 3 秒的会话轮询（看门狗会写）
-        必然互相撞上，默认 busy_timeout=0 会**立刻**抛 `database is locked`。
-        WAL 让读写不再互斥，busy_timeout 让写-写冲突改成等一会儿而不是当场报错。
-        :memory: 库也照设：WAL 在内存库上设不上（会静默保持 memory 模式），无害。
+        默认 rollback journal 下写事务锁全库；WAL 让读写不互斥，busy_timeout 把写-写冲突
+        从立刻抛 database is locked 改成等一会儿。:memory: 库设不上 WAL 但无害。
         """
         cursor = dbapi_conn.cursor()
         try:

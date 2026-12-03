@@ -51,6 +51,37 @@ def is_local_host(host: str) -> bool:
         return host == "localhost" or host.endswith(_LOCAL_HOST_SUFFIXES)
     return ip.is_loopback or ip.is_private or ip.is_link_local
 
+# 云厂商实例元数据端点：SSRF 的头号目标，一旦被指过去就能换取实例 IAM 凭证。
+# 用户填的 base_url 永远不该指向这些地址 —— 自建网关（Ollama/vLLM/one-api）走
+# 回环或私网，不占用 link-local，所以拦掉 link-local + 这几个已知主机名/IP
+# 不会误伤「本地网关」这个一等场景。
+_METADATA_HOSTNAMES = frozenset({"metadata.google.internal", "metadata"})
+_METADATA_IPS = frozenset(
+    {
+        "169.254.169.254",  # AWS / Azure / GCP / OpenStack / DigitalOcean IMDS
+        "100.100.100.200",  # 阿里云
+        "fd00:ec2::254",  # AWS IMDSv6
+    }
+)
+
+
+def is_metadata_host(host: str) -> bool:
+    """是不是云实例元数据端点（应一律拒绝出网到这里）。"""
+    h = (host or "").strip().lower()
+    if not h:
+        return False
+    if h in _METADATA_HOSTNAMES:
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if str(ip) in _METADATA_IPS:
+        return True
+    # link-local（169.254.0.0/16、fe80::/10）：各家 IMDS 都落在这一段，
+    # 而合法的本地/内网网关用的是回环或私网，不会用 link-local。
+    return ip.is_link_local
+
 
 @lru_cache(maxsize=8)
 def _bypass_hosts(raw: str) -> frozenset[str]:

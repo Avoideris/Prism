@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { useBulkSelection, BulkToolbar, BulkCheckbox } from "@/components/ui/BulkActions";
 import {
   Plus,
   Trash2,
@@ -16,6 +17,7 @@ import {
   PageHeader,
   Button,
   Input,
+  Field,
   Modal,
   Select,
   Switch,
@@ -58,10 +60,25 @@ const EMPTY_FORM: MenuForm = {
 
 export default function MenusPage() {
   const { data: tree, isLoading } = useMenus();
+  const flatten = (nodes: MenuNode[]): MenuNode[] => nodes.flatMap((node) => [node, ...flatten(node.children ?? [])]);
+  const visibleMenus = isLoading ? [] : flatten(tree ?? []);
+  const bulk = useBulkSelection<MenuNode>(visibleMenus, "system-menus");
+  const byId = new Map(visibleMenus.map((node) => [node.id, node]));
+  const hasSelectedAncestor = (row: MenuNode): boolean => {
+    const visited = new Set<number>([row.id]);
+    let parentId = row.parent_id;
+    while (parentId !== null && !visited.has(parentId)) {
+      if (bulk.selected.has(parentId)) return true;
+      visited.add(parentId);
+      parentId = byId.get(parentId)?.parent_id ?? null;
+    }
+    return false;
+  };
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<MenuNode | null>(null);
   const [form, setForm] = useState<MenuForm>(EMPTY_FORM);
   const [err, setErr] = useState("");
+  const [titleErr, setTitleErr] = useState("");
 
   /** 顶层组（无 page_key 或有 children）作为 parent 候选。 */
   const parentOptions = (tree ?? []).filter(
@@ -114,7 +131,11 @@ export default function MenusPage() {
   }
 
   async function handleSubmit() {
-    if (!form.title.trim()) return;
+    if (!form.title.trim()) {
+      setTitleErr("请输入标题");
+      return;
+    }
+    setTitleErr("");
     setErr("");
     // 分组（无 children/有 parent 候选意图）：page_key 允许空 → 视为组
     const payload = {
@@ -161,6 +182,19 @@ export default function MenusPage() {
         }
       />
 
+      <BulkToolbar selection={bulk} actions={[
+        { label: "批量显示", eligible: (row) => !row.is_visible,
+          confirm: (rows) => `确定显示所选 ${rows.length} 个菜单？仍需满足菜单权限要求。`,
+          run: (row) => updateMenu(row.id, { is_visible: true }) },
+        { label: "批量隐藏", eligible: (row) => row.is_visible,
+          confirm: (rows) => `确定隐藏所选 ${rows.length} 个菜单？隐藏父菜单后其子菜单在用户导航中也不可见。`,
+          run: (row) => updateMenu(row.id, { is_visible: false }) },
+        { label: "批量删除", danger: true,
+          eligible: (row) => !hasSelectedAncestor(row),
+          confirm: (rows) => `确定删除 ${rows.length} 个选中根菜单及其全部子菜单？父子同时勾选时仅请求删除父项，子项随父级联删除，此操作无法撤销。`,
+          run: (row) => deleteMenu(row.id) },
+      ]} />
+
       {isLoading ? (
         <div className="py-16 text-center text-small text-muted-foreground">加载中…</div>
       ) : !tree || tree.length === 0 ? (
@@ -173,7 +207,7 @@ export default function MenusPage() {
           }
         />
       ) : (
-        <div className="space-y-1 rounded-lg border border-border bg-card">
+        <div data-surface="panel" data-lift className="space-y-1 rounded-lg border border-border bg-card">
           {tree.map((m, i) => (
             <MenuRow
               key={m.id}
@@ -184,6 +218,7 @@ export default function MenusPage() {
               onEdit={openEdit}
               onMove={move}
               onDelete={remove}
+              selection={bulk}
             />
           ))}
         </div>
@@ -210,15 +245,18 @@ export default function MenusPage() {
             </div>
           )}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label className="mb-1.5 block text-small text-muted-foreground">标题</label>
+            <Field label="标题" required error={titleErr}>
               <Input
                 className="w-full"
                 value={form.title}
-                onChange={(e) => set("title", e.target.value)}
+                error={!!titleErr}
+                onChange={(e) => {
+                  set("title", e.target.value);
+                  if (titleErr) setTitleErr("");
+                }}
                 placeholder="如：项目管理"
               />
-            </div>
+            </Field>
             <div>
               <label className="mb-1.5 block text-small text-muted-foreground">
                 路由 path（叶子必填，分组可空）
@@ -311,7 +349,7 @@ export default function MenusPage() {
             <div className="grid max-h-40 grid-cols-7 gap-2 overflow-y-auto rounded-lg border border-border p-3 sm:grid-cols-10">
               <button
                 type="button"
-                onClick={() => set("icon", "")}
+                data-ui-control="segmented" onClick={() => set("icon", "")}
                 className={
                   !form.icon
                     ? "flex h-9 w-9 items-center justify-center rounded-md border border-primary bg-primary text-primary-foreground"
@@ -325,7 +363,7 @@ export default function MenusPage() {
                 <button
                   key={it.name}
                   type="button"
-                  onClick={() => set("icon", it.name)}
+                  data-ui-control="segmented" onClick={() => set("icon", it.name)}
                   className={
                     form.icon === it.name
                       ? "flex h-9 w-9 items-center justify-center rounded-md border border-primary bg-primary text-primary-foreground"
@@ -380,18 +418,11 @@ function MoveButton({
   );
 }
 
-/** 递归渲染一行菜单。
- *
- *  移动按钮的设计约束（2026-08-07 修）：
- *  1. **四个动作各有辨识度的图标**。原先用 ChevronUp / ChevronsUp 表示「上移」与
- *     「提为顶层」，两个箭头几乎一样，点错就动了树结构。改用缩进语义图标：
- *     IndentIncrease = 降为上一项的子级，IndentDecrease = 提升为顶层。
- *  2. **边界置灰而非静默无效**。后端 up/down/to_child 在越界时是 no-op，
- *     UI 若照常可点，用户点了没反应会以为坏了。此处按 index/siblingCount/depth 预判。
- *  3. **按钮数量恒定**。原先 depth>0 才渲染后两个按钮，导致顶层行 4 个、子行 6 个，
- *     同一个「上移」横向位置在不同层级差出 72px。现在一律渲染四个。
- *  4. 「降为子级」在顶层同样可用（后端支持把顶层菜单挂到前一个顶层菜单下），
- *     原先 depth>0 才显示，等于把这条路径在 UI 上藏死了。
+/** 递归渲染一行菜单。移动按钮的设计约束：
+ *  1. 四个动作各用辨识度高的图标（IndentIncrease=降为子级，IndentDecrease=提为顶层），避免相似箭头点错。
+ *  2. 边界置灰而非静默无效：后端越界是 no-op，UI 按 index/siblingCount/depth 预判禁用。
+ *  3. 按钮数量恒定（一律四个），否则不同层级同一按钮横向位置会错位。
+ *  4. 「降为子级」在顶层也可用（后端支持把顶层菜单挂到前一个顶层菜单下）。
  */
 function MenuRow({
   node,
@@ -401,6 +432,7 @@ function MenuRow({
   onEdit,
   onMove,
   onDelete,
+  selection,
 }: {
   node: MenuNode;
   depth: number;
@@ -409,6 +441,11 @@ function MenuRow({
   onEdit: (m: MenuNode) => void;
   onMove: (id: number, dir: "up" | "down" | "to_child" | "to_root") => void;
   onDelete: (id: number) => void;
+  selection: {
+    selected: Set<number | string>;
+    toggle: (id: number | string) => void;
+    busy: boolean;
+  };
 }) {
   const isFirst = index === 0;
   const isLast = index === siblingCount - 1;
@@ -419,6 +456,7 @@ function MenuRow({
         className="flex items-center gap-2 border-b border-border px-4 py-2.5 last:border-b-0 hover:bg-muted/40"
         style={{ paddingLeft: `${1.25 + depth * 1.5}rem` }}
       >
+        <BulkCheckbox checked={selection.selected.has(node.id)} onChange={() => selection.toggle(node.id)} label={"选择" + node.title} disabled={selection.busy} />
         <span className="shrink-0">
           <IconByName name={node.icon} className="h-4 w-4 text-muted-foreground" />
         </span>
@@ -429,7 +467,7 @@ function MenuRow({
           </code>
         )}
         {node.required_permission && (
-          <span className="rounded-md border border-border px-1.5 py-0.5 text-caption text-muted-foreground tnum">
+          <span data-ui-control="badge" className="rounded-md border border-border px-1.5 py-0.5 text-caption text-muted-foreground tnum">
             {node.required_permission}
           </span>
         )}
@@ -483,6 +521,7 @@ function MenuRow({
           onEdit={onEdit}
           onMove={onMove}
           onDelete={onDelete}
+          selection={selection}
         />
       ))}
     </>

@@ -8,9 +8,9 @@
 #      alembic 读的 URL 由 alembic/env.py 从 DATABASE_URL 派生（+aiomysql → +pymysql），
 #      alembic.ini 里那行硬编码 URL 是无效的，不用管。
 #   2. 起 uvicorn，**故意不带 --workers**：
-#      多进程会让 SSE 执行日志串流（没接 Redis 背板时读不到别的进程写的帧），
-#      而且进程内的定时任务调度循环会每个进程各触发一遍同一个计划。
-#      要横向扩容：先把 REDIS_URL 接上，再把 scheduler 拆成单独一个只跑调度的容器。
+#      SSE 仅进程内订阅（Redis 当前只镜像写入），定时任务也在进程内调度。
+#      队列启动恢复没有跨实例租约，新增实例可能重排其他实例正在执行的任务。
+#      横向扩容须先实现跨进程事件消费、任务租约和独立调度；仅配置 Redis 不足以支持。
 #   3. 允许完全接管：`docker compose run backend <任意命令>` 会走到最后的 exec "$@"。
 set -e
 

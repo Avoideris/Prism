@@ -58,4 +58,19 @@ describe("StatusBadge", () => {
     expect(out).toContain("bg-muted");
     expect(out).toContain("text-muted-foreground");
   });
+
+  // 施压机三态走的是同一张共享表（perf_agents.status），与执行状态同表不同轴。
+  // 掉线必须与"未知状态"的灰兜底分开：灰色会把失联机器显示成没事。
+  it("施压机三态（online/busy/offline）有中文标签且按严重度分色", () => {
+    const zh: Record<string, string> = { online: "在线", busy: "在跑", offline: "掉线" };
+    for (const [raw, label] of Object.entries(zh)) {
+      const out = html(raw);
+      expect(out, `${raw} 没渲染成「${label}」：${out}`).toContain(label);
+      expect(out, `${raw} 的枚举原值漏进了渲染结果：${out}`).not.toContain(raw);
+    }
+    expect(html("online")).toContain("text-success");
+    expect(html("busy")).toContain("text-vermilion");
+    expect(html("offline")).toContain("text-destructive");
+    expect(html("offline"), "掉线落了灰兜底，等于把失联机器显示成没事").not.toContain("bg-muted");
+  });
 });

@@ -11,9 +11,7 @@
               ├─ worker 每 3s 汇报 stats（master 聚合进 env.stats）
               └─ stop-file / 到点 → runner.stop(向 worker 广播) → 聚合终帧
 
-父进程侧的 stdout 行泵（TICK/RESULT 前缀、stop-file、看门狗、宽限终止）与单机
-`run_with_locust` 完全同构——**刻意不做任何"抽象基类"**：两份 150 行的相似代码
-换来的是单机引擎零风险（它有自己的真机取证与 8 条测试），合并的收益抵不过回归面。
+父进程侧的 stdout 行泵与单机 `run_with_locust` 同构，刻意不抽象基类（合并的收益抵不过回归面）。
 
 降级链（在 perf_runs._run_engine）：distributed → local locust → httpx。
 worker 没连上 / 中途全掉线 → RuntimeError → 上层降级并如实注明。

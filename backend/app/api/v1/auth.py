@@ -1,11 +1,12 @@
 """认证与授权 API 路由。"""
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import ACTOR_ANONYMOUS, ACTOR_USER, mark_audit
 from app.core.exceptions import (
+    BadRequestError,
     ForbiddenError,
     TooManyRequestsError,
     UnauthorizedError,
@@ -20,14 +21,25 @@ from app.core.ratelimit import (
 from app.core.security import (
     create_access_token,
     decode_access_token,
+    hash_password,
+    password_fingerprint,
     verify_password,
 )
 from app.database import get_db
 from app.models.system import User
-from app.schemas.system import TokenResp, UserLogin, UserOut
+from app.schemas.system import PasswordChange, TokenResp, UserLogin, UserOut
 
 router = APIRouter(prefix="/auth", tags=["认证"])
-security = HTTPBearer()
+class _PrismBearer(HTTPBearer):
+    async def __call__(self, request: Request) -> HTTPAuthorizationCredentials:
+        credentials = await super().__call__(request)
+        if credentials is not None:
+            return credentials
+        # Preserve the pre-upgrade response for missing or non-Bearer credentials.
+        raise HTTPException(status_code=403, detail="Not authenticated")
+
+
+security = _PrismBearer(auto_error=False, scheme_name="HTTPBearer")
 
 
 async def get_current_user_dep(
@@ -46,29 +58,33 @@ async def get_current_user_dep(
     user = await db.get(User, int(user_id))
     if not user or not user.is_active:
         raise UnauthorizedError("用户不存在或已禁用")
-    # 把认证结果写进日志上下文（§1.12a）：访问日志那一行因此能带上"是谁"。
-    # 写在这里而不是中间件里 —— 中间件在认证之前跑，那时还不知道用户；
-    # 而它是**纯 ASGI** 中间件、与这里同一个 task，所以这个写回得去（见 core/logging.py）。
-    # 只放 id 不放用户名：日志是长期留存物，用户名改了以后对不上，id 才是稳定主键。
+    # 改密码即吊销旧令牌：拿当前口令散列的摘要跟令牌里那个比，对不上说明这令牌是改密码之前签的。
+    # 令牌里没有 pv 的是本次改动之前签发的，一并作废（部署后所有人重登一次）。
+    if payload.get("pv") != password_fingerprint(user.hashed_password):
+        raise UnauthorizedError("密码已修改，请重新登录")
+    # 把认证结果写进日志上下文：访问日志那行因此能带上"是谁"。写在这里而非中间件（中间件在认证前跑）；
+    # 只放 id 不放用户名（日志长期留存，id 才是稳定主键）
     user_id_var.set(str(user.id))
-    # 用户名另走一个变量（§1.12b）：它不进日志行，只供操作审计落"当时的名字快照" ——
-    # 用户改名或删号后，那条审计记录仍要让人读得懂。见 core/logging.user_name_var。
+    # 用户名另走 user_name_var：不进日志行，只供审计落"当时的名字快照"（改名/删号后审计仍读得懂）
     user_name_var.set(user.username)
     return user
 
 
-def require_permission(perm: str):
+def require_permission(perm: str, *, aliases: tuple[str, ...] = ()):
     """RBAC 权限依赖工厂：叠加在 get_current_user_dep 之上。
 
     - 超级管理员直通（所有权限）。
     - 否则检查用户所绑角色的 permissions（逗号分隔串，如 "project:read,system:write"）
       是否包含目标 perm。无权抛 403。
+    - aliases 用于兼容期：旧点与新点任一命中即放行。
 
     用法::
 
         @router.delete(..., dependencies=[Depends(require_permission("system:user:write"))])
     """
     from fastapi import Depends
+
+    accept = {perm, *aliases}
 
     async def _checker(current: User = Depends(get_current_user_dep)) -> User:
         if current.is_superuser:
@@ -77,20 +93,18 @@ def require_permission(perm: str):
         for role in current.roles or []:
             ps = (role.permissions or "").split(",")
             owned.update(p.strip() for p in ps if p.strip())
-        if perm in owned:
+        if owned & accept:
             return current
         raise ForbiddenError(f"无权限：{perm}")
 
-    # 把权限点挂回检查函数：路由覆盖审计（tests/test_rbac_guards.py）与排障时
-    # 能直接从 app.routes 读出"这条路由到底要什么权限"，不必反推闭包。
+    # 把权限点挂回检查函数：路由覆盖审计与排障时能直接从 app.routes 读出"这条路由要什么权限"，不必反推闭包
     _checker.required_permission = perm  # type: ignore[attr-defined]
+
+    _checker.accepted_permissions = sorted(accept)  # type: ignore[attr-defined]
     return _checker
 
 
-# 不提供开放注册端点：本平台是内部系统，建号统一走
-# POST /system/users（require_permission("user:manage") 管控）。
-# 历史上这里有个无鉴权的 /auth/register，任何能访问 API 的人都能自建账号，
-# 且前端从无入口，已于 2026-08-10 删除。
+# 不提供开放注册端点：本平台是内部系统，建号统一走 POST /system/users（require_permission("user:manage") 管控）
 
 
 @router.post("/login", response_model=TokenResp)
@@ -126,8 +140,7 @@ async def login(data: UserLogin, request: Request, db: AsyncSession = Depends(ge
         mark_audit(
             request,
             action="auth.login",
-            # 认证没成功，所以是 anonymous；试的是哪个账号记在 actor_name 里 ——
-            # "有人在猜哪些用户名"正是要靠这一列看出来的。
+            # 认证没成功记 anonymous；试的是哪个账号记在 actor_name（"有人在猜用户名"靠这一列看出来）
             actor_type=ACTOR_ANONYMOUS,
             actor_name=data.username,
             summary=f"登录失败：{data.username}",
@@ -140,8 +153,7 @@ async def login(data: UserLogin, request: Request, db: AsyncSession = Depends(ge
         mark_audit(
             request,
             action="auth.login",
-            # 口令是对的、身份认出来了，只是账号被停用 —— 记成 user 而不是 anonymous，
-            # 否则"某个被停用的账号还在被尝试登录"这条线索就丢了。
+            # 口令对、身份认出、只是账号停用 → 记成 user 而非 anonymous，否则"被停用账号仍在被尝试登录"这条线索就丢了
             actor_type=ACTOR_USER,
             actor_id=user.id,
             actor_name=user.username,
@@ -159,7 +171,11 @@ async def login(data: UserLogin, request: Request, db: AsyncSession = Depends(ge
         actor_name=user.username,
         summary=f"登录成功：{user.username}",
     )
-    token = create_access_token(subject=user.id)
+    # pv 跟着口令走：改密码后这个值变了，旧令牌自然全部失效（见 get_current_user_dep）
+    token = create_access_token(
+        subject=user.id,
+        extra={"pv": password_fingerprint(user.hashed_password)},
+    )
     return TokenResp(access_token=token)
 
 
@@ -167,3 +183,47 @@ async def login(data: UserLogin, request: Request, db: AsyncSession = Depends(ge
 async def get_current_user_info(current_user: User = Depends(get_current_user_dep)):
     """获取当前登录用户信息。"""
     return current_user
+
+
+@router.post("/change-password")
+async def change_password(
+    data: PasswordChange,
+    request: Request,
+    current: User = Depends(get_current_user_dep),
+    db: AsyncSession = Depends(get_db),
+):
+    """修改**当前登录用户自己**的密码，必须提供原密码。
+
+    与原「用户管理里重置密码」的区别：那条路要 user:manage 权限、管理员可改别人；
+    这条只作用于自己，且拿不出原密码就改不了 —— 否则任何拿到 token 的人都等于能换绑账号。
+    更新口令散列会使旧令牌里的口令指纹失效；前端登出同时清理本地会话。
+    """
+    if not verify_password(data.old_password, current.hashed_password):
+        mark_audit(
+            request,
+            action="auth.change_password",
+            actor_type=ACTOR_USER,
+            actor_id=current.id,
+            actor_name=current.username,
+            summary=f"修改密码被拒（原密码错误）：{current.username}",
+            detail={"reason": "bad_old_password"},
+        )
+        raise BadRequestError("原密码错误")
+
+    if len(data.new_password) < 6:
+        raise BadRequestError("新密码至少 6 位")
+    if data.new_password == data.old_password:
+        raise BadRequestError("新密码不能与原密码相同")
+
+    current.hashed_password = hash_password(data.new_password)
+    await db.flush()
+    mark_audit(
+        request,
+        action="auth.change_password",
+        actor_type=ACTOR_USER,
+        actor_id=current.id,
+        actor_name=current.username,
+        summary=f"修改密码：{current.username}",
+        detail={"fields": ["password"]},
+    )
+    return {"ok": True}

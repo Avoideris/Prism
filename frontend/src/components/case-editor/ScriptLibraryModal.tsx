@@ -1,4 +1,5 @@
 "use client";
+import { useBulkSelection, BulkToolbar, BulkCheckbox } from "@/components/ui/BulkActions";
 
 import { useState } from "react";
 import { Plus, Trash2, FileCode, Loader2, Play } from "lucide-react";
@@ -57,6 +58,7 @@ export function ScriptLibraryModal({
   projectId: number | null;
 }) {
   const { data: scripts, isLoading } = useTestScripts(projectId);
+  const bulk = useBulkSelection(open ? scripts ?? [] : [], JSON.stringify([projectId, open]));
   const [editing, setEditing] = useState<TestScriptItem | "new" | null>(null);
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState({
@@ -203,6 +205,7 @@ export function ScriptLibraryModal({
         )
       }
     >
+      {!editing && <BulkToolbar selection={bulk} actions={[{ label: "批量删除", danger: true, confirm: "删除所选脚本模板？已引入到用例的副本不受影响。", run: (s) => deleteTestScript(s.id) }]} />}
       {err && (
         <p
           data-script-lib-error
@@ -290,6 +293,7 @@ export function ScriptLibraryModal({
           {scripts.map((s) => (
             <Card key={s.id} className="flex items-center justify-between gap-2 p-3">
               <div className="flex min-w-0 items-center gap-2">
+                <BulkCheckbox checked={bulk.selected.has(s.id)} onChange={() => bulk.toggle(s.id)} label={"选择" + s.name} disabled={bulk.busy} />
                 <FileCode className="h-4 w-4 shrink-0 text-muted-foreground" />
                 <button
                   onClick={() => startEdit(s)}

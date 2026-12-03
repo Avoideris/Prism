@@ -20,11 +20,10 @@ LEVEL_FAILURE = "failure"
 
 
 class Notification(IDMixin, TimestampMixin, Base):
-    """一条站内通知。**一个收件人一行**（扇出模型）。
+    """一条站内通知，一个收件人一行（扇出模型）。
 
-    为什么不建「一条通知 + 一张已读关联表」：本平台的通知都是给具体人看的运行结果，
-    没有"同一条内容给全员且要统计谁读了"的诉求。扇出成行之后，未读数就是一句
-    ``count(*) where user_id=? and read_at is null``，不用联表；删用户也随外键一起走干净。
+    不建「通知 + 已读关联表」：通知都是给具体人看的运行结果，扇出后未读数是一句
+    count(*) where user_id=? and read_at is null，删用户也随外键走干净。
     """
 
     __tablename__ = "notifications"
@@ -36,9 +35,8 @@ class Notification(IDMixin, TimestampMixin, Base):
     level: Mapped[str] = mapped_column(String(16))  # success / failure
     title: Mapped[str] = mapped_column(String(255))
     body: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # 事件源 id：execution_records.id 或 chat_sessions.id。
-    # **刻意不加外键**：删掉一条执行记录不该把"它当初失败过"这段历史一起抹掉，
-    # 站内通知是流水账而非投影。点进去按 id 取不到时，前端退化成"只标已读、不跳转"。
+    # 事件源 id：execution_records.id 或 chat_sessions.id。不加外键：通知是流水账而非投影，
+    # 删源记录不该抹掉通知；点进去取不到时前端退化成"只标已读、不跳转"。
     source_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # NULL = 未读。已读状态按行存，所以"点开就是已读"只是一次 UPDATE。
     read_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)

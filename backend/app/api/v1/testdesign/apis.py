@@ -297,9 +297,8 @@ async def debug_api(
     if payload.project_id is not None:
         variables, _sets, _notes = await load_project_variables(db, payload.project_id)
 
-    # 引用用例（调试期参数，不入资产）：先真跑那条用例，把它提取的变量（token 最
-    # 典型）并进来。跑的是执行期同一条路，递归与防环一致；超时和失败阻断是调试特有。
-    # 顺序：引用用例 → 本接口前置脚本 → 渲染 → 发请求（反了前置就拿不到 token）。
+    # 引用用例（调试期参数，不入资产）：先真跑那条用例并并入它提取的变量（token 最典型）。跑的是执行期同一条路。
+    # 顺序：引用用例 → 前置脚本 → 渲染 → 发请求（反了就拿不到 token）
     ref_info: dict[str, Any] | None = None
     if payload.ref_case_id is not None:
         ref_res = await run_ref_case_for_debug(
@@ -316,23 +315,19 @@ async def debug_api(
                 "pre": None,
             }
 
-    # 前置脚本：调试也跑一遍，跑的是**执行期同一个沙箱函数**（`run_pre_python` /
-    # `run_pre_js`，与 `api_runner._exec_pre_script` 同一份），否则“调试通了”证明不了
-    # “执行也能通”——本仓在替换口径上栽过这条。它 set_var 的变量参与下面的渲染。
+    # 前置脚本调试也跑一遍，用执行期同一个沙箱函数（run_pre_python/run_pre_js），否则"调试通了"证明不了"执行也能通"。它 set_var 的变量参与下面渲染
     pre_info: dict[str, Any] | None = None
     pre_src = (payload.pre_script or "").strip()
     if pre_src:
         pre_lang = (payload.pre_language or "python").lower()
         pre_started = time.time()
         if pre_lang == "python":
-            # 沙箱是阻塞的（subprocess.run + 30s 超时），直接在 async 端点里调会把
-            # 整个事件循环卡住——放到线程里跑（同 `debug_script`）。
+            # 沙箱是阻塞的（subprocess.run + 30s 超时），放线程里跑以免卡住事件循环
             pre_res = await asyncio.to_thread(run_pre_python, pre_src, dict(variables))
         elif is_js(pre_lang):
             pre_res = await asyncio.to_thread(run_pre_js, pre_src, dict(variables))
         else:
-            # 与执行期共用同一份话术（§1.5）。执行期三条路现在都留痕了，调试端点
-            # 若还自己拼一句，语言表一改就会两边不一致。
+            # 与执行期共用同一份话术，避免语言表一改两边不一致
             pre_res = {
                 "ok": False,
                 "skipped": True,
@@ -347,8 +342,7 @@ async def debug_api(
             "elapsed_ms": int((time.time() - pre_started) * 1000),
         }
         if pre_res.get("ok"):
-            # 并回的口径与执行侧一字不差（`_exec_pre_script` 也是直接 update）：
-            # 这里多做一道类型规整的话，两边又会在“数字变量怎么替”上分叉。
+            # 并回口径与执行侧一致（_exec_pre_script 也是直接 update），多做类型规整会导致两边分叉
             new_vars = pre_res.get("variables")
             if isinstance(new_vars, dict):
                 variables.update(new_vars)
@@ -375,9 +369,7 @@ async def debug_api(
         if env:
             base_url = (env.base_url or "").rstrip("/")
             env_headers = _kv_rows_to_dict(env.headers)
-    # 点一次「发送」= 一个内置函数求值作用域（§5.34）：path / headers / params / body
-    # 共用这一份，${$uuid} 在 captcha 与 uuid 两个字段里于是同值。与执行侧同口径
-    # （`api_runner._do_request` 每个请求清一次），否则调试与执行又会各说一套。
+    # 点一次「发送」= 一个内置函数求值作用域：path/headers/params/body 共用这一份，${$uuid} 在各字段同值，与执行侧同口径
     eval_cache: dict[str, str] = {}
     path = render_vars(payload.path, variables, eval_cache) or ""
     url = path if (path.startswith("http://") or path.startswith("https://")) else f"{base_url}{path}"
@@ -399,8 +391,7 @@ async def debug_api(
         "body": bdata,
     }
 
-    # 拒发闸门与执行引擎同一个函数（`api_runner._do_request` 也调它）：调试放过、执行拦下
-    # 的话，"调试通了"就又一次证明不了"执行能通"。传的是渲染前的原文。
+    # 拒发闸门与执行引擎同一函数（api_runner._do_request 也调它），传渲染前的原文，保证调试与执行同口径
     gate_fields = {
         "请求地址": payload.path,
         "请求头": raw_headers,
@@ -426,9 +417,7 @@ async def debug_api(
             "pre": pre_info,
         }
 
-    # 上面那句"无 env_id 时 path 需含完整 scheme"是个前提，不是护栏：没满足时原来直接发，
-    # httpx 回一句英文的 missing protocol。这里跟执行侧共用同一个闸门，报出到底是
-    # 没选环境、还是环境的 base_url 漏了协议头。
+    # 无 env_id 时 path 需含完整 scheme：与执行侧共用同一闸门，报出到底是没选环境、还是 base_url 漏了协议头
     gate = unroutable_url_error(url, base_url=base_url, path=payload.path, aborted="未发送请求")
     if gate:
         return {
@@ -468,8 +457,7 @@ async def debug_api(
             "body": body,
             "elapsed_ms": elapsed_ms,
             "request": request_echo,
-            # 提取器当场验一遍（§5.35）。复用执行器那份 `_extract`，不在这里重写一套——
-            # 否则"调试说取到了"就又一次证明不了"执行也取得到"。
+            # 提取器当场验一遍，复用执行器的 _extract，避免"调试取到了"证明不了"执行取得到"
             "extractions": ApiCaseRunner._extract(
                 {"extractors": _debug_extractors(payload.extractors)},
                 {
@@ -491,8 +479,7 @@ async def debug_api(
             "body": None,
             "elapsed_ms": int((time.time() - start) * 1000),
             "error": str(e),
-            # 请求回声在失败分支也要给：地址拼错/变量没替换上正是最常见的失败原因，
-            # 这时候"发出去的到底是什么"比错误文本本身更能定位问题。
+            # 请求回声在失败分支也给：地址拼错/变量没替换上是最常见失败原因，"发出去的是什么"比错误文本更能定位
             "request": request_echo,
             "pre": pre_info,
         }

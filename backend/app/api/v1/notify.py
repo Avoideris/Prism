@@ -150,8 +150,7 @@ async def update_notify(
         for key in ("password", "secret"):
             if not data.config.get(key) and old.get(key):
                 merged[key] = old[key]
-        # 校验**合并后**的 config，不是这一包 delta：规则是整体的（`when` 可能这次
-        # 没传、沿用库里的），只验 delta 会放过"库里存着坏值、这次没碰它"的行。
+        # 校验合并后的 config 而非这一包 delta：规则是整体的（when 可能没传沿用库里），只验 delta 会放过"库里存着坏值、这次没碰它"的行
         _check_rules(merged)
         n.config = json.dumps(merged, ensure_ascii=False)
 

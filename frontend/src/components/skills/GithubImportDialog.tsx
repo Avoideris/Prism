@@ -8,6 +8,7 @@
 import { useState } from "react";
 import { Download, Loader2 } from "lucide-react";
 import { Button, Input, Modal } from "@/components/ui";
+import { error as toastError } from "@/lib/toast";
 
 export function GithubImportDialog({
   open,
@@ -34,7 +35,7 @@ export function GithubImportDialog({
       setForm({ url: "", description: "", name: "" });
       onClose();
     } catch (e) {
-      alert("导入失败:" + (e instanceof Error ? e.message : "未知错误"));
+      toastError("导入失败:" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
       setImporting(false);
     }

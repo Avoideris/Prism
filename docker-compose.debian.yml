@@ -1,0 +1,218 @@
+# ============================================================================
+# Prism — Debian 专用部署编排（docker-compose.debian.yml）
+#
+# 与根目录 docker-compose.yml 的关系：
+#   那份文件是权威编排（服务定义、安全注释、坑位说明都在那里，并随主文件演进）；
+#   本文件是它在 Debian 上的**等价快捷入口**，差异只有三处：
+#     1. 基础镜像默认走官方 Docker Hub（Debian 服务器一般在境外或有正常镜像加速，
+#        不需要 daocloud 前缀；国内服务器仍可用 IMAGE_PREFIX 改回）。
+#     2. apt 源相关的默认值按 Debian 调整说明（镜像内的 Debian bookworm 源直连可用）。
+#     3. 顶部附 Debian 安装 Docker 的步骤（Ubuntu/Debian 用 apt 装 docker-ce +
+#        docker-compose-plugin，官方仓库一步到位）。
+#   改服务定义请改主 docker-compose.yml，再同步到这里（两份文件保持 drift 最小）。
+#
+# ----------------------------------------------------------------------------
+# Debian 11/12 服务器上安装 Docker（一次性，装过可跳过）：
+#
+#   sudo apt-get update
+#   sudo apt-get install -y ca-certificates curl gnupg
+#   sudo install -m 0755 -d /etc/apt/keyrings
+#   curl -fsSL https://download.docker.com/linux/debian/gpg | \
+#       sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+#   sudo chmod a+r /etc/apt/keyrings/docker.gpg
+#   echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
+#       https://download.docker.com/linux/debian $(. /etc/os-release && echo $VERSION_CODENAME) stable" | \
+#       sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+#   sudo apt-get update
+#   sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+#   sudo systemctl enable --now docker
+#   sudo usermod -aG docker "$USER"   # 重新登录后生效，之后不用 sudo
+#
+# 部署三步（详细说明见 docs/Docker云服务器部署指南.md）：
+#
+#   cd /opt/prism
+#   bash scripts/gen-server-env.sh          # 生成强口令写入 .env（含 BIND_HOST=0.0.0.0）
+#   docker compose -f docker-compose.debian.yml up -d --build
+#
+# 常用：
+#   docker compose -f docker-compose.debian.yml ps
+#   docker compose -f docker-compose.debian.yml logs -f backend
+#   docker compose -f docker-compose.debian.yml down        # 停止（数据保留）
+#
+# 防火墙：Debian 默认无 firewalld。云安全组只放行 TCP 3066（来源尽量限定自己的 IP）。
+# 端口语义与主编排一致：只有前端 3066 对外；MySQL 3306 与后端 3088 永远只绑 127.0.0.1。
+# ============================================================================
+
+services:
+  mysql:
+    # Debian 服务器默认直连官方源；国内机器在 .env 写
+    #   IMAGE_PREFIX=docker.m.daocloud.io/library/
+    image: ${IMAGE_PREFIX}mysql:8.0
+    restart: unless-stopped
+    # utf8mb4 必须在服务端定死：DATABASE_URL 的 ?charset 只管连接层
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-authentication-plugin=caching_sha2_password
+    environment:
+      # 只在 mysql-data 卷首次初始化生效；改口令要 docker compose down -v 一起重来
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-prism_dev_root}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-atp}
+      MYSQL_USER: ${MYSQL_USER:-atp}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-prism_dev_atp}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    ports:
+      # 数据库永远只绑回环：跑迁移脚本 / 临时客户端排查用，不对外
+      - "127.0.0.1:${MYSQL_HOST_PORT:-3306}:3306"
+    healthcheck:
+      # 不用 mysqladmin ping：认证失败时它也可能回 alive。真跑一条查询。
+      test:
+        - CMD
+        - mysql
+        - -h127.0.0.1
+        - -u${MYSQL_USER:-atp}
+        - -p${MYSQL_PASSWORD:-prism_dev_atp}
+        - -e
+        - SELECT 1
+        - ${MYSQL_DATABASE:-atp}
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  backend:
+    image: ${BACKEND_IMAGE:-prism-backend:latest}
+    build:
+      context: ./backend
+      args:
+        # 与主文件的差别一：默认无前缀（官方源）。国内服务器在 .env 里写前缀即可。
+        IMAGE_PREFIX: ${IMAGE_PREFIX:-}
+        # 与主文件的差别二：pip 默认官方源（Debian 境外机器直连 pypi 快）。
+        # 国内服务器：.env 写 PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+        WITH_CHROMIUM: ${WITH_CHROMIUM:-true}
+        PLAYWRIGHT_DOWNLOAD_HOST: "${PLAYWRIGHT_DOWNLOAD_HOST:-}"
+        WITH_OCR: ${WITH_OCR:-false}
+        WITH_QUICKJS: ${WITH_QUICKJS:-false}
+        WITH_DAMENG: ${WITH_DAMENG:-false}
+    restart: unless-stopped
+    # tini 收僵尸：录制桥 → node driver → chrome 三层子进程需要 init 回收 <defunct>
+    init: true
+    # 降权与限额（详见主文件注释：cap_drop/no-new-privileges/pids_limit 的实测依据）
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      SECRET_KEY: "${SECRET_KEY:-}"
+      DATABASE_URL: mysql+aiomysql://${MYSQL_USER:-atp}:${MYSQL_PASSWORD:-prism_dev_atp}@mysql:3306/${MYSQL_DATABASE:-atp}?charset=utf8mb4
+      CORS_ORIGINS: '${CORS_ORIGINS:-["http://localhost:3066","http://127.0.0.1:3066"]}'
+      DEBUG: ${DEBUG:-false}
+      TZ: ${TZ:-Asia/Shanghai}
+      ADMIN_INIT_PASSWORD: ${ADMIN_INIT_PASSWORD:-admin123}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-20}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-1440}
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+      MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-100}
+      # 必须是显式空串（YAML 裸空值 = null = 回查宿主机环境 = 等于没设，
+      # 后端会反复去连一个不存在的 localhost:6379）
+      REDIS_URL: "${REDIS_URL:-}"
+      PROXY_BYPASS_HOSTS: "${PROXY_BYPASS_HOSTS:-}"
+      HTTP_PROXY: "${BACKEND_HTTP_PROXY:-}"
+      HTTPS_PROXY: "${BACKEND_HTTP_PROXY:-}"
+      http_proxy: "${BACKEND_HTTP_PROXY:-}"
+      https_proxy: "${BACKEND_HTTP_PROXY:-}"
+      NO_PROXY: "${BACKEND_NO_PROXY:-127.0.0.1,localhost,::1,192.168.0.11,172.19.0.1,mysql,backend,frontend}"
+      no_proxy: "${BACKEND_NO_PROXY:-127.0.0.1,localhost,::1,192.168.0.11,172.19.0.1,mysql,backend,frontend}"
+      DEFAULT_LLM_PROVIDER: "${DEFAULT_LLM_PROVIDER:-openai}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      OPENAI_BASE_URL: "${OPENAI_BASE_URL:-https://api.openai.com/v1}"
+      GITHUB_MIRROR: "${GITHUB_MIRROR:-}"
+      PRE_SCRIPT_HTTP_ALLOWLIST: "${PRE_SCRIPT_HTTP_ALLOWLIST:-}"
+      RECORDER_HEADLESS: "${RECORDER_HEADLESS:-true}"
+      RECORDER_VIEWPORT: "${RECORDER_VIEWPORT:-1280x720}"
+      PERF_ENGINE: "${PERF_ENGINE:-local}"
+      PERF_MASTER_BIND_HOST: "${PERF_MASTER_BIND_HOST:-127.0.0.1}"
+      PERF_MASTER_BIND_PORT: "${PERF_MASTER_BIND_PORT:-5557}"
+      PERF_WORKER_WAIT_SEC: "${PERF_WORKER_WAIT_SEC:-30}"
+      PERF_AGENT_REGISTER_TOKEN: "${PERF_AGENT_REGISTER_TOKEN:-}"
+    volumes:
+      # bind mount：宿主机直接可见上传文件 / 技能源码 / 报告。
+      # Debian 无 SELinux（AppArmor 不拦 bind mount），:z 可留可删，留着无害。
+      - ./backend/uploads:/app/backend/uploads:z
+      - ./backend/reports_output:/app/backend/reports_output:z
+      # SECRET_KEY 持久化目录：删了 = 换密钥 = 库里已加密的 API Key 全部解不开
+      - ./backend/.secrets:/app/backend/.secrets:z
+    ports:
+      # 后端不对外：CI webhook /api/v1/ci/trigger 无登录态，且浏览器流量
+      # 全部由前端容器 rewrites 代理到内网 backend:3088。调试用 SSH 隧道。
+      - "127.0.0.1:${BACKEND_HOST_PORT:-3088}:3088"
+
+  frontend:
+    image: ${FRONTEND_IMAGE:-prism-frontend:latest}
+    build:
+      context: ./frontend
+      args:
+        IMAGE_PREFIX: ${IMAGE_PREFIX:-}
+        # rewrites 是构建期烧进 routes-manifest.json 的，改后必须重新 build
+        NEXT_PUBLIC_API_URL: http://backend:3088
+        NPM_REGISTRY: "${NPM_REGISTRY:-}"
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_started
+    environment:
+      NEXT_PUBLIC_API_URL: http://backend:3088
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      # 唯一对外端口。默认只绑回环；公网访问在 .env 写 BIND_HOST=0.0.0.0
+      # （先跑 gen-server-env.sh 把口令换强，再配云安全组只放行自己的 IP）
+      - "${BIND_HOST:-127.0.0.1}:${FRONTEND_HOST_PORT:-3066}:3066"
+
+  # 可选：分布式压测 worker。启用：
+  #   .env 设 PERF_ENGINE=distributed
+  #   docker compose -f docker-compose.debian.yml --profile perf up -d --scale perf-worker=4
+  perf-worker:
+    image: ${BACKEND_IMAGE:-prism-backend:latest}
+    build:
+      context: ./backend
+      args:
+        IMAGE_PREFIX: ${IMAGE_PREFIX:-}
+        PIP_INDEX_URL: "${PIP_INDEX_URL:-https://pypi.org/simple}"
+    profiles: ["perf"]
+    restart: unless-stopped
+    init: true
+    command: ["python", "-X", "utf8", "-m", "app.services.perf_worker"]
+    healthcheck:
+      disable: true
+    depends_on:
+      backend:
+        condition: service_started
+    environment:
+      PERF_MASTER_HOST: backend
+      PERF_MASTER_BIND_PORT: "${PERF_MASTER_BIND_PORT:-5557}"
+      TZ: ${TZ:-Asia/Shanghai}
+
+  # 可选 Redis 事件镜像（当前不支持跨进程 SSE 消费或多实例 backend）。启用：
+  #   .env 设 REDIS_URL=redis://redis:6379/0
+  #   docker compose -f docker-compose.debian.yml --profile redis up -d
+  redis:
+    image: ${IMAGE_PREFIX}redis:7-alpine
+    profiles: ["redis"]
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "no", "--save", ""]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  mysql-data:

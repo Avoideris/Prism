@@ -1,38 +1,36 @@
 """知识库检索服务：向量化来源解析 + 混合检索（语义/全文/RRF 融合/可选重排）
 + 索引健康度 + 重新向量化。
 
-三件事必须放在一起看，缺一件就会出静默 Bug：
+三件事必须一起看：
+1. 来源解析（`resolve_kb_provider`）：知识库可绑一条大模型配置调真实 embeddings，
+   没绑则用内置 local-hash（256 维）。绑的配置被删/停用/是 Anthropic 时报错而非退回本地
+   （退回本地等于悄悄换了向量空间）。
+2. 维度一致性（`search_kb`）：cosine 对长度不等向量返 0.0，换模型后老切片永不命中且无报错，
+   这里显式比维度、不匹配就抛可读错误或带 warning。
+3. 重新向量化（`revectorize_kb`）：换模型后唯一补救，整库 all-or-nothing、中途失败不留半迁移索引。
 
-1. **来源解析**（`resolve_kb_provider`）：知识库可以绑一条 §3.1 的大模型配置，用它库里的
-   base_url + api_key 调真实 embeddings 接口；没绑就是内置 local-hash（256 维离线）。
-   绑的配置被删/被停用/是 Anthropic（没有 embeddings 接口）时，**报错而不是退回本地** ——
-   退回本地就等于悄悄换了向量空间。
-2. **维度一致性**（`search_kb`）：`cosine_similarity` 对长度不等的向量直接返 0.0，所以换了
-   向量模型之后，老切片不是"效果变差"而是**永不命中，且全链路无一处报错**。这里显式比
-   query 与每条切片的维度，全不匹配就抛可读错误，部分不匹配就带上 warning。
-3. **重新向量化**（`revectorize_kb`）：换模型后唯一的补救手段。整库先全部算完再落库
-   （all-or-nothing），中途失败不留半迁移索引。
-
-`build_rag_context` 给「AI 对话 RAG 引用」拼上下文，与「检索测试」共用同一条检索路径。
+`build_rag_context` 给 AI 对话 RAG 拼上下文，与检索测试共用同一检索路径。
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta
 from typing import Any, Sequence
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import BadRequestError, NotFoundError
+from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.models.ai import KBChunk, KBDocument, KnowledgeBase, LLMConfig
+from app.services.docparser import clean_html_text
 from app.services.embedding import (
     EMBED_DIM,
     LOCAL_MODEL,
     EmbeddingError,
     EmbeddingProvider,
     chunk_text,
-    cosine_similarity,
     embed_batch,
     local_provider,
 )
@@ -42,6 +40,31 @@ from app.services.llm_credentials import has_api_key, read_api_key
 from app.services.rerank import RerankError, RerankProvider, rerank_documents
 from app.services.vector_index import fetch_chunks, rank_kb
 
+from app.services.kb_documents import (
+    _reslice_document,
+    _extract_document_text,
+    _is_plain_text_filename,
+    _join_chunk_text,
+    get_document_content,
+    _persist_edited_text,
+    update_document_content,
+    _default_content_json,
+    create_document,
+    import_docx_document,
+    import_xlsx_document,
+    _xlsx_to_workbook_json,
+    _xlsx_cell_to_json,
+    _norm_xlsx_scalar,
+    _trim_trailing_empty,
+    export_document_xlsx,
+    _json_cell_to_xlsx,
+    export_document_docx,
+    get_document_authoring,
+    save_document_content_json,
+    reindex_document,
+)
+
+
 # 绑了配置但配置里没填 base_url 时的兜底（OpenAI 官方 embeddings 端点）
 _DEFAULT_EMBED_BASE = "https://api.openai.com/v1"
 
@@ -49,13 +72,11 @@ _DEFAULT_EMBED_BASE = "https://api.openai.com/v1"
 async def resolve_kb_provider(db: AsyncSession, kb: KnowledgeBase) -> EmbeddingProvider:
     """解析这个知识库当前该用哪条向量化通道。
 
-    刻意"宁可报错不要降级"：任何一处不满足都抛 `EmbeddingError`，由调用方决定是把
-    文档标 failed、还是把原因回给用户。若这里偷偷 `return local_provider()`，库里就会
-    混进 256 维向量，而检索侧只会表现为"搜不到东西"，没有任何报错可查。
+    刻意"宁可报错不要降级"：任何一处不满足都抛 `EmbeddingError`。若偷偷 return local_provider()，
+    库里会混进 256 维向量，检索侧只表现为"搜不到"、无报错可查。
     """
     if not kb.embedding_llm_config_id:
-        # 没绑配置：兼容"没绑配置、但 .env 里配了 OPENAI_API_KEY"的老用法，
-        # 其余情况都是内置 local-hash。
+        # 没绑配置：兼容".env 里配了 OPENAI_API_KEY"的老用法，其余用内置 local-hash。
         from app.services.embedding import _is_remote_embedding_model  # 局部导入：私有兼容路径
 
         model = (kb.embedding_model or "").strip()
@@ -73,8 +94,7 @@ async def resolve_kb_provider(db: AsyncSession, kb: KnowledgeBase) -> EmbeddingP
 
     cfg = await db.get(LLMConfig, kb.embedding_llm_config_id)
     if cfg is None:
-        # ondelete=SET NULL 只在外键真正生效时兜住；这一列是 ALTER 加的，SQLite 上
-        # 外键约束不生效，配置被删后这里会留一个悬空 id。照实报出来，别猜。
+        # SQLite 上外键不生效，ondelete=SET NULL 兜不住，配置被删会留悬空 id，照实报出
         raise EmbeddingError(
             f"知识库「{kb.name}」绑定的大模型配置（#{kb.embedding_llm_config_id}）已不存在，"
             "请重新选择向量化配置并重新向量化"
@@ -137,8 +157,7 @@ def summarize_index(
 ) -> dict[str, Any]:
     """把聚合结果判成「是否需要重新向量化」。纯函数，可脱离 DB 单测。
 
-    判据用**来源指纹**而不是只看维度：同维度的两个模型（都是 1536 维）向量空间照样
-    不通用，只比维度会漏判。指纹为 None 的老数据一律算"来源不同"，因为无从证明它同源。
+    判据用来源指纹而非只看维度：同维度的两个模型向量空间也不通用。指纹为 None 的老数据算"来源不同"。
     """
     total = sum(g.count for g in groups)
     current = sum(g.count for g in groups if provider_tag and g.model == provider_tag)
@@ -197,10 +216,8 @@ async def index_groups(db: AsyncSession, kb_ids: Sequence[int]) -> dict[int, lis
 async def kb_index_health(
     db: AsyncSession, kb: KnowledgeBase, groups: Sequence[IndexGroup] | None = None
 ) -> dict[str, Any]:
-    """单个知识库的索引健康度。来源解析失败时不抛错，把原因放进 warning。
-
-    列表页/详情页要能显示"这个库坏在哪"，所以这里不能抛 —— 抛了整页都打不开。
-    列表页请传入 `index_groups` 批量查好的分布，避免每个库一条 GROUP BY。
+    """单个知识库的索引健康度。来源解析失败不抛错、把原因放进 warning（抛了整页打不开）。
+    列表页请传入 `index_groups` 批量查好的分布，避免每库一条 GROUP BY。
     """
     if groups is None:
         groups = (await index_groups(db, [kb.id])).get(kb.id, [])
@@ -231,12 +248,9 @@ RECALL_MIN = 10
 class KBSearchResult:
     """检索结果 + 索引状态。
 
-    `hits` 之外还回 `warning`/`stale_count`，是因为"命中变少"和"索引半迁移"在只看
-    hits 的调用方眼里长得一模一样，必须把后者显式带出去。
-    hits 每条的字段：chunk_id / doc_id / seq / content / score / semantic_score /
-    bm25_score / doc_name。`score` 是排序分（semantic=余弦、fulltext=BM25、
-    hybrid=RRF 融合分，重排生效时=重排相关性分）；两个分路分原样保留，未参与的
-    路为 None——前端可以分别展示"语义给了多少分、关键词给了多少分"。
+    除 `hits` 外还回 `warning`/`stale_count`：命中变少与索引半迁移在只看 hits 时长得一样。
+    hits 每条含 chunk_id/doc_id/seq/content/score/semantic_score/bm25_score/doc_name；
+    `score` 是排序分（语义=余弦、全文=BM25、hybrid=RRF/重排分），两分路分原样保留、未参与的为 None。
     """
 
     hits: list[dict[str, Any]] = field(default_factory=list)
@@ -250,6 +264,10 @@ class KBSearchResult:
     rerank_applied: bool = False
 
 
+def _readable_hit(content: str, filename: str) -> str:
+    return clean_html_text(content) if filename.lower().endswith((".html", ".htm")) else content
+
+
 async def search_kb(
     db: AsyncSession,
     kb_id: int,
@@ -261,19 +279,12 @@ async def search_kb(
 ) -> KBSearchResult:
     """对指定知识库检索，返回 top_k 命中片段。
 
-    三种模式（`mode`）：
-    - **semantic** 语义检索：query 按知识库当前向量化通道编码，与切片算余弦。
-      `min_score` 只在这里生效（余弦有 0~1 量纲）；索引整体失效时**响亮失败**。
-    - **fulltext** 全文检索：BM25 打分（见 services/kb_fulltext.py）。**不调用
-      embedding**——向量通道坏掉（配置被删/停用/缺 key）时全文检索照常可用，
-      这是双通道解耦的直接收益。BM25 分数无量纲，`min_score` 不适用于该模式。
-    - **hybrid** 混合检索（默认）：双路各召回 `recall_n = max(top_k, 10)` 条，
-      RRF 融合排序；语义路索引整体失效时**降级为纯全文**并带显著 warning（结果
-      还能出，但"请重新向量化"必须让用户看到）。`min_score` 仍只作用于语义路。
+    三种模式：
+    - semantic：query 按当前向量通道编码算余弦，`min_score` 只在此生效；索引整体失效时响亮失败。
+    - fulltext：BM25 打分，不调 embedding，向量通道坏掉时照常可用；`min_score` 不适用。
+    - hybrid（默认）：双路各召回 max(top_k, 10) 条 RRF 融合；语义路整体失效时降级纯全文并带 warning。
 
-    `rerank_provider` 传入已解析的重排通道（services/rerank.py）时，对融合后的
-    候选重排；调用失败降级为 warning（排序退回 RRF/单路序）——rerank 只影响
-    质量不影响正确性，与向量空间的"响亮失败"分层。
+    `rerank_provider` 传入时对融合候选重排，失败降级为 warning（只影响质量不影响正确性）。
     """
     if mode not in SEARCH_MODES:
         raise BadRequestError(f"不支持的检索模式：{mode}（可选：{'/'.join(SEARCH_MODES)}）")
@@ -281,9 +292,8 @@ async def search_kb(
     if not kb:
         raise NotFoundError("知识库不存在")
 
-    # 全文路（BM25）必须拿到正文，所以 fulltext / hybrid 先加载一次。**semantic 模式
-    # 刻意不预加载**：向量后端自己决定怎么取切片——换 pgvector 时它要下推 SQL
-    # （`ORDER BY embedding <=> ? LIMIT k`），先物化全量就白换了。
+    # 全文路（BM25）要正文，故 fulltext/hybrid 先加载一次。semantic 刻意不预加载：
+    # 向量后端自己决定取切片方式（换 pgvector 时要下推 SQL），先物化全量就白换了。
     chunks: list[KBChunk] | None = (
         await fetch_chunks(db, kb_id) if mode in ("fulltext", "hybrid") else None
     )
@@ -298,54 +308,60 @@ async def search_kb(
         try:
             provider = await resolve_kb_provider(db, kb)
             result.provider_label = provider.label
-            q_vec = embed_batch(provider, [query])[0]
+            q_vec = (await asyncio.to_thread(embed_batch, provider, [query]))[0]
             result.query_dim = len(q_vec)
-            # 向量打分走**后端注册表**（`settings.VECTOR_BACKEND`），见 vector_index.py。
-            # chunks 传了就用（hybrid 已为 BM25 加载过，不取第二遍），没传后端自己取。
-            outcome = await rank_kb(db, kb.id, q_vec, chunks)
+            # 向量打分走后端注册表（settings.VECTOR_BACKEND）；chunks 传了就用、没传后端自取。
+            outcome = await rank_kb(db, kb.id, q_vec, chunks, embedding_model=provider.tag)
             chunks = outcome.chunks
             sem_ranked = [(s, c) for s, c in outcome.ranked if s >= min_score]
             result.stale_count = outcome.stale
             if chunks and outcome.stale == len(chunks):
                 msg = (
-                    f"知识库「{kb.name}」的 {outcome.stale} 条切片是 "
-                    f"{'/'.join(str(d) for d in sorted(outcome.stale_dims)) or '?'} 维"
-                    f"（来源：{'、'.join(sorted(outcome.stale_sources))}），当前向量模型"
+                    f"知识库「{kb.name}」的 {outcome.stale} 条切片"
+                    f"（{'/'.join(str(d) for d in sorted(outcome.stale_dims)) or '?'} 维；"
+                    f"来源：{'、'.join(sorted(outcome.stale_sources))}）与当前向量模型"
                     f"（{provider.label}）产出 {len(q_vec)} 维，两者不是同一个向量空间，"
                     "检索必然零命中 —— 请先对该知识库执行「重新向量化」"
                 )
                 if mode == "semantic":
                     raise EmbeddingError(msg)
-                # hybrid：全文路还能兜住结果，但索引失效这件事必须显著带出
+                # hybrid：全文路还能兜住结果，但索引失效必须显著带出
                 result.warning = f"{msg}（混合模式已回退为纯全文检索结果）"
             elif outcome.stale:
                 result.warning = (
-                    f"已跳过 {outcome.stale} 条与当前向量模型维度不符的切片（索引处于半迁移状态，"
+                    f"已跳过 {outcome.stale} 条与当前向量模型来源或维度不符的切片（索引处于半迁移状态，"
                     "这部分内容检索不到），建议重新向量化"
                 )
         except EmbeddingError as exc:
             if mode == "semantic":
                 raise
-            # hybrid：解析失败（配置被删/停用/缺 key）或远端 embeddings 挂掉，语义路
-            # 让位给全文路——结果还能出，但"语义路为什么不可用"必须显式带出
+            # hybrid：解析失败或远端 embeddings 挂掉，语义路让位给全文路，但原因必须带出
             result.warning = f"语义路不可用（{exc}）；混合模式已回退为纯全文检索结果"
         sem_ranked.sort(key=lambda x: x[0], reverse=True)
         sem_ranked = sem_ranked[:recall_n]
 
+    html_docs: dict[int, str] = {}
+    if chunks:
+        html_rows = await db.execute(
+            select(KBDocument.id, KBDocument.filename).where(
+                KBDocument.kb_id == kb_id,
+                or_(KBDocument.filename.ilike("%.html"), KBDocument.filename.ilike("%.htm")),
+            )
+        )
+        html_docs = dict(html_rows.all())
+
     # ---- 全文路（semantic 模式跳过）----
     if mode in ("fulltext", "hybrid"):
-        # 这个分支下 chunks 必然已加载（见上面的取数判据）；用 `or []` 只是让"取不到"
-        # 退化成"零命中"而不是 TypeError——检索挂掉比少几条结果严重得多。
+        # chunks 此分支必已加载；`or []` 让取不到退化成零命中而非 TypeError
         rows_for_bm = chunks or []
-        scores = bm25_scores(query, [c.content for c in rows_for_bm])
+        scores = bm25_scores(query, [_readable_hit(c.content, html_docs.get(c.doc_id, "")) for c in rows_for_bm])
         bm_ranked = [
             (s, c)
             for s, c in sorted(zip(scores, rows_for_bm), key=lambda x: x[0], reverse=True)
             if s > 0
         ][:recall_n]
 
-    # 扫描条数在这里才定得下来：semantic 模式下要等后端取完数才知道（见上面注释）。
-    # 它进响应、页面印"扫描 N 条切片"，所以不能拿"召回数"顶替。
+    # 扫描条数在此才定得下（semantic 要等后端取完数），进响应显示"扫描 N 条"，不能用召回数顶替
     result.scanned = len(chunks or [])
 
     # ---- 排序（单路直取；hybrid 走 RRF 融合）----
@@ -374,8 +390,10 @@ async def search_kb(
     rerank_applied = False
     if rerank_provider is not None and ordered:
         try:
-            docs = [c.content for _, c, _, _ in ordered]
-            pairs = rerank_documents(rerank_provider, query, docs, top_n=len(ordered))
+            docs = [_readable_hit(c.content, html_docs.get(c.doc_id, "")) for _, c, _, _ in ordered]
+            pairs = await asyncio.to_thread(
+                rerank_documents, rerank_provider, query, docs, top_n=len(ordered)
+            )
             reordered = []
             for orig_idx, rel in pairs:
                 score, c, sem, bm = ordered[orig_idx]
@@ -402,7 +420,7 @@ async def search_kb(
             "chunk_id": c.id,
             "doc_id": c.doc_id,
             "seq": c.seq,
-            "content": c.content,
+            "content": _readable_hit(c.content, names.get(c.doc_id, "")),
             "score": round(float(score), 4),
             "semantic_score": round(float(sem), 4) if sem is not None else None,
             "bm25_score": round(float(bm), 4) if bm is not None else None,
@@ -416,9 +434,7 @@ async def search_kb(
 def cap_rag_hits(hits: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
     """按序取命中，直到累计正文超过 max_chars，返回保留的前缀。
 
-    第一条无论如何保留（单条超限的长切片仍有价值）；截断只发生在"再放一条就超"
-    的边界上。编号（[n]）由调用方在截断**之后**统一分配，保证上下文里的 [n] 与
-    引用列表一一对应——先编号后截断会出现"模型引用了它没见过的 [n]"。
+    第一条无论如何保留。编号由调用方在截断之后统一分配，保证 [n] 与引用列表一一对应。
     """
     kept: list[dict[str, Any]] = []
     total = 0
@@ -450,12 +466,9 @@ def build_rag_context(hits: list[dict[str, Any]], start: int = 1) -> str:
 async def expand_to_parents(
     db: AsyncSession, hits: list[dict[str, Any]], span: int = 3
 ) -> list[dict[str, Any]]:
-    """父子分块（轻量实现，零迁移）：检索与排序发生在**子块**粒度（现有切片），
-    命中后把同一**父窗口**——同文档内连续 span 个切片——的内容按序拼成父上下文。
+    """父子分块（轻量实现，零迁移）：检索在子块粒度，命中后把同父窗口（同文档连续 span 个切片）拼成父上下文。
 
-    父窗口不需要落库：切片的 doc_id + seq 本身就是坐标，按 (doc_id, seq//span) 分组
-    即可重建。同一父窗口命中多个子块时合并为一条（分数取最高）——这正是"子块负责
-    找得准、父块负责读得全"的父子分块思想，代价只是每个命中组一条查询。
+    父窗口不落库：按 (doc_id, seq//span) 分组即可重建。同父窗口多命中合并为一条（分数取最高）。
     """
     if not hits:
         return []
@@ -488,7 +501,7 @@ async def expand_to_parents(
             "seq": start,
             "chunk_id": h["chunk_id"],
             "score": h["score"],
-            "content": "\n".join(p for p in parts if p),
+            "content": _readable_hit("\n".join(p for p in parts if p), h.get("doc_name") or ""),
         }
         seen[key] = g
         ordered.append(g)
@@ -498,9 +511,8 @@ async def expand_to_parents(
 def fuse_cross_kb(
     per_kb_hits: list[list[dict[str, Any]]], top_k: int
 ) -> list[dict[str, Any]]:
-    """跨库 RRF 融合：各库内部已是各自的混合检索序，但**分数量纲跨库不可比**
-    （不同语料规模、不同向量空间），跨库只能比排名——RRF 正是为此设计的。
-    chunk_id 是全局主键，直接作融合键；融合分覆盖各库分（调用方只看排序）。"""
+    """跨库 RRF 融合：各库内已是各自混合序，但分数量纲跨库不可比，只能比排名。
+    chunk_id 作全局融合键，融合分覆盖各库分。"""
     fused: dict[int, dict[str, Any]] = {}
     for hits in per_kb_hits:
         for rank, h in enumerate(hits):
@@ -520,12 +532,9 @@ def fuse_cross_kb(
 async def revectorize_kb(db: AsyncSession, kb_id: int) -> dict[str, Any]:
     """用知识库当前的向量化通道重算整库向量。
 
-    **all-or-nothing**：先把所有文本算完，全部成功才落库。逐条算逐条写的话，远端在
-    第 30 条挂掉就会留下"前 29 条新维度 + 其余老维度"的半迁移索引 —— 而这正是本轮
-    要根治的病。中途抛错时 db 尚未被改动（写操作全在算完之后），由 get_db 回滚。
-
-    顺带把上传时向量化失败（status=failed、0 切片）的文档从磁盘原文重新切片：
-    否则那些文档除了删掉重传没有任何补救路径。
+    all-or-nothing：先全部算完、全成功才落库，避免远端中途挂掉留下半迁移索引。
+    中途抛错时 db 未改动（写操作全在算完之后），由 get_db 回滚。
+    顺带把上传时向量化失败的文档从磁盘原文重新切片（否则只能删掉重传）。
     """
     kb = await db.get(KnowledgeBase, kb_id)
     if not kb:
@@ -533,17 +542,18 @@ async def revectorize_kb(db: AsyncSession, kb_id: int) -> dict[str, Any]:
 
     provider = await resolve_kb_provider(db, kb)
 
-    # 取切片走 `vector_index.fetch_chunks`（唯一入口，按 id 升序）：这里曾经自己写了一份
-    # `select(KBChunk)...order_by(id)`，与检索路的取数是两份，改一处漏一处。
+    # 取切片走 vector_index.fetch_chunks（唯一入口，按 id 升序），与检索路同源
     chunk_rows = await fetch_chunks(db, kb_id)
     doc_rows = (
         (await db.execute(select(KBDocument).where(KBDocument.kb_id == kb_id))).scalars().all()
     )
 
-    # 有切片的文档不用回磁盘重解析；只补"一条切片都没有"的（上传时向量化就失败了）
+    # 有切片的文档不重解析；只补"一条切片都没有"的（上传时就失败了）
     docs_with_chunks = {c.doc_id for c in chunk_rows}
     recovered: list[tuple[KBDocument, list[str]]] = []
     for doc in doc_rows:
+        if doc.source == "upload" and doc.status in ("pending", "processing"):
+            continue
         if doc.id in docs_with_chunks:
             continue
         texts = _reslice_document(doc)
@@ -562,7 +572,7 @@ async def revectorize_kb(db: AsyncSession, kb_id: int) -> dict[str, Any]:
             "provider": provider.label,
         }
 
-    vectors = embed_batch(provider, texts)  # 失败即抛 EmbeddingError，下面一行都不会执行
+    vectors = await asyncio.to_thread(embed_batch, provider, texts)  # 失败即抛 EmbeddingError，下面一行都不会执行
     dim = len(vectors[0])
     tag = provider.tag
 
@@ -599,158 +609,3 @@ async def revectorize_kb(db: AsyncSession, kb_id: int) -> dict[str, Any]:
     }
 
 
-def _reslice_document(doc: KBDocument) -> list[str]:
-    """从磁盘原文重新解析并切片。文件不在了就返回空列表（不阻断整库重算）。"""
-    return chunk_text(_extract_document_text(doc))
-
-
-_TEXT_SUFFIXES = {
-    ".txt", ".md", ".markdown", ".csv", ".json", ".yml", ".yaml",
-    ".log", ".xml", ".html", ".htm",
-}
-
-
-def _extract_document_text(doc: KBDocument) -> str:
-    """从磁盘原文提取纯文本。文件不在或解析失败返回空串（不抛）。
-
-    解析器用 ``file_path`` 的后缀，不用展示名：编辑 PDF/DOCX 后 sidecar 是 ``.txt``，
-    ``filename`` 仍是原名，按展示名走 pypdf 会把 UTF-8 正文当二进制解。
-    """
-    import os
-
-    from app.services.docparser import extract_text
-
-    if not doc.file_path or not os.path.isfile(doc.file_path):
-        return ""
-    try:
-        with open(doc.file_path, "rb") as f:
-            raw = f.read()
-        parse_name = os.path.basename(doc.file_path) or doc.filename
-        text, _ = extract_text(raw, parse_name, None)
-    except Exception:  # noqa: BLE001  查看/重切都不该因单文件解析失败而整请求炸掉
-        return ""
-    return text or ""
-
-
-def _is_plain_text_filename(name: str) -> bool:
-    import os
-
-    ext = os.path.splitext(name or "")[1].lower()
-    if not ext:
-        return True
-    return ext in _TEXT_SUFFIXES
-
-
-async def _join_chunk_text(db: AsyncSession, doc_id: int) -> str:
-    rows = (
-        await db.execute(
-            select(KBChunk.content).where(KBChunk.doc_id == doc_id).order_by(KBChunk.seq)
-        )
-    ).scalars().all()
-    return "\n".join(c for c in rows if c)
-
-
-async def get_document_content(db: AsyncSession, doc_id: int) -> dict[str, Any]:
-    """查看文档正文：优先磁盘原文（无 overlap），没有文件再按 seq 拼接切片。"""
-    doc = await db.get(KBDocument, doc_id)
-    if not doc:
-        raise NotFoundError("文档不存在")
-    text = _extract_document_text(doc)
-    source = "file"
-    if not text.strip():
-        text = await _join_chunk_text(db, doc.id)
-        source = "chunks" if text.strip() else "empty"
-    return {
-        "id": doc.id,
-        "kb_id": doc.kb_id,
-        "filename": doc.filename,
-        "status": doc.status,
-        "chunk_count": doc.chunk_count,
-        "content": text,
-        "source": source,
-    }
-
-
-def _persist_edited_text(doc: KBDocument, text: str) -> None:
-    """把编辑后的纯文本落到磁盘，好让重新向量化还能从原文补回。
-
-    PDF/DOCX 不能 round-trip：覆盖会毁掉二进制。那些文件改写成同目录 sidecar `.txt`，
-    并把 `file_path` 指过去；列表上的 filename 仍显示原名。
-    """
-    import os
-
-    payload = text.encode("utf-8")
-    path = doc.file_path or ""
-    directory = os.path.dirname(path) if path else ""
-    if not directory:
-        from app.config import settings
-
-        directory = os.path.join(settings.UPLOAD_DIR, "kb", str(doc.kb_id))
-    os.makedirs(directory, exist_ok=True)
-    if path and os.path.isfile(path) and _is_plain_text_filename(os.path.basename(path)):
-        with open(path, "wb") as f:
-            f.write(payload)
-        return
-    sidecar = os.path.join(directory, f"doc_{doc.id}_edited.txt")
-    with open(sidecar, "wb") as f:
-        f.write(payload)
-    doc.file_path = sidecar
-
-
-async def update_document_content(
-    db: AsyncSession, doc_id: int, content: str
-) -> dict[str, Any]:
-    """用新正文重切并重向量化。先算完全部向量再换切片，失败不留半迁移。"""
-    doc = await db.get(KBDocument, doc_id)
-    if not doc:
-        raise NotFoundError("文档不存在")
-    text = (content or "").strip()
-    if not text:
-        raise BadRequestError("文档内容不能为空")
-    kb = await db.get(KnowledgeBase, doc.kb_id)
-    if not kb:
-        raise NotFoundError("知识库不存在")
-    try:
-        provider = await resolve_kb_provider(db, kb)
-    except EmbeddingError as exc:
-        raise BadRequestError(f"该知识库的向量化通道不可用：{exc}") from exc
-
-    chunks = chunk_text(text)
-    if not chunks:
-        raise BadRequestError("文档内容不能为空")
-    try:
-        vectors = embed_batch(provider, chunks)
-    except EmbeddingError as exc:
-        raise BadRequestError(f"向量化失败（原文未改）：{exc}") from exc
-
-    # 先落盘：写文件失败时切片还没动；向量已算完，换切片不会半迁移。
-    _persist_edited_text(doc, text)
-
-    await db.execute(delete(KBChunk).where(KBChunk.doc_id == doc.id))
-    dim = len(vectors[0]) if vectors else None
-    for seq, (chunk, vec) in enumerate(zip(chunks, vectors)):
-        db.add(
-            KBChunk(
-                kb_id=kb.id,
-                doc_id=doc.id,
-                seq=seq,
-                content=chunk,
-                embedding=json.dumps(vec),
-                embedding_model=provider.tag,
-                embedding_dim=dim,
-            )
-        )
-    doc.chunk_count = len(chunks)
-    doc.status = "done"
-    if dim and kb.embedding_dim != dim:
-        kb.embedding_dim = dim
-    await db.flush()
-    return {
-        "id": doc.id,
-        "kb_id": doc.kb_id,
-        "filename": doc.filename,
-        "status": doc.status,
-        "chunk_count": doc.chunk_count,
-        "provider": provider.label,
-        "dim": dim,
-    }

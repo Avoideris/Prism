@@ -1,29 +1,18 @@
 """AI 对话的后台生成 run：把生成从 HTTP 请求的生命周期里剥出来。
 
-**为什么需要它**：原先生成写在 SSE 响应体生成器里（`ai._stream_chat`），客户端一断开
-就抛 `GeneratorExit` → 会话记 `aborted`。于是"切个菜单页"或"关掉标签页"等于掐断生成，
-而且前端一次只能维持一条流，多个会话没法一起跑。
+生成放后台任务、活在本进程内存里，客户端来不来都照跑；订阅者（HTTP 响应）只从帧缓冲读、
+断开只退订不取消 run。否则客户端一断开就抛 GeneratorExit、会话记 aborted，切个菜单就掐断生成。
 
-现在的分工：
-* **run（后台任务）**负责生成，活在本进程内存里，客户端来不来都照跑；
-* **订阅者（HTTP 响应）**只是从 run 的帧缓冲里读，断开只退订，**绝不取消 run**。
+并发粒度是会话：一个会话最多一个活跃 run（同会话再发由 API 层挡成 409）。帧缓冲存原样 SSE 字符串，
+订阅端零反序列化，中途接入与一开始就听逐字节相同。
 
-于是「多会话并行」成了自然结果：并发粒度就是会话——一个会话最多一个活跃 run
-（同会话再发由 API 层挡成 409），会话之间互不影响。
-
-帧缓冲里存的是**原样 SSE 字符串**，订阅端零反序列化，重放和跟随走同一条路径，
-所以「中途接进来」和「一开始就在听」拿到的东西逐字节相同。
-
-**边界（必须如实告知用户，不要在别处写成"永不中断"）**：
-注册表是**单进程内存**。`uvicorn --reload` 触发的重启、多 worker 部署下的另一个 worker，
-都看不到这里的 run；重启会真的中断在跑的生成，由 `app.main._sweep_stuck_generations`
-在启动时把那些会话记成 failed 并写明"进程重启"。跨重启续跑需要落库任务队列，不在本轮。
+边界：注册表是单进程内存。`--reload` 重启/多 worker 都看不到这里的 run，重启会中断在跑的生成，
+由 `app.main._sweep_stuck_generations` 在启动时把那些会话记成 failed。跨重启续跑不在本轮。
 """
 from __future__ import annotations
 
 import asyncio
-import json
-from app.core.sse import SSE_HEADERS, sse
+from app.core.sse import sse
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -31,15 +20,13 @@ from typing import AsyncIterator
 
 DONE_FRAME = "data: [DONE]\n\n"
 
-# 单个 run 的帧缓冲上限。技能可能吐几十万字，缓冲不设限就是拿内存换一个没人看的回放。
-# 超限后**只停缓冲、不停生成**：完整正文照样落库，数据库始终是唯一真相。
+# 单个 run 的帧缓冲上限。超限后只停缓冲不停生成：完整正文照样落库，数据库始终是唯一真相。
 MAX_BUFFERED_CHARS = 2_000_000
 
 # 终态 run 保留多久：够用户切回来看完尾巴和诊断，又不至于长期占着内存。
 FINISHED_TTL_SECONDS = 600
 
-# 订阅者干等多久发一次心跳。SSE 注释帧（以 ":" 开头）客户端会跳过，
-# 作用是别让反代把一条长时间没字节的连接当成死连接掐掉。
+# 订阅者干等多久发一次心跳（SSE 注释帧），别让反代把长时间无字节的连接当死连接掐掉。
 _HEARTBEAT_SECONDS = 15.0
 
 
@@ -167,19 +154,42 @@ def start_run(session_id: int, stream: AsyncIterator[str]) -> ChatRun:
             async for frame in stream:
                 run.append(frame)
         except asyncio.CancelledError:
-            # 「停止」走这条：取消会传进 _stream_chat 的 CancelledError 分支，
-            # 由它保留已生成内容并把会话记成 aborted（终态纪律只有那一份）。
+            # "停止"走这条：取消传进 _stream_chat 的 CancelledError 分支，由它保留内容并记 aborted
             run.append(sse({"stopped": True, "reason": "生成已被停止"}))
             raise
         except Exception as exc:  # noqa: BLE001
-            # _stream_chat 内部已把可预期的错误变成 error 帧；能漏到这儿的是它自身的 bug。
-            # 绝不能静默：否则订阅者一直等，会话停在"处理中"。
+            # _stream_chat 已把可预期错误变 error 帧；漏到这儿是它的 bug，绝不能静默（订阅者会一直等）
             run.append(sse({"error": f"后台生成任务异常：{type(exc).__name__}: {exc}"}))
         finally:
             run.finish()
 
     run.task = asyncio.get_running_loop().create_task(_pump())
     return run
+
+
+def reserve(session_id: int) -> ChatRun:
+    """给非流式生成占一个会话槽：它不挂 SSE run，但同样要独占会话。
+
+    与 `start_run` 共用同一把锁（都写 `_runs`），流式与非流式之间也互斥。
+    检查—占位在本函数内同步完成、中途不 await，对其它协程原子。
+    """
+    prune()
+    existing = live_run(session_id)
+    if existing is not None:
+        raise RunAlreadyLive(f"会话 {session_id} 已有活跃生成 run={existing.run_id}")
+    run = ChatRun(session_id=session_id, run_id=uuid.uuid4().hex[:12])
+    _runs[session_id] = run
+    return run
+
+
+def release(session_id: int) -> None:
+    """释放 `reserve` 占的槽。非流式没有订阅者，直接移除、不留 TTL 回放。
+
+    只动 `reserve` 起的占位（`task is None`），不误删 start_run 的流式 run。
+    """
+    run = _runs.get(session_id)
+    if run is not None and run.task is None:
+        _runs.pop(session_id, None)
 
 
 async def subscribe(session_id: int, from_index: int = 0) -> AsyncIterator[str]:

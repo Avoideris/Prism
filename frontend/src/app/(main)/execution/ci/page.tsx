@@ -1,5 +1,7 @@
 "use client";
 
+import { useBulkSelection, BulkToolbar } from "@/components/ui/BulkActions";
+
 import { useEffect, useState } from "react";
 import { Copy, KeyRound, Plus, Terminal, Trash2, Webhook } from "lucide-react";
 import {
@@ -7,6 +9,7 @@ import {
   Card,
   Column,
   EmptyState,
+  Field,
   Input,
   Modal,
   PageHeader,
@@ -28,6 +31,7 @@ import {
   useProjects,
   useSuites,
 } from "@/lib/hooks";
+import { NoProjectGuide } from "@/components/project/NoProjectGuide";
 
 /** CI 触发：为用例/套件生成 Webhook，供 Jenkins/GitLab CI 等调用。 */
 export default function CiPage() {
@@ -36,6 +40,7 @@ export default function CiPage() {
   const activeProject = projectId ?? projects?.[0]?.id ?? null;
 
   const { data: triggers, isLoading } = useCiTriggers(activeProject);
+  const bulk = useBulkSelection<CiTriggerItem>(!activeProject || isLoading ? [] : triggers ?? [], `execution-ci:${activeProject}`);
   const { data: cases } = useCases(activeProject);
   const { data: suites } = useSuites(activeProject);
   const { data: perfPlans } = usePerfPlans(activeProject);
@@ -47,6 +52,7 @@ export default function CiPage() {
   // perf 目标的下拉项（id→展示名）：plan/group 拼名
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState("");
+  const [errs, setErrs] = useState<{ name?: string; target?: string }>({});
   const [copied, setCopied] = useState<number | null>(null);
   const [copiedCurl, setCopiedCurl] = useState<number | null>(null);
   // 服务端渲染时没有 window，地址只能挂载后再补。这一列显示的是**能直接粘去
@@ -83,7 +89,12 @@ export default function CiPage() {
   }
 
   async function handleCreate() {
-    if (!activeProject || !form.name.trim() || !form.target_id) return;
+    if (!activeProject) return;
+    const e: { name?: string; target?: string } = {};
+    if (!form.name.trim()) e.name = "请输入触发器名称";
+    if (!form.target_id) e.target = "请选择执行目标";
+    setErrs(e);
+    if (Object.keys(e).length) return;
     setSaving(true);
     setErr("");
     try {
@@ -284,6 +295,7 @@ export default function CiPage() {
           <Button
             onClick={() => {
               setErr("");
+              setErrs({});
               setOpen(true);
             }}
             disabled={!activeProject}
@@ -294,10 +306,15 @@ export default function CiPage() {
         }
       />
 
+      {projects && projects.length === 0 ? (
+        <NoProjectGuide feature="CI 触发" />
+      ) : (
+      <>
       <div className="flex items-center gap-3">
         <span className="text-small text-muted-foreground">项目</span>
         <Select
           className="w-56"
+          aria-label="选择项目"
           value={String(activeProject ?? "")}
           onChange={(e) => setProjectId(Number(e.target.value))}
         >
@@ -351,12 +368,24 @@ export default function CiPage() {
         </div>
       )}
 
+      <BulkToolbar selection={bulk} actions={[
+        { label: "批量启用", eligible: (row) => !row.enabled,
+          confirm: (rows) => `确定启用所选 ${rows.length} 个触发器？`,
+          run: async (row) => { if (!activeProject) throw new Error("请先选择项目"); await updateCiTrigger(activeProject, row.id, { enabled: true }); } },
+        { label: "批量停用", eligible: (row) => row.enabled,
+          confirm: (rows) => `确定停用所选 ${rows.length} 个触发器？已开始的执行不会因此中止。`,
+          run: async (row) => { if (!activeProject) throw new Error("请先选择项目"); await updateCiTrigger(activeProject, row.id, { enabled: false }); } },
+        { label: "批量删除", danger: true,
+          confirm: (rows) => `确定永久删除所选 ${rows.length} 个触发器？此操作无法撤销。`,
+          run: async (row) => { if (!activeProject) throw new Error("请先选择项目"); await deleteCiTrigger(activeProject, row.id); } },
+      ]} />
+
       {isLoading ? (
         <div className="py-16 text-center text-small text-muted-foreground">加载中…</div>
       ) : !triggers || triggers.length === 0 ? (
         <EmptyState title="暂无 CI 触发器，点击右上角新建" />
       ) : (
-        <Table columns={columns} data={triggers} />
+        <Table columns={columns} data={triggers} selection={bulk} />
       )}
 
       <Modal
@@ -383,15 +412,18 @@ export default function CiPage() {
           </div>
         )}
         <div className="space-y-4">
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">触发器名称</label>
+          <Field label="触发器名称" required error={errs.name}>
             <Input
               className="w-full"
               value={form.name}
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              error={!!errs.name}
+              onChange={(e) => {
+                setForm({ ...form, name: e.target.value });
+                if (errs.name) setErrs((p) => ({ ...p, name: undefined }));
+              }}
               placeholder="如：主干冒烟测试"
             />
-          </div>
+          </Field>
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">目标类型</label>
             <Select
@@ -405,13 +437,18 @@ export default function CiPage() {
             </Select>
           </div>
           <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">
+            <label className="mb-1.5 flex items-center gap-1 text-small text-muted-foreground">
               选择{form.target_type === "suite" ? "套件" : form.target_type === "perf" ? "性能线程组" : "用例"}
+              <span className="text-destructive">*</span>
             </label>
             <Select
               className="w-full"
               value={String(form.target_id || "")}
-              onChange={(e) => setForm({ ...form, target_id: Number(e.target.value) })}
+              error={!!errs.target}
+              onChange={(e) => {
+                setForm({ ...form, target_id: Number(e.target.value) });
+                if (errs.target) setErrs((p) => ({ ...p, target: undefined }));
+              }}
             >
               <option value="">请选择…</option>
               {targetOptions.map((o) => (
@@ -420,6 +457,11 @@ export default function CiPage() {
                 </option>
               ))}
             </Select>
+            {errs.target && (
+              <p role="alert" className="mt-1 text-caption text-destructive">
+                {errs.target}
+              </p>
+            )}
           </div>
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">
@@ -439,6 +481,8 @@ export default function CiPage() {
           </div>
         </div>
       </Modal>
+      </>
+      )}
     </div>
   );
 }

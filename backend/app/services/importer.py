@@ -13,6 +13,14 @@ import shlex
 from typing import Any
 
 _HTTP_METHODS = {"get", "post", "put", "delete", "patch", "head", "options"}
+_PARSE_ERRORS = (AttributeError, IndexError, TypeError, ValueError, RecursionError)
+
+
+def _safe_parse(parser, spec: dict) -> list[dict[str, Any]]:
+    try:
+        return parser(spec)
+    except _PARSE_ERRORS:
+        return []
 
 
 def parse_curl(curl_cmd: str) -> dict[str, Any]:
@@ -252,7 +260,10 @@ def detect_and_parse(content: str, content_type: str = "auto") -> list[dict[str,
     """
     text = content.strip()
     if content_type == "curl" or (content_type == "auto" and text.startswith("curl ")):
-        return [parse_curl(text)]
+        try:
+            return [parse_curl(text)]
+        except _PARSE_ERRORS:
+            return []
 
     def _try_json_or_yaml(text: str):
         # JSON 优先
@@ -277,30 +288,30 @@ def detect_and_parse(content: str, content_type: str = "auto") -> list[dict[str,
         if spec is None:
             return []
         if content_type == "openapi" and "paths" in spec:
-            return parse_openapi(spec)
+            return _safe_parse(parse_openapi, spec)
         if content_type == "postman":
-            return parse_postman(spec)
+            return _safe_parse(parse_postman, spec)
         if content_type == "yapi":
-            return parse_yapi(spec)
+            return _safe_parse(parse_yapi, spec)
         if content_type == "apifox":
             # ApiFox 导出 OpenAPI 时走 openapi；含 apiDetail 走私有解析
             if "apiDetail" in spec:
-                return parse_apifox(spec)
+                return _safe_parse(parse_apifox, spec)
             if "paths" in spec:
-                return parse_openapi(spec)
-            return parse_apifox(spec)
+                return _safe_parse(parse_openapi, spec)
+            return _safe_parse(parse_apifox, spec)
 
     # auto：按 JSON/YAML 内容嗅探
     spec = _to_dict(_try_json_or_yaml(text))
     if isinstance(spec, dict):
         if "paths" in spec:  # OpenAPI（含 ApiFox 导出的 OpenAPI）
-            return parse_openapi(spec)
+            return _safe_parse(parse_openapi, spec)
         if "apiDetail" in spec:  # ApiFox 私有
-            return parse_apifox(spec)
+            return _safe_parse(parse_apifox, spec)
         if "item" in spec or (isinstance(spec.get("info"), dict) and "item" in spec):
-            return parse_postman(spec)
+            return _safe_parse(parse_postman, spec)
         if "data" in spec or "path" in spec or "list" in spec:
-            return parse_yapi(spec)
+            return _safe_parse(parse_yapi, spec)
 
     return []
 

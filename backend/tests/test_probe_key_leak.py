@@ -23,6 +23,61 @@ from app.api.v1.ai import (
     _same_remote_origin,
 )
 from app.core.exceptions import BadRequestError
+from app.api.v1.ai.llm_configs import auto_detect_provider
+
+
+@pytest.mark.asyncio
+async def test_auto_detect_continues_after_network_error(monkeypatch):
+    import app.api.v1.ai.llm_configs as llm_configs
+
+    endpoints = ["https://api.example.test/v1/models", "https://api.example.test/models"]
+    monkeypatch.setattr(llm_configs, "_auto_detect_endpoints", lambda _base: endpoints)
+    monkeypatch.setattr(
+        llm_configs,
+        "_auto_detect_header_variants",
+        lambda _key, _agent: [("bearer", {"Authorization": "Bearer test"})],
+    )
+    monkeypatch.setattr(llm_configs, "_is_local_host", lambda _host: False)
+
+    async def remote_values(_data, _db):
+        return "https://api.example.test/v1", "test-key", "custom", "Prism/1.0"
+
+    monkeypatch.setattr(llm_configs, "_remote_probe_values", remote_values)
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(llm_configs.httpx, "AsyncClient", lambda **_kwargs: FakeClient())
+    attempts = []
+
+    async def fake_get(_client, url, _headers):
+        attempts.append(url)
+        if len(attempts) == 1:
+            raise httpx.ConnectError("simulated connection failure")
+
+        class Response:
+            status_code = 200
+
+            @staticmethod
+            def json():
+                return {"data": [{"id": "test-model"}]}
+
+        return Response()
+
+    monkeypatch.setattr(llm_configs, "_probe_get", fake_get)
+    result = await auto_detect_provider(
+        LLMRemoteProbeIn(base_url="https://api.example.test/v1"), None, _FakeDB()
+    )
+
+    assert attempts == endpoints
+    assert result["data"]["models"] == ["test-model"]
+    assert result["data"]["probe_errors"] == [
+        "https://api.example.test/v1/models [bearer] ConnectError"
+    ]
 
 
 class _FakeDB:

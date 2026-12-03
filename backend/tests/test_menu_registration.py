@@ -128,7 +128,7 @@ def test_the_ai_ecosystem_group_is_not_public_any_more():
     """
     seeded = _seed_perms()
     expected = {
-        "/ai/chat": "ai:manage",
+        "/ai/chat": "ai:chat",
         "/ai/skills-market": "skill:manage",
         "/ai/skills-artifacts": "skill:manage",
         "/ai/knowledge": "kb:manage",

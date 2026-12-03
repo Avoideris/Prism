@@ -164,11 +164,7 @@ class DBConnOut(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _derive_has_password(cls, data):
-        """填充 has_password：从 ORM 对象的 password 列派生，不暴露明文。
-
-        response_model 直接 return ORM 实例时，from_attributes 会把 ORM 列名映射到字段，
-        但 has_password 不是列；这里在 before 阶段从原 password 派生，并抹掉明文。
-        """
+        """填充 has_password：从 ORM 的 password 列派生（has_password 不是列），并抹掉明文。"""
         # ORM 实例（有 password 属性）
         pwd = None
         if hasattr(data, "password"):
@@ -180,8 +176,7 @@ class DBConnOut(BaseModel):
             data = {k: v for k, v in data.items() if k != "password"}
             data["has_password"] = has
             return data
-        # ORM 对象：直接返回，has_password 由下方 from_attributes 取不到时回退默认；
-        # 改用拷贝成 dict 注入更稳。
+        # ORM 对象：拷成 dict 注入更稳（避免 from_attributes 取不到 has_password 回退默认）。
         return {
             "id": data.id,
             "project_id": data.project_id,

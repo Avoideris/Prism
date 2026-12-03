@@ -209,16 +209,23 @@ async def test_run_now_does_not_move_the_schedule(db, monkeypatch):
 @pytest.mark.asyncio
 async def test_run_now_reports_failure_instead_of_swallowing_it(db, monkeypatch):
     created = await _create(db)
+    await db.commit()  # 保留基线任务，模拟已存在的线上配置。
 
     async def boom(_db, _task):
+        _task.name = "partial execution write"
+        await _db.flush()
         raise RuntimeError("浏览器没装")
 
     monkeypatch.setattr(api, "run_task_once", boom)
     with pytest.raises(BadRequestError):
         await api.run_schedule_now(created["id"], None, db)
-    t = await db.get(ScheduleTask, created["id"])
-    assert t.last_status == "error"
-    assert "浏览器没装" in t.last_error
+    await db.rollback()  # 模拟请求异常后的依赖回滚，再用新会话验证已提交的失败状态。
+    async with async_sessionmaker(db.bind, class_=AsyncSession, expire_on_commit=False)() as check:
+        t = await check.get(ScheduleTask, created["id"])
+        assert t.last_status == "error"
+        assert t.name == created["name"]
+        assert t.next_run_at.isoformat() == created["next_run_at"]
+        assert "浏览器没装" in t.last_error
 
 
 # —— 编辑（页面上那支笔）——

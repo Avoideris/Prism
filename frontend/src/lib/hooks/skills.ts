@@ -96,6 +96,30 @@ export async function saveExportDefaultFormats(formats: string[]) {
   return res;
 }
 
+/** 来源备注（按 GitHub 仓库一条，app_settings 存储）。读：没写过返回空串。 */
+export async function getSkillSourceNote(sourceKey: string): Promise<string> {
+  const res = (await api.get(
+    `/skills/source-note?source_key=${encodeURIComponent(sourceKey)}`
+  )) as {
+    code: number;
+    data: { note: string };
+  };
+  return res.data.note;
+}
+
+/** 来源备注写：空串 = 清空。 */
+export async function saveSkillSourceNote(sourceKey: string, note: string) {
+  const res = (await api.put("/skills/source-note", {
+    source_key: sourceKey,
+    note,
+  })) as {
+    code: number;
+    message: string;
+  };
+  await mutate(`/skills/source-note?source_key=${encodeURIComponent(sourceKey)}`);
+  return res;
+}
+
 export interface SkillArtifactRef {
   id: number;
   filename: string;

@@ -1,4 +1,6 @@
 """接口导入解析器单元测试。"""
+import pytest
+
 from app.services.importer import parse_curl, parse_openapi, detect_and_parse
 
 
@@ -38,3 +40,16 @@ def test_detect_and_parse_curl():
     apis = detect_and_parse("curl https://api.example.com/ping")
     assert len(apis) == 1
     assert apis[0]["method"] == "GET"
+
+
+@pytest.mark.parametrize(
+    ("content", "content_type"),
+    [
+        ("curl -X", "curl"),
+        ('curl "https://api.example.com/ping', "curl"),
+        ('{"item":[{"request":"bad"}]}', "postman"),
+        ('{"paths":{"/x":{"get":"bad"}}}', "openapi"),
+    ],
+)
+def test_malformed_import_returns_no_apis(content, content_type):
+    assert detect_and_parse(content, content_type) == []

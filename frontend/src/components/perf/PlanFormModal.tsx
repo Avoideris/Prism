@@ -6,6 +6,7 @@
  */
 import { useState } from "react";
 import { Button, Field, Input, Modal, Textarea, Segmented } from "@/components/ui";
+import { error as toastError } from "@/lib/toast";
 
 export interface PlanFormValue {
   name: string;
@@ -52,7 +53,7 @@ export function PlanFormModal({
       setForm(EMPTY_PLAN_FORM);
       onClose();
     } catch (e) {
-      alert("创建失败：" + (e instanceof Error ? e.message : "未知错误"));
+      toastError("创建失败：" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
       setSaving(false);
     }

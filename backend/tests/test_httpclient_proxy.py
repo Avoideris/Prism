@@ -17,6 +17,7 @@ from app.config import settings
 from app.core.httpclient import (
     host_of,
     is_local_host,
+    is_metadata_host,
     proxy_bypassed,
     trust_env_for,
 )
@@ -49,6 +50,24 @@ def test_local_hosts(host: str) -> None:
 @pytest.mark.parametrize("host", ["api.openai.com", "ai.hybgzs.com", "", "8.8.8.8"])
 def test_public_hosts(host: str) -> None:
     assert not is_local_host(host)
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["169.254.169.254", "100.100.100.200", "metadata.google.internal", "metadata",
+     "fd00:ec2::254", "169.254.1.1", "fe80::1"],
+)
+def test_metadata_hosts_blocked(host: str) -> None:
+    assert is_metadata_host(host)
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["127.0.0.1", "192.168.1.9", "10.0.0.5", "172.16.3.4", "api.openai.com", "8.8.8.8", ""],
+)
+def test_non_metadata_hosts_allowed(host: str) -> None:
+    # 本机 / 私网 / 公网都不是元数据端点：自建网关这一等场景不能被误伤。
+    assert not is_metadata_host(host)
 
 
 def test_trust_env_switch() -> None:

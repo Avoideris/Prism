@@ -1,49 +1,39 @@
-"""测试报告里的**用例明细**渲染器（§3.14）：步骤、请求/响应、断言、提取变量、截图。
+"""测试报告里的用例明细渲染器（§3.14）：步骤、请求/响应、断言、提取变量、截图。
 
-为什么单独一个模块：这段 HTML 有两个消费者，必须长得一模一样——
-1. `pytest_driver` 把它当 pytest-xhtml 的 html 附件塞进真报告（展开行里那块 `.extraHTML`）；
-2. `services/html_report` 把它嵌进平台自绘的兜底页（并发/降级路径）。
-写成两份必然漂：一边有断言表另一边还是光板，用户会以为平台丢数据。
+单独成模块是因为这段 HTML 有两个消费者、必须长得一样：pytest_driver 塞进真报告的
+html 附件，html_report 嵌进平台自绘兜底页。两份实现必然漂。
 
-**样式为什么内联在片段里**：这段 HTML 要塞进别人的报告页，既不能依赖对方的 CSS
-（对方改版就散架），也不能污染对方的 CSS（类名一律 `atpd-` 前缀）。pytest-xhtml
-每条用例的附件是独立注入的，没有"全局插一次样式"的位置，所以 `<style>` 跟着每个
-片段走——同名规则重复出现对浏览器是幂等的，为此多出的字节比接一套 --css 文件划算。
+样式内联在片段里：要塞进别人的报告页，既不依赖对方 CSS 也不污染（类名一律 `atpd-` 前缀），
+pytest-xhtml 没有"全局插一次样式"的位置，所以 `<style>` 跟着每个片段走（重复规则幂等）。
 
-**截图为什么分两种写法**：真报告是 `--self-contained-html` 单文件，插件只认
-`data:image/png;base64,...`（`selfcontained_report._media_content` 会先 b64 校验，
-喂路径它只警告一声然后原样输出，报告一挪机器就全是破图）；兜底页是平台自己服务的，
-直接用 `/uploads/...` URL 更轻。
+截图分两种写法：真报告是 `--self-contained-html` 单文件，插件只认 base64（喂路径会破图）；
+兜底页由平台服务，直接用 `/uploads/...` URL 更轻。
 
-**敏感请求头一律打码**（业务定夺）：报告是会被下载、转发、贴进群里的单文件，
-Authorization / Cookie 明文躺在里面等于把令牌散出去。平台自己的「执行结果」弹窗
-（要登录才看得到）保持明文不动，两边是刻意的不同口径。
+敏感请求头一律打码：报告会被下载转发，Authorization / Cookie 明文等于散令牌。
+平台自己的「执行结果」弹窗（要登录）保持明文，两边刻意不同口径。
 """
 from __future__ import annotations
 
 import base64
 import json
 import os
+import re
+from pathlib import Path
 from html import escape
 from typing import Any
 
 # ---- 闸门 ----------------------------------------------------------------
 # 单个文本字段（请求体/响应体/断言值）截断阈值。报告不是数据库，超了就指回弹窗。
 MAX_TEXT_CHARS = 4000
-# 单张截图内嵌上限。base64 把体积放大 4/3，所以 6MB 的 PNG 进报告约 8MB。
-# 取 6MB 是量出来的：第一次真跑一条现成的 UI 用例（m.baidu.com 整页截图）就出了
-# **2,151,717 字节 = 2.05MB**，刚好被原来的 2MB 卡掉、退化成一条链接——整页截图
-# 长页面动辄 2MB 以上，2MB 等于「常规截图基本都看不到图」，那报告里的截图就白做了。
-# 抬这个数**不改变最坏情况**：一份报告的内嵌总量由下面的单用例 20MB 预算封死，
-# 单张上限只决定「一张巨图是整张进去还是退成链接」。
+# 单张截图内嵌上限（base64 放大 4/3）。取 6MB：整页截图动辄 2MB+，太小则常规截图退化成链接。
+# 不改变最坏情况——总量由下面的单用例 20MB 预算封死。
 MAX_IMAGE_BYTES = 6 * 1024 * 1024
-# 单条用例所有截图的内嵌总量上限（一条 UI 用例可能截十几张）。
+# 单条用例与整份报告的内嵌总量上限，避免自包含报告无界膨胀。
 MAX_CASE_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_REPORT_IMAGE_BYTES = 32 * 1024 * 1024
 
 # ---- 敏感请求头 ----------------------------------------------------------
-# 按 header 名的**子串**匹配（大小写无关）：真实请求头五花八门
-# （X-Api-Key / x-auth-token / Proxy-Authorization / Set-Cookie…），
-# 精确列表一定漏，宁可多打码几个不影响排查的头。
+# 按 header 名子串匹配（大小写无关）：真实头五花八门，精确列表必漏，宁可多打码几个。
 _SENSITIVE_HINTS = (
     "authorization",
     "cookie",
@@ -59,12 +49,11 @@ _SENSITIVE_HINTS = (
     "session",
     "auth",
 )
-# 打码时保留的认证方案前缀：`Bearer` / `Basic` 本身不是秘密，却是排查时最想先看到的
-# 一眼信息（"到底带没带 Bearer"）。
+# 打码时保留认证方案前缀：Bearer/Basic 本身不是秘密，是排查时最想先看到的信息。
 _AUTH_SCHEMES = ("bearer", "basic", "token", "digest", "apikey")
 _KEEP_HEAD = 4
 _KEEP_TAIL = 4
-# 短于这个长度的秘密整条打星：留前 4 后 4 等于把一个 10 位的令牌泄露 8 位。
+# 短于此长度整条打星：留前 4 后 4 会把 10 位令牌泄露 8 位。
 _MIN_MASKABLE = 12
 
 
@@ -102,9 +91,8 @@ _BADGES = {
     "ok": "通过",
 }
 
-# 提取来源的中文名（§5.35）。键必须与 runner/api_runner.py::EXTRACT_SOURCES 一致——
-# 刻意不 import 那个常量（报告渲染不该把执行器连 httpx 一起拖进来），改用
-# tests/test_extractors.py 里的一条断言钉住两边不漂。
+# 提取来源的中文名（§5.35）。键必须与 runner/api_runner.py::EXTRACT_SOURCES 一致
+# （刻意不 import，靠 tests/test_extractors.py 的断言钉住两边不漂）。
 _SOURCE_LABELS = {
     "body": "响应体",
     "raw": "响应原文",
@@ -151,8 +139,7 @@ def _pre(value: Any) -> str:
     return f"<pre class='atpd-pre'>{escape(text)}</pre>{tail}"
 
 
-# 请求体的发送方式（app.core.body 的 kind），报告里标出来：表单体渲染成 dict 之后
-# 光看内容分不出走的是 data= 还是 json=。老记录没有这个字段 → 退回不带后缀的「请求体」。
+# 请求体发送方式（app.core.body 的 kind）：表单体渲染成 dict 后看不出走 data= 还是 json=。老记录无此字段则退回「请求体」。
 _BODY_KIND_LABEL = {"json": "JSON", "data": "表单", "content": "原文"}
 
 
@@ -187,15 +174,12 @@ def _section(title: str, body: str, *, open_: bool = False) -> str:
 
 
 # ---- 接口夹具（§5.39）----------------------------------------------------
-# 键与中文名对齐 runner/fixtures.py::_rec 写进记录里的取值。夹具是**隐式生效**的：
-# 报告里不列出来的话，现场只看到"变量莫名有值/莫名没值"，没有任何线索指回那条夹具。
+# 键与中文名对齐 runner/fixtures.py::_rec。夹具隐式生效，报告不列出来现场就看不到线索。
 _FIXTURE_SCOPES = {"session": "会话级", "case": "用例级"}
 _FIXTURE_PHASES = {"setup": "前置", "teardown": "后置"}
 _FIXTURE_KINDS = {"api": "接口", "script": "脚本", "sql": "清理 SQL", "none": "无"}
 
-# 会话级夹具面板的幂等标记。pytest-xhtml 的报告是**事后补**的（会话档 teardown 跑在
-# pytest 写完报告之后，见 `pytest_driver.run_session` 的 finally），补两次就会有两份面板。
-# 口径与 `SHOT_VIEWER_MARKER` 一致：标记写在自己那层元素的属性上，认标记就跳过。
+# 会话级夹具面板的幂等标记：报告是事后补的（teardown 跑在 pytest 写完报告之后），补两次会有两份面板。
 SESSION_FIXTURE_ATTR = ' data-atpd="session-fixtures"'
 SESSION_FIXTURE_MARKER = SESSION_FIXTURE_ATTR.strip()
 
@@ -240,16 +224,14 @@ def _fixture_summary(records: list) -> tuple[str, bool]:
 
 
 def render_session_fixtures(records: Any, *, with_style: bool = True) -> str:
-    """会话级夹具面板：**整次执行一份**，挂在报告顶部，不挂在用例下面。
+    """会话级夹具面板：整次执行一份，挂在报告顶部而非用例下面。
 
-    位置是产品语义的一部分。会话档夹具的卖点就是"只跑一次"（§5.39），把它复制到每条
-    用例下面会让人以为每条用例都跑了一遍——那正是这个功能要区分的东西。用例档的仍旧
-    挂在各自用例下（`render_case_detail` 里那段），两处渲染共用 `_fixture_table`。
+    位置是产品语义的一部分：会话档夹具的卖点是"只跑一次"（§5.39），复制到每条用例下
+    会让人以为每条都跑了。用例档的仍挂各自用例下，两处共用 `_fixture_table`。
+    没有记录时返回空串（空面板会误导）。
 
-    没有记录时返回空串：报告里多一个空面板等于告诉人"这次有夹具但什么都没干"。
-
-    :param with_style: 进 pytest-xhtml 报告要带一份 `DETAIL_CSS`（那页是第三方模板，
-        没有 atpd-* 样式）；进平台自绘兜底页传 False（整页的 `<style>` 已经带了）。
+    :param with_style: 进 pytest-xhtml 报告要带 `DETAIL_CSS`（第三方模板无 atpd-* 样式）；
+        进平台自绘兜底页传 False（整页 `<style>` 已带）。
     """
     rows = [r for r in (records or []) if isinstance(r, dict)]
     if not rows:
@@ -263,15 +245,14 @@ def render_session_fixtures(records: Any, *, with_style: bool = True) -> str:
 
 
 # ---- 截图 ----------------------------------------------------------------
-def resolve_screenshots(res: dict[str, Any]) -> list[dict[str, Any]]:
-    """收齐这条用例的截图，并**就地判定**每张能不能内嵌。
-
-    返回项：``{step_index, step_name, name, url, b64, skip_reason}``。
-    ``b64`` 有值＝可内嵌；``skip_reason`` 有值＝超限/读不到，退化成一条链接。
-    读不到文件不抛异常：报告缺一张图是小事，把一次执行的报告整份弄没是大事。
-    """
+def resolve_screenshots(
+    res: dict[str, Any], *, budget_bytes: int | None = None
+) -> list[dict[str, Any]]:
+    """收齐这条用例的截图并判定每张能否内嵌，超限时不退化成公开URL。"""
     shots: list[dict[str, Any]] = []
-    budget = MAX_CASE_IMAGE_BYTES
+    budget = MAX_CASE_IMAGE_BYTES if budget_bytes is None else min(
+        MAX_CASE_IMAGE_BYTES, max(0, int(budget_bytes))
+    )
     for idx, step in enumerate(res.get("steps") or [], start=1):
         if not isinstance(step, dict):
             continue
@@ -284,6 +265,7 @@ def resolve_screenshots(res: dict[str, Any]) -> list[dict[str, Any]]:
                 "name": str(art.get("name") or f"screenshot-{idx}.png"),
                 "url": str(art.get("url") or ""),
                 "b64": None,
+                "size_bytes": 0,
                 "skip_reason": None,
             }
             path = art.get("path")
@@ -296,39 +278,82 @@ def resolve_screenshots(res: dict[str, Any]) -> list[dict[str, Any]]:
             if size > MAX_IMAGE_BYTES:
                 item["skip_reason"] = f"单张超过 {MAX_IMAGE_BYTES // 1024 // 1024}MB 上限"
             elif size > budget:
-                item["skip_reason"] = f"本用例内嵌截图已达 {MAX_CASE_IMAGE_BYTES // 1024 // 1024}MB 上限"
+                if budget_bytes is not None and budget < MAX_CASE_IMAGE_BYTES:
+                    item["skip_reason"] = "整份报告的截图内嵌预算已用尽"
+                else:
+                    item["skip_reason"] = f"本用例内嵌截图已达 {MAX_CASE_IMAGE_BYTES // 1024 // 1024}MB 上限"
             else:
                 try:
                     with open(path, "rb") as f:
-                        item["b64"] = base64.b64encode(f.read()).decode("ascii")
-                    budget -= size
+                        data = f.read(MAX_IMAGE_BYTES + 1)
+                    if not data:
+                        item["skip_reason"] = "截图文件为空"
+                    elif len(data) > MAX_IMAGE_BYTES:
+                        item["skip_reason"] = f"单张超过 {MAX_IMAGE_BYTES // 1024 // 1024}MB 上限"
+                    elif len(data) > budget:
+                        item["skip_reason"] = "整份报告的截图内嵌预算已用尽"
+                    else:
+                        item["b64"] = base64.b64encode(data).decode("ascii")
+                        item["size_bytes"] = len(data)
+                        budget -= len(data)
                 except OSError:
                     item["skip_reason"] = "截图文件读取失败"
             shots.append(item)
     return shots
 
 
+def inline_legacy_screenshot_urls(
+    html: str, upload_dir: str, public_prefix: str = "/uploads"
+) -> str:
+    """把历史HTML里的截图URL替换成限额内数据URI，超限/缺失时不留下公开链接。"""
+    prefix = re.escape(public_prefix.rstrip("/") + "/ui-screenshots/")
+    pattern = re.compile(
+        r"(?:https?://[^/\"'<>\s]+)?" + prefix
+        + r"(?P<filename>[A-Za-z0-9][A-Za-z0-9._-]*\.png)"
+    )
+    root = (Path(upload_dir) / "ui-screenshots").resolve()
+    remaining = MAX_REPORT_IMAGE_BYTES
+    cached: dict[str, str] = {}
+
+    def replace(match: re.Match[str]) -> str:
+        nonlocal remaining
+        filename = match.group("filename")
+        if filename in cached:
+            return cached[filename]
+        target = (root / filename).resolve()
+        uri = "data:image/png;base64,"
+        if target.parent == root and target.is_file():
+            try:
+                size = target.stat().st_size
+                if 0 < size <= MAX_IMAGE_BYTES and size <= remaining:
+                    with target.open("rb") as image:
+                        data = image.read(MAX_IMAGE_BYTES + 1)
+                    if 0 < len(data) <= MAX_IMAGE_BYTES and len(data) <= remaining:
+                        uri += base64.b64encode(data).decode("ascii")
+                        remaining -= len(data)
+            except OSError:
+                pass
+        cached[filename] = uri
+        return uri
+
+    return pattern.sub(replace, html)
+
+
 def _shot_cell(shots: list[dict[str, Any]], step_index: int, mode: str) -> str:
-    """步骤行里的截图格：真报告指向下方媒体区，兜底页直接放缩略图。"""
+    """步骤行里的截图格；builtin直接内嵌，pytest报告在下方媒体区显示。"""
     mine = [s for s in shots if s["step_index"] == step_index]
     if not mine:
         return ""
     parts = []
     for shot in mine:
-        link = (
-            f"<a href='{escape(shot['url'])}' target='_blank'>{escape(shot['name'])}</a>"
-            if shot["url"]
-            else escape(shot["name"])
-        )
+        name = escape(shot["name"])
         if shot["skip_reason"]:
-            parts.append(f"<div class='atpd-note'>{link}（未内嵌：{escape(shot['skip_reason'])}）</div>")
+            parts.append(f"<div class='atpd-note'>{name}（未内嵌：{escape(shot['skip_reason'])}）</div>")
         elif mode == "builtin":
-            parts.append(
-                f"<a href='{escape(shot['url'])}' target='_blank' class='atpd-shot'>"
-                f"<img src='{escape(shot['url'])}' alt='{escape(shot['name'])}'></a>"
-            )
+            image = "data:image/png;base64," + str(shot["b64"] or "")
+            parts.append(f"<img class='atpd-shot' src='{image}' alt='{name}'>")
         else:
-            parts.append(f"<div class='atpd-note'>📷 {link}（见下方截图区）</div>")
+            parts.append(f"<div class='atpd-note'>📷 {name}（见下方截图区）</div>")
     return "".join(parts)
 
 
@@ -422,18 +447,15 @@ def _assert_section(assertions: Any) -> str:
         "<th>类型</th><th>期望</th><th>实际</th><th>结果</th><th>说明</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
     )
-    # 断言默认展开：这是失败时第一眼要看的东西，不该还要多点一下
+    # 断言默认展开：失败时第一眼要看
     return _section(f"断言（{passed}/{len(rows)} 通过）", table, open_=passed != len(rows))
 
 
 def _extract_section(extractions: Any) -> str:
-    """变量提取明细（§5.35）：逐条列出来源 / 表达式 / 取到的值。
+    """变量提取明细（§5.35）：逐条列出来源/表达式/取到的值。
 
-    未命中的也列——只列命中的话，配错表达式的症状会推迟到后续步骤的
-    「${token} 未命中」上，那句话说的是"变量没定义"，真因却是"提取没匹配上"。
-    值按**变量名**判敏感并打码，判据与请求头那边同一个 `is_sensitive_header`：
-    登录取 token 存变量再往下传是最常见的一段，请求头打了码而这里原样列出来
-    等于那道码没打。
+    未命中的也列（否则配错表达式的症状会推迟到后续「${token} 未命中」上）。
+    值按变量名判敏感并打码（与请求头同一 `is_sensitive_header`，否则那道码等于没打）。
     """
     if not isinstance(extractions, list) or not extractions:
         return ""
@@ -479,6 +501,19 @@ def _step_error(error: Any) -> str:
     return f"<div class='atpd-err'>{escape(_clip(text))}</div>"
 
 
+# 步骤表列宽。依次对应 # / 步骤 / 动作 / 元素定位 / 输入值 / 耗时 / 结果（UI 与 API 同宽）。
+# 窄列给死宽度：它们内容短，抢不到宽度也不该换行。
+_STEP_COLS = (
+    "<col class='atpd-c-num'>"
+    "<col class='atpd-c-step'>"
+    "<col class='atpd-c-act'>"
+    "<col class='atpd-c-loc'>"
+    "<col class='atpd-c-val'>"
+    "<col class='atpd-c-ms'>"
+    "<col class='atpd-c-res'>"
+)
+
+
 def _clip(text: str) -> str:
     return text if len(text) <= MAX_TEXT_CHARS else text[:MAX_TEXT_CHARS] + " …（已截断）"
 
@@ -508,16 +543,17 @@ def render_case_detail(
     )
     rows = _ui_step_rows(res, shots, mode) if is_ui else _api_step_rows(res, shots, mode)
     body = (
-        f"<table class='atpd-st'><thead>{head}</thead><tbody>{rows}</tbody></table>"
+        # 列宽必须显式给：auto layout 下浏览器会把宽度全让给含超长 URL 的「输入值」列，
+        # 「步骤」被压到最窄后中文竖着排、耗时数字从单元格里溢出去。
+        f"<table class='atpd-st'><colgroup>{_STEP_COLS}</colgroup>"
+        f"<thead>{head}</thead><tbody>{rows}</tbody></table>"
         if rows
         else "<div class='atpd-empty'>本次执行没有步骤明细（用例可能在启动阶段就失败或被跳过）</div>"
     )
 
     extracted = res.get("extracted")
     if isinstance(extracted, dict) and extracted:
-        # 提取的变量同样按键名打码：登录取 token 存进变量再往下传是接口测试里最常见的
-        # 一段，请求头那边把 Authorization 打了码、这边却把同一个令牌原样列出来，等于
-        # 前面那道码没打。判据用的是同一个 is_sensitive_header，两处不会各自漂。
+        # 提取的变量按键名打码：与请求头同一 is_sensitive_header，避免同一令牌这里原样列出
         body += _section("提取的变量", _kv_table(extracted, mask=True), open_=True)
 
     teardown = res.get("teardown")
@@ -529,15 +565,12 @@ def render_case_detail(
 
     fixtures = res.get("fixtures")
     if isinstance(fixtures, list) and fixtures:
-        # 用例档夹具（§5.39）：跑在这条用例自己的前后，所以挂在这条用例下面。
-        # 会话档的记录落不进任何一条 res，走 `render_session_fixtures` 挂在报告顶部
-        # （§5.43；原先只进 notes，报告里于是一个字都看不到）。
+        # 用例档夹具（§5.39）：跑在这条用例前后，挂在它下面。会话档的走 render_session_fixtures 挂顶部。
         title, open_ = _fixture_summary(fixtures)
         body += _section(title, _fixture_table(fixtures), open_=open_)
 
-    # 用例级前置被跳过（§5.52）：未知语言 / 未装 quickjs。用例状态照旧 passed，所以
-    # 只看状态徽章的人不会发现"脚本写在那儿但一行没跑"——这条提示是它唯一的可见通道。
-    # 挂在步骤表**之前**：前置跑在用例本体之前，位置跟着时序走。
+    # 用例级前置被跳过（§5.52，未知语言/未装 quickjs）：状态照旧 passed，这条提示是唯一可见通道。
+    # 挂在步骤表之前，位置跟着时序走。
     pre_skipped = _stringify(res.get("pre_skipped"))
     if pre_skipped:
         body = (
@@ -555,13 +588,8 @@ def render_case_detail(
 def build_pytest_extras(res: dict[str, Any]) -> list[dict[str, Any]]:
     """造 pytest-xhtml 的附件列表：一段明细 HTML + 每张可内嵌截图一个图片附件。
 
-    刻意**不 import pytest_xhtml**：它的 extras 就是一批普通 dict（见
-    `pytest_xhtml/extras.py`），自己拼等价字典即可，于是本模块在没装插件的环境
-    （平台自身单测）里也能直接测。
-
-    只用 html / image 两种格式是有原因的：报告页的 `app.js` 只渲染
-    image / video / html 三类，`text` / `json` / `url` 附件**会被静默丢掉**——
-    超限截图因此走片段里的 `<a>`，不走 `extras.url`。
+    刻意不 import pytest_xhtml：extras 就是普通 dict，自己拼等价字典，没装插件也能测。
+    只用 html / image 两种格式：报告页 app.js 只渲染 image/video/html，其它会被静默丢掉。
     """
     shots = resolve_screenshots(res)
     out: list[dict[str, Any]] = [
@@ -576,9 +604,7 @@ def build_pytest_extras(res: dict[str, Any]) -> list[dict[str, Any]]:
     for shot in shots:
         if not shot["b64"]:
             continue
-        # 附件名要能一眼对上步骤表里的第几步。UI 步骤名**本来就带序号**
-        # （见 `ui_runner._step_name` 的 `f"{idx}. …"`），无条件加前缀会渲染成
-        # 「2. 2. 截图」；接口步骤名不带，所以按需补。
+        # 附件名要对上步骤表的第几步。UI 步骤名本就带序号，无条件加前缀会变「2. 2.」，接口步骤名不带
         label = str(shot["step_name"])
         prefix = f"{shot['step_index']}."
         if not label.startswith(prefix):
@@ -596,8 +622,7 @@ def build_pytest_extras(res: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 # ---- 纯文本执行日志 ------------------------------------------------------
-# 报告里那块 log 面板的上限。比 MAX_TEXT_CHARS 宽得多：一条 UI 用例几十个步骤是常态，
-# 砍太狠就又回到「没有日志」那个起点了。
+# 报告 log 面板上限，比 MAX_TEXT_CHARS 宽：一条 UI 用例几十步是常态
 MAX_LOG_CHARS = 20000
 # 单个值在日志里的长度上限（响应体那种几十 KB 的东西不进日志，日志要能一眼扫完）。
 MAX_LOG_VALUE_CHARS = 200
@@ -609,10 +634,8 @@ def _log_status(status: Any) -> str:
 
 
 def _log_value(value: Any) -> str:
-    """日志里的单值：压成一行 + 截断。日志靠换行分条，值里的换行会把结构冲散。
-
-    空值给 `（空）` 而不是空串：HTML 明细里空格有表头兜着看得懂，日志里
-    `实际= → 失败` 那个悬着的等号会让人以为是渲染坏了。
+    """日志里的单值：压成一行 + 截断（换行会把按行分条的结构冲散）。
+    空值给 `（空）` 而非空串，避免出现悬着的等号让人以为渲染坏了。
     """
     text = _stringify(value).replace("\r\n", "\n").replace("\n", "\\n")
     if not text:
@@ -629,19 +652,11 @@ def _log_block(text: Any, prefix: str = "      ") -> str:
 
 
 def render_case_log(res: dict[str, Any]) -> str:
-    """把一条用例的执行结果渲染成**纯文本**执行日志。
+    """把一条用例的执行结果渲染成纯文本执行日志。
 
-    去处是 pytest-xhtml 报告里那块 log 面板（`report.sections` → 插件的
-    `_process_logs`）。那块面板此前永远是 "No log output captured."，因为平台的执行
-    根本不经 print/logging——步骤全在自研 runner 里跑，pytest 一个字都没捕到；
-    而且驱动层刻意用 `--capture=sys` + `log_level=WARNING` 把后端服务自己的 SQL 噪音
-    挡在报告外，就更不会有东西掉进那块面板。所以日志得由平台自己递过去。
-
-    与上面那套 HTML 明细是**同一批数据的两种读法**，不是两份账：明细是给点开看的
-    表格，这份是给扫、给搜、给贴进工单的纯文本（失败时 pytest 还会把它打到终端）。
-
-    提取的变量在这里**按敏感词打码**，而上面的明细表不打——不是两套规矩：这段文本
-    会跟着 pytest 的失败摘要进终端与后端日志，比只躺在报告里的表格散布得远。
+    去处是 pytest-xhtml 报告的 log 面板。平台执行不经 print/logging（步骤在自研 runner 里跑），
+    pytest 捕不到任何东西，所以日志得平台自己递过去。与 HTML 明细是同一批数据的两种读法。
+    提取的变量在这里按敏感词打码（明细表不打）：这段文本会跟着 pytest 失败摘要进终端与日志，散布更远。
     """
     steps = [s for s in (res.get("steps") or []) if isinstance(s, dict)]
     is_ui = str(res.get("case_type") or "api") == "ui"
@@ -664,8 +679,7 @@ def render_case_log(res: dict[str, Any]) -> str:
     if not steps:
         lines.append("（没有步骤明细：用例可能在启动阶段就失败，或整条被跳过）")
 
-    # 用例级前置被跳过（§5.52）：和 HTML 明细同一个数据源、同一个位置约定（步骤之前）。
-    # 纯文本这份会跟着 pytest 失败摘要进终端与后端日志，所以更该带上它。
+    # 用例级前置被跳过（§5.52）：与 HTML 明细同数据源同位置（步骤之前），此份会进终端日志故更该带上
     pre_skipped = _stringify(res.get("pre_skipped"))
     if pre_skipped:
         lines.append(f"前置脚本被跳过：{pre_skipped}")
@@ -780,19 +794,13 @@ def render_case_log(res: dict[str, Any]) -> str:
 
 
 # ---- 报告里的截图查看器 --------------------------------------------------
-# 注入标记：`patch_xhtml_report` 靠它判「这份报告已经补过了」，改标记等于让所有
-# 老报告再被补一遍，所以它和下面那段 JS 是一对，别单独动。
+# 注入标记：patch_xhtml_report 靠它判"这份报告已补过"，改它会让老报告再被补一遍，与下面的 JS 是一对
 SHOT_VIEWER_MARKER = 'data-atpd="shot-viewer"'
 
-# 为什么平台要自带一个查看器：报告用 `--self-contained-html` 出，截图被内联成
-# `data:image/png;base64,...`；而 pytest-xhtml 的点击处理是
-#   const openImg = () => { window.open(mediaViewer.activeFile.path, '_blank') }
-# 浏览器从 Chrome 60 / Firefox 59 起就禁止把**顶层窗口**导航到 data: URL，于是点截图
-# 得到的是一个打不开的标签页（实测 window.open 直接不产生新页面）。
-# 插件是第三方依赖，改 site-packages 一次 pip install 就没了，所以补在我们自己的
-# 产物上：捕获阶段拦下这次点击 → 页内放大。用页内遮罩而不是 blob: 新标签，是因为
-# 报告的定位就是**能下载、能转发的单文件**，file:// 打开时源是 opaque 的，
-# blob: 顶层导航同样会被拦——那等于把一个坑换成另一个坑。
+# 平台自带查看器：报告 --self-contained-html 把截图内联成 data: URL，而 pytest-xhtml 点击是
+# window.open(data:...)——浏览器禁止顶层窗口导航到 data: URL，点截图打不开。插件是第三方依赖，
+# 改 site-packages 一次 pip install 就没，所以补在自己产物上：捕获阶段拦点击 → 页内放大。
+# 用页内遮罩而非 blob: 新标签，因为单文件报告 file:// 打开时 blob 顶层导航同样会被拦。
 SHOT_VIEWER_JS = r"""
 (function () {
   if (window.__atpdShotViewer) { return; }
@@ -885,8 +893,21 @@ def shot_viewer_snippet() -> str:
 DETAIL_CSS = (
     ".atpd{font:13px/1.6 system-ui,Segoe UI,sans-serif;color:#20242b;text-align:left}"
     ".atpd table{border-collapse:collapse;width:100%;margin:0}"
-    ".atpd-st{border:1px solid #dfe3ec;background:#fff}"
-    ".atpd-st th,.atpd-st td{border:1px solid #e7eaf1;padding:6px 9px;vertical-align:top;word-break:break-all}"
+    # 定布局：列宽由 colgroup 说了算，内容再长也不能反过来挤别的列
+    ".atpd-st{table-layout:fixed;border:1px solid #dfe3ec;background:#fff}"
+    ".atpd-st th,.atpd-st td{border:1px solid #e7eaf1;padding:6px 9px;vertical-align:top}"
+    ".atpd-st .atpd-c-num{width:38px}"
+    ".atpd-st .atpd-c-step{width:21%}"
+    ".atpd-st .atpd-c-act{width:66px}"
+    ".atpd-st .atpd-c-loc{width:15%}"
+    ".atpd-st .atpd-c-val{width:26%}"
+    ".atpd-st .atpd-c-ms{width:76px}"
+    ".atpd-st .atpd-c-res{width:66px}"
+    # 只有这两列会出现不可断的长串（URL、选择器）；中文列保持正常换行，别一字一行
+    ".atpd-st .atpd-c-val,.atpd-st .atpd-c-loc{word-break:break-all}"
+    # 序号/动作/耗时/结果都是短内容：一律不换行，宽度靠上面的 col 保证够用
+    ".atpd-st .atpd-c-num,.atpd-st .atpd-c-act,.atpd-st .atpd-c-ms,"
+    ".atpd-st .atpd-c-res{white-space:nowrap}"
     ".atpd-st thead th{background:#f2f4f9;font-weight:600;white-space:nowrap;color:#4d586b}"
     ".atpd-st .atpd-m{white-space:nowrap;font-family:ui-monospace,Consolas,monospace}"
     ".atpd-st .atpd-url{font-family:ui-monospace,Consolas,monospace;max-width:420px}"
@@ -906,9 +927,7 @@ DETAIL_CSS = (
     "white-space:pre-wrap;word-break:break-all;font-family:ui-monospace,Consolas,monospace;font-size:12px}"
     ".atpd-err{margin:6px 0;padding:7px 9px;background:#fdf3f3;border-left:3px solid #d84a4a;"
     "border-radius:5px;color:#a32222;white-space:pre-wrap;font-family:ui-monospace,Consolas,monospace}"
-    # 提示（非失败）：前置被跳过之类"用例是通过的、但有件事没照你写的做"。
-    # 色系跟着 .atpd-b.atpd-skipped 走（琥珀），不借用 .atpd-err 的红——那会让通过的
-    # 用例在报告里看着像挂了。
+    # 提示（非失败）：色系跟着 .atpd-b.atpd-skipped（琥珀），不借用 .atpd-err 的红
     ".atpd-note{margin:6px 0;padding:7px 9px;background:#fdf7ea;border-left:3px solid #d9a13b;"
     "border-radius:5px;color:#8a5a05;white-space:pre-wrap}"
     ".atpd-empty{color:#98a1b3}"

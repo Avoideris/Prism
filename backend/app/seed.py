@@ -17,7 +17,7 @@ from sqlalchemy import select
 from app.core.security import hash_password
 from app.database import async_session_maker, engine, Base
 from app.models.project import Environment, Project
-from app.models.system import Menu, User
+from app.models.system import Menu, Role, User
 from app.models.testdesign import Api, Element, ElementPage, TestCase
 import app.models  # noqa: F401  注册全部模型
 
@@ -30,27 +30,30 @@ DEFAULT_MENUS: list[tuple[str | None, str, list[tuple[str, str, str, str | None]
         ("环境管理", "/project/environments", "project.environments", "env:manage"),
         ("数据管理", "/project/data", "project.data", None),
         ("数据库连接", "/project/databases", "project.databases", "db:manage"),
+        ("SQL 分析", "/project/sql-analysis", "project.sql-analysis", "db:manage"),
     ]),
     ("FlaskConical", "测试设计", [
         ("接口管理", "/design/apis", "design.apis", "api:manage"),
         ("元素管理", "/design/elements", "design.elements", None),
         ("用例管理", "/design/cases", "design.cases", "case:manage"),
         ("用例套件", "/design/suites", "design.suites", "suite:manage"),
+        ("AI 测试工坊", "/design/ai-testing", "design.ai-testing", "case:manage"),
     ]),
     ("Bot", "AI 生态", [
-        ("AI 对话", "/ai/chat", "ai.chat", "ai:manage"),
+        ("AI 对话", "/ai/chat", "ai.chat", "ai:chat"),
         ("Skills 市场", "/ai/skills-market", "ai.skills-market", "skill:manage"),
         ("Skills 产物库", "/ai/skills-artifacts", "ai.skills-artifacts", "skill:manage"),
         ("知识库管理", "/ai/knowledge", "ai.knowledge", "kb:manage"),
-        # §1.12f：用量计量的入口。§1.12c 把四列 token 落进了 `chat_messages`，
-        # 但当时**没有查询入口**（只能连库敲 SQL）；后端 `/ai/usage*` 与本菜单
-        # 同批落地。权限点用现成的 `ai:manage`：§1.1b 的规矩是权限点按**端点域**切，
-        # 而 `/api/v1/ai` 整个前缀已经受它管 —— 不新立点，也就不用给存量角色补勾。
-        ("用量计量", "/ai/usage", "ai.usage", "ai:manage"),
+        # 用量计量不再单独占菜单：入口挪进 Skills 市场的「大模型配置」页签（用量统计弹窗）。
+        # 后端 /ai/usage* 路由仍在、页面 /ai/usage 仍可直接访问，只是不再 seed 侧边栏菜单项。
     ]),
     ("PlayCircle", "测试执行", [
         ("执行记录", "/execution/records", "execution.records", "exec:view"),
         ("性能测试", "/execution/performance", "execution.performance", "perf:run"),
+        # 压测机群：后端 /perf/agents（注册/心跳/领任务/掉线清扫）此前只有接口没有入口，
+        # 施压机的在线与在跑状态只能靠 docker logs 看 —— 有能力、没页面，等于功能不存在。
+        # 权限点沿用 perf:run（与该接口的 require_permission 一致，不新造权限点）。
+        ("压测机群", "/execution/performance/agents", "execution.performance.agents", "perf:run"),
         ("报告管理", "/execution/reports", "execution.reports", None),
         ("CI 触发", "/execution/ci", "execution.ci", None),
         ("定时任务", "/execution/schedules", "execution.schedules", None),
@@ -58,6 +61,7 @@ DEFAULT_MENUS: list[tuple[str | None, str, list[tuple[str, str, str, str | None]
     ]),
     ("Settings", "系统管理", [
         ("用户管理", "/system/users", "system.users", "user:manage"),
+        ("部门管理", "/system/departments", "system.departments", "user:manage"),
         ("角色管理", "/system/roles", "system.roles", "role:manage"),
         ("菜单管理", "/system/menus", "system.menus", "menu:read"),
         # §1.12e：操作审计的**读入口**。§1.12b 把后端做完了
@@ -184,10 +188,11 @@ async def _bootstrap_defaults(db) -> None:
     供 lifespan 调用，保证全新部署开箱即可登录 + 动态菜单生效。
     admin 初始密码取 ADMIN_INIT_PASSWORD 环境变量；未配置则随机生成一次，
     打到启动日志并写入 .secrets/admin_init_password（见 _seed_admin）。
-    这里**不留固定默认值**：曾经的 admin123 兜底等于给任何知道本项目的人一把超管钥匙。
+    这里**不留固定默认值**：曾经的 admin123 兜底等于任何知道本项目的人一把超管钥匙。
     """
     await _seed_admin(db)
     await _seed_menus(db)
+    await _seed_roles(db)
 
 
 def _admin_password_path() -> Path:
@@ -245,6 +250,8 @@ async def _seed_admin(db) -> None:
         # 不再用固定默认值兜底：admin123 是个公开值，等于把超管账号挂在网上。
         # 随机值仍保证"零配置也能开箱登录"，代价只是取一次密码。
         init_pwd = secrets.token_urlsafe(12)
+    if len(init_pwd.encode("utf-8")) > 72:
+        raise ValueError("ADMIN_INIT_PASSWORD must be at most 72 UTF-8 bytes")
     db.add(
         User(
             username="admin",
@@ -260,6 +267,132 @@ async def _seed_admin(db) -> None:
         _announce_generated_password(init_pwd)
     else:
         print("[ok] created default admin (username=admin, password from ADMIN_INIT_PASSWORD)")
+
+
+# ==================== 内置角色（0044，权限矩阵 + 数据域） ====================
+# (code, name, description, permissions[], data_scope)
+# 权限串逐格对齐 Prism权限体系技术方案.md L424-455；diff 前请先回去看那张表。
+BUILTIN_ROLES: list[tuple[str, str, str, list[str], str]] = [
+    (
+        "superadmin",
+        "超级管理员",
+        "平台超管：拥有全部权限点（真正判定走 is_superuser 旁路），数据域=全量。",
+        [
+            "project:read", "project:write", "env:manage", "db:manage",
+            "api:manage", "case:manage", "suite:manage",
+            "exec:run", "exec:view", "perf:run",
+            "ai:chat", "ai:usage", "llm:manage", "mcp:manage", "mcp:use", "skill:manage", "kb:manage",
+            "notify:manage", "user:manage", "role:manage",
+            "menu:read", "menu:manage", "audit:view",
+        ],
+        "all",
+    ),
+    (
+        "dept_admin",
+        "部门管理员",
+        "部门内管理员：业务全点 + 用户管理（限本部门）。数据域=本部门。",
+        [
+            "project:read", "project:write", "env:manage", "db:manage",
+            "api:manage", "case:manage", "suite:manage",
+            "exec:run", "exec:view", "perf:run",
+            "ai:chat", "ai:usage", "mcp:use", "skill:manage", "kb:manage", "notify:manage",
+            "user:manage", "menu:read", "audit:view",
+        ],
+        "dept",
+    ),
+    (
+        "tester",
+        "测试工程师",
+        "日常测试：项目/接口/用例/套件/执行 + AI 对话。数据域=本部门。",
+        [
+            "project:read", "project:write", "env:manage",
+            "api:manage", "case:manage", "suite:manage",
+            "exec:run", "exec:view", "ai:chat", "mcp:use", "menu:read",
+        ],
+        "dept",
+    ),
+    (
+        "perf_tester",
+        "性能测试工程师",
+        "测试工程师 + 性能测试。数据域=本部门。",
+        [
+            "project:read", "project:write", "env:manage",
+            "api:manage", "case:manage", "suite:manage",
+            "exec:run", "exec:view", "perf:run", "ai:chat", "mcp:use", "menu:read",
+        ],
+        "dept",
+    ),
+    (
+        "viewer",
+        "只读访客",
+        "只读：仅查看项目与执行记录。数据域=仅本人。",
+        ["project:read", "exec:view", "menu:read"],
+        "self",
+    ),
+    (
+        "ai_owner",
+        "大模型管理员",
+        "大模型配置与用量治理。数据域=全量（配置是平台级资产，不按部门切）。",
+        ["project:read", "ai:usage", "llm:manage", "mcp:manage", "menu:read"],
+        "all",
+    ),
+]
+
+
+async def _seed_roles(db) -> None:
+    """幂等自举 6 个内置角色：缺则补，**绝不修改/删除已存在行**。
+
+    两条纪律：
+
+    1. **存在性判据取 `code 或 name`**：`roles.code` 与 `roles.name` **都是 UNIQUE**。
+       只判 code 会在"运营先手工建了同名角色"时撞 name 唯一键 —— 实测线上就有一个
+       运营建的 `code=test / name=测试工程师`，与内置 `tester` 同名，INSERT 抛
+       IntegrityError，被外层 try/except 吞成 non-fatal，**6 个角色一个都没建成**。
+    2. **逐角色 savepoint（begin_nested）**：单个冲突只回滚它自己；否则一条冲突会把
+       整批（含已 add 的其它角色）一起炸掉，症状正是上面那个"全没建成"。
+
+    冲突只**告警不改数据**：已存在的行可能是运营资产，本函数无权覆盖它的权限串
+    （管理员在角色页调过的点，重启被打回等于"改了没用"）。
+    """
+    rows = (await db.execute(select(Role.id, Role.code, Role.name))).all()
+    by_code = {r.code: r for r in rows}
+    by_name = {r.name: r for r in rows}
+
+    created: list[str] = []
+    skipped: list[str] = []
+    for code, name, desc, perms, data_scope in BUILTIN_ROLES:
+        hit_code = by_code.get(code)
+        hit_name = by_name.get(name)
+        if hit_code is not None or hit_name is not None:
+            sk = hit_code or hit_name
+            reason = "code 已存在" if hit_code is not None else "name 已被占用"
+            print(f"[warn] 内置角色 {code} 跳过（{reason}：已有 id={sk.id} code={sk.code!r} name={sk.name!r}）。"
+                  f" 如需启用内置定义，请先在「角色管理」里处理该行。")
+            skipped.append(code)
+            continue
+        # savepoint：这条 INSERT 若仍撞唯一键，只回滚它，不影响已建成的其它角色
+        try:
+            async with db.begin_nested():
+                db.add(
+                    Role(
+                        name=name,
+                        code=code,
+                        description=desc,
+                        permissions=",".join(perms),
+                        data_scope=data_scope,
+                        # 内置角色不用 custom 数据域，白名单留空
+                        dept_ids=None,
+                    )
+                )
+                await db.flush()
+            created.append(code)
+        except Exception as exc:  # noqa: BLE001 —— 自举不能因为一行冲突而整体失败
+            print(f"[warn] 内置角色 {code} 创建失败已跳过：{exc}")
+            skipped.append(code)
+
+    made = ", ".join(created) or "无"
+    print(f"[ok] 内置角色自举：新建 {len(created)} 个（{made}），跳过 {len(skipped)} 个"
+          f"（{', '.join(skipped) or '无'}），共 {len(BUILTIN_ROLES)} 个定义")
 
 
 async def _seed_demo_data(db) -> None:

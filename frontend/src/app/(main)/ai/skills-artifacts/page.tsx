@@ -1,5 +1,6 @@
 "use client";
 
+import { useBulkSelection, BulkToolbar, BulkCheckbox } from "@/components/ui/BulkActions";
 import { useEffect, useRef, useState } from "react";
 import {
   Download,
@@ -28,6 +29,7 @@ import {
   type SkillArtifactDetail,
 } from "@/lib/hooks";
 import { formatDateTime } from "@/lib/utils";
+import { error as toastError } from "@/lib/toast";
 
 function iconFor(filename: string, contentType: string | null) {
   if (contentType?.includes("zip") || /\.(zip|tar|gz)$/i.test(filename))
@@ -65,7 +67,7 @@ export default function SkillsArtifactsPage() {
     try {
       await uploadSkillArtifact(file);
     } catch (err) {
-      alert("上传失败：" + (err instanceof Error ? err.message : "未知错误"));
+      toastError("上传失败：" + (err instanceof Error ? err.message : "未知错误"));
     } finally {
       e.target.value = "";
     }
@@ -76,7 +78,7 @@ export default function SkillsArtifactsPage() {
     try {
       await downloadSkillArtifact(id, filename);
     } catch (err) {
-      alert("下载失败：" + (err instanceof Error ? err.message : "未知错误"));
+      toastError("下载失败：" + (err instanceof Error ? err.message : "未知错误"));
     } finally {
       setDownloadingId(null);
     }
@@ -93,24 +95,34 @@ export default function SkillsArtifactsPage() {
       // 后端回的 message 已经写明了到底发生了什么（源文件删了/留了/本来就不在），
       // 直接原样展示——前端另写一套文案，两边就会在"删文件失败"那种边角情形上漂开。
       const res = await deleteSkillArtifact(deleting.id, withFile);
+      invalidateArtifactPreview(deleting.id);
+      if (artifactViewRef.current.previewing?.id === deleting.id) setPreviewing(null);
       setNotice(res.message);
       setDeleting(null);
     } catch (err) {
-      alert("删除失败：" + (err instanceof Error ? err.message : "未知错误"));
+      toastError("删除失败：" + (err instanceof Error ? err.message : "未知错误"));
     } finally {
       setDeleteBusy(null);
     }
   }
 
+  const previewRequestRef = useRef({ generation: 0, key: null as number | null });
+  const deletedArtifactIds = useRef(new Set<number>());
+  function invalidateArtifactPreview(id: number) {
+    deletedArtifactIds.current.add(id);
+    if (previewRequestRef.current.key === id) { previewRequestRef.current.generation++; previewRequestRef.current.key = null; setPreviewLoading(false); }
+  }
   async function handlePreview(a: SkillArtifactItem) {
+    if (deletedArtifactIds.current.has(a.id)) return;
+    const generation = ++previewRequestRef.current.generation; previewRequestRef.current.key = a.id;
     setPreviewLoading(true);
     try {
       const detail = await getSkillArtifact(a.id);
-      setPreviewing(detail);
+      if (generation === previewRequestRef.current.generation && !deletedArtifactIds.current.has(a.id)) setPreviewing(detail);
     } catch (err) {
-      alert("查看失败：" + (err instanceof Error ? err.message : "未知错误"));
+      if (generation === previewRequestRef.current.generation) toastError("查看失败：" + (err instanceof Error ? err.message : "未知错误"));
     } finally {
-      setPreviewLoading(false);
+      if (generation === previewRequestRef.current.generation) { previewRequestRef.current.key = null; setPreviewLoading(false); }
     }
   }
 
@@ -118,6 +130,16 @@ export default function SkillsArtifactsPage() {
     keyword ? a.filename.toLowerCase().includes(keyword.toLowerCase()) : true
   );
 
+  const bulk = useBulkSelection(filtered, `skill-artifacts:${keyword}`);
+  const artifactViewRef = useRef({ previewing, deleting }); artifactViewRef.current = { previewing, deleting };
+  async function finishBulkArtifactDelete(a: SkillArtifactItem, withFile: boolean) {
+    const res = withFile ? await deleteSkillArtifact(a.id, true) : await deleteSkillArtifact(a.id, false);
+    invalidateArtifactPreview(a.id);
+    if (artifactViewRef.current.previewing?.id === a.id) setPreviewing(null);
+    if (artifactViewRef.current.deleting?.id === a.id) setDeleting(null);
+    setNotice(res.message);
+    return res;
+  }
   return (
     <div className="space-y-8">
       <PageHeader
@@ -129,6 +151,7 @@ export default function SkillsArtifactsPage() {
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint-foreground" />
               <input
+                data-ui-control="field"
                 value={keyword}
                 onChange={(e) => setKeyword(e.target.value)}
                 placeholder="搜索产物"
@@ -144,6 +167,10 @@ export default function SkillsArtifactsPage() {
         }
       />
 
+      <BulkToolbar selection={bulk} actions={[
+        { label: "批量仅删除记录", danger: true, confirm: "仅删除所选产物的数据库记录？源文件将保留在磁盘，不会删除。", run: (a) => finishBulkArtifactDelete(a, false) },
+        { label: "批量删除记录及源文件", danger: true, confirm: "删除所选产物记录及源文件？磁盘文件会被永久删除，无法恢复；源文件不存在的产物只删除记录。", run: (a) => finishBulkArtifactDelete(a, true) },
+      ]} />
       {notice && (
         <div
           role="status"
@@ -174,6 +201,7 @@ export default function SkillsArtifactsPage() {
             <table className="w-full text-body">
               <thead>
                 <tr className="border-b border-border text-left text-caption font-medium uppercase tracking-wide text-muted-foreground">
+                  <th className="px-4 py-3">选择</th>
                   <th className="px-4 py-3">产物名称</th>
                   <th className="px-4 py-3">所属 Skill</th>
                   <th className="px-4 py-3">来源</th>
@@ -189,6 +217,7 @@ export default function SkillsArtifactsPage() {
                     key={a.id}
                     className="border-b border-border/60 transition-colors last:border-0 hover:bg-muted/40"
                   >
+                    <td className="px-4 py-3"><BulkCheckbox checked={bulk.selected.has(a.id)} onChange={() => bulk.toggle(a.id)} label={"选择" + a.filename} disabled={bulk.busy} /></td>
                     <td className="px-4 py-3">
                       <span className="flex items-center gap-2.5 font-medium text-foreground">
                         {iconFor(a.filename, a.content_type)}

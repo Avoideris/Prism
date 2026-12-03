@@ -1,17 +1,11 @@
 """性能压测报告（§3.15 · B1）：汇总卡片 + 逐秒时序图，纯 SVG、自包含、可随时重画。
 
-与 native_report（功能测试报告）分工一致：只吃一次压测的 metrics（`PerfResult.metrics`
-里那份 JSON，含 `summarize` 落的 `timeline`），任何时候都能重画一份——「压测时没留报告」
-不再是死路，性能测试页点一下就有。观感沿用 native_report 的外壳（同款渐变抬头/卡片/配色），
-但类名用 `pf-` 前缀、图表是**逐秒时序**（RPS / 响应时间 / 并发用户）而非用例卡片，所以不复用
-那套 `.rpt-` case CSS，另写一套精简样式。
+只吃一次压测的 metrics（`PerfResult.metrics` 里的 JSON，含 summarize 落的 timeline），
+随时能重画。观感沿用 native_report 外壳但类名用 `pf-` 前缀、图表是逐秒时序，故另写一套精简样式。
 
-**不引 ECharts/CDN**：与 native_report 同一条硬约束——报告要能下载、离线、转发后还能看，
-所以时序图是手绘 SVG（折线 + 柱状 + 网格），一个外链都不带。
-
-**时序数据的诚实退化**：`timeline` 只有在样本带 ts、且 summarize 拿到 start_ts 时才建得出来
-（见 locust_runner.summarize）。早于这次改造存下的历史记录没有 timeline——那时如实挂一条
-横幅「此记录早于逐秒采集、仅有汇总指标」并跳过时序图，不编一条平的假曲线出来。
+不引 ECharts/CDN：报告要能下载、离线、转发，时序图是手绘 SVG、不带外链。
+timeline 只有样本带 ts 且 summarize 拿到 start_ts 时才建得出（见 locust_runner.summarize）。
+历史记录没有 timeline 时挂横幅「仅有汇总指标」并跳过时序图，不编假曲线。
 """
 from __future__ import annotations
 
@@ -75,11 +69,11 @@ def _tick_label(v: float) -> str:
 
 
 def _short_api_name(name: str) -> str:
-    """逐接口明细里展示的接口名：把 `http(s)://` 前缀去掉。
+    """逐接口明细展示的接口名：去掉 `http(s)://` 前缀。
 
-    两个原因：(1) 报告有一条硬约束——整份 HTML 不含任何 `http://`/`https://`（否则
-    自包含门禁判它引了外链），而接口 name 是「METHOD http://host/path」，直接渲染就破了这条；
-    (2) 去掉 scheme 后「GET host/path」更短更好读。host/path 里不含 `://`，去前缀即净。"""
+    报告硬约束：整份 HTML 不含任何 http(s)://（否则自包含门禁判它引外链），而接口 name 是
+    「METHOD http://host/path」；去 scheme 后也更短。
+    """
     method, _, url = str(name).partition(" ")
     for sch in ("https://", "http://"):
         if url.startswith(sch):
@@ -202,10 +196,8 @@ def _chart(title: str, subtitle: str, seconds: list[int], values: list[float],
 
 def _cat_bar_chart(title: str, subtitle: str, labels: list[str], values: list[float],
                    *, color: str, value_digits: int = 2) -> str:
-    """分类柱状图：x 轴是**类目**（分位名 / 延迟区间）而非秒，另走一套，不动时序 `_chart`。
-
-    类目 ≤10 个时每根柱标出数值、x 轴标全部类目；更多（直方图 12 桶）则省略数值、
-    x 轴标抽稀到 ~8 个，免糊。
+    """分类柱状图：x 轴是类目（分位名/延迟区间）而非秒，另走一套、不动时序 `_chart`。
+    类目 ≤10 时每柱标数值+标全部类目；更多则省略数值、x 轴抽稀到 ~8 个免糊。
     """
     ymax = _nice_max(max(values) if values else 0)
     n = len(labels)
@@ -348,9 +340,7 @@ def _charts(m: dict[str, Any]) -> str:
 def _distribution_charts(m: dict[str, Any]) -> str:
     """响应时间的两张分布图：分位（P50/P90/P95/P99）+ 延迟直方图。
 
-    只在 metrics 带对应字段时才画（早于这次改造的历史记录没有 → 跳过，与时序图同样退化）。
-    时序图看「随时间怎么变」，这两张看「响应时间本身怎么分布」——性能报告缺了后者
-    只能算个吞吐曲线，谈不上分析长尾。
+    只在 metrics 带对应字段时才画（历史记录没有 → 跳过）。时序图看随时间变化，这两张看分布本身。
     """
     out: list[str] = []
     pcts = m.get("percentiles") or []
@@ -374,10 +364,9 @@ def _distribution_charts(m: dict[str, Any]) -> str:
 
 
 def _per_api_table(m: dict[str, Any]) -> str:
-    """逐接口明细表：多接口线程组是轮转压的，这张表看得出哪个接口拖了后腿。
+    """逐接口明细表：多接口线程组轮转压，看得出哪个接口拖后腿。
 
-    只在 metrics 带 `per_api` 时才画（历史记录没有 → 跳过）。接口名去掉 scheme
-    （见 _short_api_name：整份报告不许含 http(s)://，否则自包含门禁判它引了外链）。
+    只在 metrics 带 `per_api` 时才画。接口名去掉 scheme（见 _short_api_name，报告不许含 http(s)://）。
     """
     rows = m.get("per_api") or []
     if not rows:
@@ -407,13 +396,10 @@ def _per_api_table(m: dict[str, Any]) -> str:
 
 
 def _request_samples_section(m: dict[str, Any]) -> str:
-    """请求历史区（View Results Tree 对标）：每条请求的名称/请求头/参数/体/状态码/
-    响应体/断言明细——"成没成功"与"为什么失败"在这张表里自己说话。
+    """请求历史区（View Results Tree 对标）：每条请求的名称/头/参数/体/状态码/响应体/断言明细。
 
-    metrics.request_samples 每条 = {ts, name, method, url, req_headers, req_params,
-    req_body, status_code, resp_body, rt_ms, ok, err?, assertions?}。
-    上限 100 条（采集侧），这里折叠成交互式 <details>：默认收起、点开看单条详情；
-    失败请求排前面并标红。无样本（历史记录）诚实跳过。
+    metrics.request_samples 每条 = {ts, name, method, url, req_headers, req_params, req_body,
+    status_code, resp_body, rt_ms, ok, err?, assertions?}。折叠成 <details>，失败排前并标红，无样本跳过。
     """
     rows = m.get("request_samples") or []
     if not rows:
@@ -523,11 +509,7 @@ def _cpu_timeline_chart(m: dict[str, Any]) -> str:
 
 
 def _top_errors_table(m: dict[str, Any]) -> str:
-    """高频错误榜：断言失败/连接失败的消息摘要（summarize 聚的 top_errors）。
-
-    只在 metrics 带非空 `top_errors` 时才画——历史记录/未启用断言的压测没有这块，
-    诚实跳过（与 per_api 同口径）。错误率为 0 时没有失败样本，自然也是空表不画。
-    """
+    """高频错误榜（summarize 聚的 top_errors）。只在带非空 `top_errors` 时才画，否则跳过。"""
     rows = m.get("top_errors") or []
     if not rows:
         return ""
@@ -552,11 +534,7 @@ def _top_errors_table(m: dict[str, Any]) -> str:
 
 
 def _error_samples_table(m: dict[str, Any]) -> str:
-    """错误样本表（对标错误钻取的"错在哪"）：前 N 条失败请求的报文细节。
-
-    只有 metrics 带非空 `error_samples` 才画（历史记录/断言全过的压测没有这块）。
-    body 已在采集侧截断到 300 字符，这里再防一道 XSS（escape）。
-    """
+    """错误样本表：前 N 条失败请求的报文细节。只在带非空 `error_samples` 时才画；body 已在采集侧截断。"""
     rows = m.get("error_samples") or []
     if not rows:
         return ""

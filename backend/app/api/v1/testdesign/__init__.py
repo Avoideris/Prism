@@ -29,11 +29,13 @@ from .apis import router as apis_router
 from .cases import router as cases_router
 from .fixtures import router as fixtures_router
 from .modules import router as modules_router
+from .case_folders import router as case_folders_router
 from .recording import router as recording_router
 
 router = APIRouter(prefix="/design")
 router.include_router(recording_router, tags=["测试设计"])
 router.include_router(modules_router, tags=["测试设计"])
+router.include_router(case_folders_router, tags=["测试设计"])
 router.include_router(apis_router, tags=["测试设计"])
 router.include_router(cases_router, tags=["测试设计"])
 router.include_router(fixtures_router, tags=["测试设计"])

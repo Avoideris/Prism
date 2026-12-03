@@ -1,13 +1,8 @@
 """HTML 测试报告（§3.14）：pytest-xhtml 落地路径 + 非 pytest 路径的平台自绘兜底。
 
-与 `services/allure.py` 并存、不替代：allure 那支存的是 allure-results（要 Java+CLI
-才能生成官方 HTML），这支是执行期由 pytest-xhtml 直接写出的单文件 HTML。
-
-**这里最要紧的一条约束**：pytest-xhtml 是执行期插件，报告只能在 pytest 跑的时候
-产出，事后拿 `record.logs` 补不出来。而平台只有 `workers==1` 且 pytest 可用时才真
-走 pytest（workers>1 走线程池、没装 pytest 降级直跑）。那两条路径下这里用平台
-自己的 results 画一份兜底页，**页首横幅明写「非 pytest-xhtml」**——报告的来源不能
-含糊，否则用户会拿平台自绘的页当 pytest 的产物读。
+与 `services/allure.py` 并存：allure 存 allure-results（要 Java+CLI），这支是执行期 pytest-xhtml 写的单文件 HTML。
+pytest-xhtml 是执行期插件、事后补不出来，只有 workers==1 且 pytest 可用时才走 pytest；
+其余路径用平台自己的 results 画兜底页，页首横幅明写「非 pytest-xhtml」（报告来源不能含糊）。
 """
 from __future__ import annotations
 
@@ -22,6 +17,18 @@ from app.services.report_detail import (
     SHOT_VIEWER_MARKER,
     render_session_fixtures,
     shot_viewer_snippet,
+)
+
+
+# 报告定制样式的幂等标记：与 SHOT_VIEWER_MARKER / SESSION_FIXTURE_MARKER 同模式
+REPORT_CUSTOM_CSS_MARKER = 'data-atpd="report-custom-css"'
+
+# 定制样式文件（相对后端根目录）。追加在 pytest-xhtml 默认样式之后，
+# 用于覆盖插件默认样式（如统一卡片标题栏与表头的视觉尺寸）。
+_CUSTOM_CSS_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "resources",
+    "report-custom.css",
 )
 
 # 报告根目录（相对后端工作目录）。main.py 会把此目录挂载到 /html-reports，
@@ -139,8 +146,24 @@ def _insert_session_fixtures(html: str, panel: str) -> str:
     return html[:at] + panel + html[at:]
 
 
+
+def _custom_css_snippet() -> str:
+    """把 resources/report-custom.css 包成 <style> 块（带幂等标记）。
+
+    文件不存在/读不出就返回空串——定制样式是锦上添花，不该让报告修补失败。
+    """
+    try:
+        with open(_CUSTOM_CSS_PATH, "r", encoding="utf-8") as f:
+            css = f.read().strip()
+    except OSError:
+        return ""
+    if not css:
+        return ""
+    return "<style " + REPORT_CUSTOM_CSS_MARKER + ">" + chr(10) + css + chr(10) + "</style>"
+
+
 def patch_xhtml_report(path: str, session_fixtures: list[dict[str, Any]] | None = None) -> bool:
-    """给 pytest-xhtml 落盘的报告补两样东西，返回是否真改了文件。
+    """给 pytest-xhtml 落盘的报告补三样东西，返回是否真改了文件。
 
     **① 截图查看器。** 为什么要事后补：报告用 `--self-contained-html` 出，截图被内联成
     `data:image/png;base64,...`，而插件点击截图的处理是
@@ -155,6 +178,10 @@ def patch_xhtml_report(path: str, session_fixtures: list[dict[str, Any]] | None 
     **② 会话级夹具面板（§5.43）。** 也只能事后补，但原因是**时序**而非模板：会话档
     teardown 跑在 `run_session` 的 finally 里，那会儿 pytest 早把报告写完了，
     执行期插件再怎么收编也拿不到它。
+
+    **③ 定制样式。** `resources/report-custom.css` 里的覆盖规则（如统一卡片标题栏
+    与表头的视觉尺寸）。同样补在产物上：插件的 style.css 是第三方依赖，改一次
+    pip install 就没；而报告是静态文件，追加一个 <style> 块就永久生效。
 
     幂等：两样各认自己的标记（`SHOT_VIEWER_MARKER` / `SESSION_FIXTURE_MARKER`），
     **分别判**——共用一个标记的话，第二样就永远补不进已经补过第一样的报告。
@@ -174,6 +201,16 @@ def patch_xhtml_report(path: str, session_fixtures: list[dict[str, Any]] | None 
         # 没有 </body> 也要补上（插件模板变了、或将来出片段式报告），追加在末尾同样生效：
         # 脚本自己带了 DOMContentLoaded 兜底，不依赖被插的位置有没有 body。
         patched = patched[:at] + snippet + patched[at:] if at >= 0 else patched + snippet
+
+    if REPORT_CUSTOM_CSS_MARKER not in patched:
+        css_snippet = _custom_css_snippet()
+        if css_snippet:
+            # 插在 </head> 前（插件默认样式之后，同优先级后者胜）；
+            # 没有 </head> 就退到 </body> 前（HTML5 允许 body 内 style），再退到末尾。
+            at = patched.lower().rfind("</head>")
+            if at < 0:
+                at = patched.lower().rfind("</body>")
+            patched = patched[:at] + css_snippet + patched[at:] if at >= 0 else patched + css_snippet
 
     if SESSION_FIXTURE_MARKER not in patched:
         # with_style=True：这页是第三方模板，没有 atpd-* 样式

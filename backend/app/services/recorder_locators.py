@@ -1,29 +1,15 @@
 """录制器定位器契约：`kind` + 参数 → (脚本调用片段, 落库定位器, 校验选择器, 展示名)。
 
-**为什么单独一个模块**：录制器在页面里选出来的候选定位器要同时满足三件事 ——
+录制器选出的候选定位器要同时满足：能被 `codegen_parser` 认出、落库的 (type, value) 就是执行时用的那对、
+展示名可读。`codegen_parser` 是反向映射（脚本文本 → 类型/值），本模块是正向映射的唯一出处；
+两边对齐靠 `tests/test_recorder_script.py` 的往返测试钉死。
 
-1. 生成进 pytest 脚本后能被 `codegen_parser` 认出来（否则就成了「录了但步骤里看不见」）；
-2. 落库的 `(locator_type, locator_value)` **就是**执行时用的那对值 ——
-   串一漂就是执行期恒不命中，而「脚本看着没问题」这种弱断言完全看不出来；
-3. 展示给用户的元素名要能读懂。
-
-`codegen_parser` 里那份是**反向**映射（脚本文本 → 类型/值），本模块是**正向**映射的唯一出处。
-两边是否对齐不靠人工比对，靠 `tests/test_recorder_script.py` 的往返测试钉死：
-`build()` → `render_script()` → `parse_codegen_script()` → 断言类型与值逐字相等。
-
-**为什么有两个串**（`selector` 与 `validation`）：这两处口径本来就不同，硬合成一个必然错一处 ——
-
-    role         落库 `button[name="登录"i]`（`ui_runner._build_locator` 会替它补 `role=` 前缀），
-                 校验要 `role=button[name="登录"i]`（`page.locator()` 直接吃）
-    placeholder  落库 `请输入`（裸文本），校验要 `internal:attr=[placeholder="请输入"i]`
-    text         落库 `总览`（裸文本），校验要 `text=总览`
-    css / xpath / testid / id / name  两者相同
-
-`selector` 由「零件 + 可落既有类型的单段形态」推出，规则与 `codegen_parser._Sel.to_locator()` 一致；
-`validation` 一律是整条链用 `" >> "` 拼起来的引擎串（出现链式下标时两者自然相同）。
-
-选择器串的字面量规则（`json.dumps(..., ensure_ascii=False)`）与 `codegen_parser._q` 必须一致：
-中文不能被转成 ``\\uXXXX``，否则匹配不到；这条同样由往返测试兜住。
+有两个串（`selector` 与 `validation`）因口径不同，例如：
+    role         落库 `button[name="登录"i]`（ui_runner 补 `role=` 前缀），校验要 `role=button[name="登录"i]`
+    placeholder  落库裸文本 `请输入`，校验要 `internal:attr=[placeholder="请输入"i]`
+    text         落库裸文本，校验要 `text=...`；css/xpath/testid/id/name 两者相同
+`selector` 规则同 `codegen_parser._Sel.to_locator()`；`validation` 是整条链用 ` >> ` 拼的引擎串。
+选择器字面量规则（`ensure_ascii=False`）须与 `codegen_parser._q` 一致（中文不能转 \\uXXXX），同由往返测试兜住。
 """
 from __future__ import annotations
 

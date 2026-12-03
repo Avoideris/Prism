@@ -69,7 +69,7 @@ RUN apt-get update \
 # 为什么必须有这一段：容器里跑的是**用户提供的代码**（前置脚本、导入的技能、UI 用例、
 # 压测脚本）。以 root 跑意味着任何一次脚本逃逸都直接是容器内 root，配上内核提权漏洞
 # 或误挂的 docker.sock 就能落到宿主 root。降权不能消除逃逸，但把"逃出去=拿到 root"
-# 变成"逃出去=拿到一个只能写自己那几个目录的普通用户"。
+# 变成"逃出去=拿到一个普通用户"；应用源码保持 root 所有，运行用户只写数据目录。
 #
 # uid/gid 写死 10001 而不是让系统随机分配：三个 bind mount（uploads、reports_output、
 # .secrets）的属主在**宿主**上，容器内的 uid 必须与宿主目录属主的数字一致才写得进去。
@@ -84,8 +84,6 @@ WORKDIR /app/backend
 
 COPY requirements.txt ./
 # 编译工具链只在这一层出现，装完立刻卸掉，不留在镜像里。
-# aiosqlite 是单独补的：requirements.txt 里漏了它（本机 venv 装了 0.20.0 所以一直没暴露），
-# 不补的话任何 sqlite+aiosqlite 的 DATABASE_URL 在容器里都会直接起不来。
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends build-essential unixodbc-dev; \
@@ -97,7 +95,6 @@ RUN set -eux; \
     if [ "$WITH_QUICKJS" = "true" ]; then echo 'quickjs==1.19.4' >> /tmp/req.txt; fi; \
     if [ "$WITH_DAMENG" = "true" ]; then echo 'dmPython==2.5.38' >> /tmp/req.txt; fi; \
     pip install --index-url "$PIP_INDEX_URL" -r /tmp/req.txt; \
-    pip install --index-url "$PIP_INDEX_URL" 'aiosqlite==0.20.0'; \
     apt-get purge -y --auto-remove build-essential unixodbc-dev; \
     rm -rf /var/lib/apt/lists/* /tmp/req.txt
 
@@ -131,10 +128,11 @@ RUN set -eux; \
         fonts-wqy-zenhei \
         fonts-wqy-microhei; \
     rm -rf /var/lib/apt/lists/*
-COPY --chown=appuser:appuser . .
+
+COPY . .
 
 # 入口脚本可能带着 Windows 的 CRLF 进镜像，sh 会报 "\r: not found"，这里就地剥掉。
-RUN sed -i 's/\r$//' docker-entrypoint.sh && chmod +x docker-entrypoint.sh
+RUN sed -i 's/\r$//' docker-entrypoint.sh && chmod +x docker-entrypoint.sh && chmod -R go-w .
 
 # 运行期要写的目录先建好并交给 appuser。这一步必须在切 USER **之前**：
 # 切完就没有 chown 的权限了。空目录也要建 —— bind mount 挂上来时 docker 会用
@@ -145,7 +143,7 @@ RUN sed -i 's/\r$//' docker-entrypoint.sh && chmod +x docker-entrypoint.sh
 RUN set -eux; \
     mkdir -p uploads reports_output/allure reports_output/html reports_output/perf \
              runtime logs .secrets; \
-    chown -R appuser:appuser /app/backend
+    chown -R appuser:appuser uploads reports_output runtime logs .secrets
 
 # 到此为止都需要 root（apt / pip / playwright install / chown）。之后一律降权。
 USER appuser
@@ -154,6 +152,6 @@ EXPOSE 3088
 
 # /health 是后端自带的裸端点（不在 /api/v1 前缀下），返回 {"status":"ok"}
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
-    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:3088/health', timeout=4).status==200 else 1)"
+    CMD python -c "import os,urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:'+(os.getenv('PORT') or '3088')+'/health', timeout=4).status==200 else 1)"
 
 ENTRYPOINT ["./docker-entrypoint.sh"]

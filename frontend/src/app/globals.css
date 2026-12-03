@@ -7,51 +7,51 @@
    原则：简白页面底 + 玻璃面浮起，靠光影分层（顶光 + 浮起阴影）；
    圆角刻度放大（面 ≥16px / 控件 10px），气质克制通透。
    注：:root 这里是编译期兜底，真正首屏配色由 layout.tsx 内联脚本
-   按 DEFAULT_SCHEME（frost）+ localStorage 注入，避免闪色。
-   既有 5 套配色与 AntD 平面风仍可选（配色正交，见 themes.ts）。
+   按 DEFAULT_SCHEME（daidai）+ localStorage 注入，避免闪色。
+   既有配色仍可选（配色正交，见 themes.ts）。
    ============================================================ */
 @layer base {
   :root {
-    /* —— 背景层 —— AntD Pro：#f5f5f5 页面底，纯白卡片浮起 —— */
-    --background: 0 0% 96%;              /* 页面底:#f5f5f5 */
-    --foreground: 0 0% 0%;               /* 主文字:rgba(0,0,0,0.88) ≈ #1f1f1f 经透明度表达 */
+    /* —— Daidai 暖米色页面底，白色卡片 —— */
+    --background: 43.1 100.0% 93.7%;
+    --foreground: 240.0 3.3% 11.8%;
 
-    --card: 0 0% 100%;                   /* 内容面:纯白 */
-    --card-foreground: 0 0% 15%;
+    --card: 0.0 0.0% 100.0%;
+    --card-foreground: 240.0 3.3% 11.8%;
 
-    --popover: 0 0% 100%;                /* 浮层:纯白 */
-    --popover-foreground: 0 0% 15%;
+    --popover: 0.0 0.0% 100.0%;
+    --popover-foreground: 240.0 3.3% 11.8%;
 
     /* —— 浮层级(命名):供 Topbar 下沉面 —— */
-    --elevated: 0 0% 100%;
-    --elevated-foreground: 0 0% 15%;
+    --elevated: 0.0 0.0% 100.0%;
+    --elevated-foreground: 240.0 3.3% 11.8%;
 
-    /* —— 次级层 —— AntD 浅灰填充,作 hover 面 / Stat 区 —— */
-    --muted: 0 0% 96%;
-    --muted-foreground: 0 0% 42%;        /* 次级文字:UI-12 需 ≥4.5:1（45% 在 #f5f5f5 上仅 4.35） */
-    --faint-foreground: 0 0% 65%;        /* rgba(0,0,0,0.25) 辅助 */
+    /* —— 暖米色次级填充，用于 hover 与统计区 —— */
+    --muted: 43.3 100.0% 89.4%;
+    --muted-foreground: 240.0 4.8% 28.4%;
+    --faint-foreground: 240.0 4.6% 38.2%;
 
-    /* —— 强调主色:拂晓蓝 #1677ff,承担按钮/选中/主操作 —— */
-    --primary: 217 100% 54%;
-    --primary-foreground: 0 0% 100%;
+    /* —— 主操作蓝：按钮与选中态 —— */
+    --primary: 215.1 80.0% 51.0%;
+    --primary-foreground: 0.0 0.0% 100.0%;
 
     /* —— 生命色:运行中 / live 计数,沿用琥珀橙 —— */
-    --vermilion: 25 95% 53%;
-    --vermilion-foreground: 0 0% 100%;
+    --vermilion: 28.7 100.0% 56.1%;
+    --vermilion-foreground: 240.0 3.3% 11.8%;
 
-    /* —— accent:链接 / 参数化 tag,同拂晓蓝略浅 —— */
-    --accent: 213 94% 60%;
-    --accent-foreground: 0 0% 100%;
+    /* —— 暖色 accent：选中态与轻量提示 —— */
+    --accent: 43.3 100.0% 89.4%;
+    --accent-foreground: 240.0 3.3% 11.8%;
 
-    --destructive: 358 69% 55%;          /* AntD 红 #f5222d→#ff4d4f */
-    --destructive-foreground: 0 0% 100%;
+    --destructive: 357.9 59.3% 53.7%;
+    --destructive-foreground: 0.0 0.0% 100.0%;
 
-    --success: 100 78% 36%;              /* AntD 绿 #52c41a 系 */
-    --warning: 36 100% 50%;              /* AntD 金 #faad14 系 */
+    --success: 147.1 72.9% 30.4%;
+    --warning: 35.8 94.2% 33.5%;
 
-    --border: 220 13% 91%;               /* AntD 发丝 #f0f0f0 */
-    --input: 220 13% 88%;                /* 输入框边 #d9d9d9 */
-    --ring: 217 100% 54%;                /* 聚焦环:拂晓蓝 */
+    --border: 240.0 3.3% 11.8%;
+    --input: 240.0 4.6% 38.2%;
+    --ring: 215.2 100.0% 55.9%;
 
     /* ——————————————————————————————————————————————
        圆角刻度 —— Art Design Pro 风：面（卡片/表格）更方成型（8px），控件保持 10px。
@@ -59,10 +59,10 @@
        由原 16px 降到 8px，卡片更「成型」、信息更密；浮层保留 16px 质感。
        —————————————————————————————————————————————— */
     --radius-xs: 0.375rem;   /*  6px — Badge / Tag / 状态点   */
-    --radius-sm: 0.625rem;  /* 10px — Button / Input / Select */
+    --radius-sm: 0.5rem;  /* 10px — Button / Input / Select */
     --radius-md: 0.5rem;    /*  8px — Card / Table 外框       */
     --radius-lg: 0.5rem;    /*  8px — Panel                    */
-    --radius-xl: 1rem;      /* 16px — Modal / Drawer / Sheet   */
+    --radius-xl: 0.75rem;      /* 16px — Modal / Drawer / Sheet   */
     --radius: var(--radius-md);  /* 兼容别名 */
 
     /* ——————————————————————————————————————————————
@@ -77,42 +77,42 @@
   }
 
   .dark {
-    /* —— 背景层 —— AntD 暗色:#141414 底 / #1f1f1f 卡 / #2a2a2a 浮层 —— */
-    --background: 0 0% 8%;               /* #141414 */
-    --foreground: 0 0% 92%;              /* rgba(255,255,255,0.88) */
+    /* —— Daidai 暗色底、卡片与浮层 —— */
+    --background: 240.0 6.1% 9.6%;
+    --foreground: 46.7 31.0% 94.3%;
 
-    --card: 0 0% 12%;                    /* #1f1f1f */
-    --card-foreground: 0 0% 92%;
+    --card: 240.0 5.6% 14.1%;
+    --card-foreground: 46.7 31.0% 94.3%;
 
-    --popover: 0 0% 16%;                 /* #2a2a2a 浮层最亮 */
-    --popover-foreground: 0 0% 92%;
+    --popover: 240.0 6.2% 15.9%;
+    --popover-foreground: 46.7 31.0% 94.3%;
 
-    --elevated: 0 0% 16%;
-    --elevated-foreground: 0 0% 92%;
+    --elevated: 240.0 6.2% 15.9%;
+    --elevated-foreground: 46.7 31.0% 94.3%;
 
-    --muted: 0 0% 16%;
-    --muted-foreground: 0 0% 62%;
-    --faint-foreground: 0 0% 48%;
+    --muted: 240.0 6.4% 21.4%;
+    --muted-foreground: 46.2 10.7% 76.3%;
+    --faint-foreground: 46.2 7.0% 63.7%;
 
     /* —— 主色:暗色下拂晓蓝略提亮保可读 —— */
-    --primary: 213 94% 60%;
-    --primary-foreground: 0 0% 8%;
+    --primary: 213.7 100.0% 65.1%;
+    --primary-foreground: 240.0 5.6% 7.1%;
 
-    --vermilion: 28 92% 58%;
-    --vermilion-foreground: 0 0% 8%;
+    --vermilion: 28.5 100.0% 64.5%;
+    --vermilion-foreground: 240.0 5.6% 7.1%;
 
-    --accent: 213 92% 64%;
-    --accent-foreground: 0 0% 8%;
+    --accent: 240.0 6.4% 21.4%;
+    --accent-foreground: 46.7 31.0% 94.3%;
 
-    --destructive: 358 68% 60%;
-    --destructive-foreground: 0 0% 8%;
+    --destructive: 358.1 100.0% 71.0%;
+    --destructive-foreground: 240.0 5.6% 7.1%;
 
-    --success: 100 68% 48%;
-    --warning: 36 96% 56%;
+    --success: 145.1 59.4% 52.9%;
+    --warning: 45.0 100.0% 62.0%;
 
-    --border: 0 0% 20%;                  /* 暗色发丝 #303030 */
-    --input: 0 0% 26%;
-    --ring: 213 94% 60%;
+    --border: 45.0 25.8% 87.8%;
+    --input: 46.2 10.7% 76.3%;
+    --ring: 213.7 100.0% 65.1%;
 
     /* —— 暗色阴影:Art Design Pro 成型风,暗底下加深一档可辨度;顶光极弱 —— */
     --lift-top: inset 0 1px 0 rgba(255, 255, 255, 0.05);
@@ -722,4 +722,417 @@ html[data-reduce-transparency="1"][data-material="glass"] main {
 .dark .nav-item-active {
   color: hsl(var(--shell-primary));
   color: color-mix(in srgb, hsl(var(--shell-primary)) 72%, white);
+}
+
+/* 选中态左侧渐变竖条（蓝→橙，对齐呆呆面板 .nav-indicator）：
+   所有主题共用，颜色走 --shell-primary 与 --accent。 */
+.nav-item-active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  height: 60%;
+  width: 3px;
+  border-radius: 3px;
+  background: linear-gradient(180deg, hsl(var(--shell-primary)), hsl(var(--vermilion)));
+}
+
+/* 侧栏浮岛（≥1200px 完整侧栏）：四周留白 + 圆角 + 全边框的几何写在
+   Sidebar.tsx 的 className（响应式），这里补柔和阴影，颜色走 --foreground。 */
+@media (min-width: 1200px) {
+  [data-ui-frame="sidebar"] {
+    box-shadow: 0 16px 40px -12px hsl(var(--foreground) / 0.22);
+  }
+}
+
+/* 顶栏胶囊：圆角/边框/背景的几何写在 Topbar.tsx 的 className，这里补柔和阴影 */
+[data-ui-frame="topbar-chip"] {
+  box-shadow: 0 4px 16px -8px hsl(var(--foreground) / 0.18);
+}
+
+/* ==================== 知识库 Markdown 编辑器（TipTap/ProseMirror） ====================
+ * 块编辑的最小可读排版：标题层级、列表、表格描边、代码块、引用、任务列表。
+ * 只给编辑器作用域（.kb-prose），不影响全局。 */
+.kb-prose :where(h1) { font-size: 1.6rem; font-weight: 600; margin: 0.8em 0 0.4em; line-height: 1.3; }
+.kb-prose :where(h2) { font-size: 1.35rem; font-weight: 600; margin: 0.7em 0 0.35em; line-height: 1.3; }
+.kb-prose :where(h3) { font-size: 1.15rem; font-weight: 600; margin: 0.6em 0 0.3em; }
+.kb-prose :where(h4, h5, h6) { font-weight: 600; margin: 0.5em 0 0.25em; }
+.kb-prose :where(p) { margin: 0.4em 0; line-height: 1.7; }
+.kb-prose :where(ul) { list-style: disc; padding-left: 1.5em; margin: 0.4em 0; }
+.kb-prose :where(ol) { list-style: decimal; padding-left: 1.6em; margin: 0.4em 0; }
+.kb-prose :where(li) { margin: 0.15em 0; }
+.kb-prose :where(blockquote) {
+  border-left: 3px solid hsl(var(--border));
+  padding-left: 0.9em; margin: 0.5em 0; color: hsl(var(--muted-foreground));
+}
+.kb-prose :where(code):not(pre code) {
+  background: hsl(var(--muted)); border-radius: 4px; padding: 0.1em 0.35em;
+  font-size: 0.9em; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.kb-prose :where(pre) {
+  background: hsl(var(--muted)); border-radius: 6px; padding: 0.8em 1em; margin: 0.6em 0;
+  overflow-x: auto; font-size: 0.88em; line-height: 1.6;
+}
+.kb-prose :where(pre code) { background: none; padding: 0; }
+.kb-prose :where(a) { color: hsl(var(--primary)); text-decoration: underline; }
+.kb-prose :where(hr) { border: 0; border-top: 1px solid hsl(var(--border)); margin: 1em 0; }
+.kb-prose :where(img) { max-width: 100%; border-radius: 6px; }
+.kb-prose :where(table) {
+  border-collapse: collapse; width: 100%; margin: 0.6em 0; font-size: 0.92em;
+}
+.kb-prose :where(th, td) {
+  border: 1px solid hsl(var(--border)); padding: 0.4em 0.6em; text-align: left;
+  vertical-align: top; min-width: 3em;
+}
+.kb-prose :where(th) { background: hsl(var(--muted)); font-weight: 600; }
+.kb-prose :where(.selectedCell):after {
+  content: ""; position: absolute; inset: 0; background: hsl(var(--primary) / 0.12);
+  pointer-events: none;
+}
+.kb-prose :where(td, th) { position: relative; }
+/* 任务列表：复选框与文案对齐 */
+.kb-prose :where(ul[data-type="taskList"]) { list-style: none; padding-left: 0.2em; }
+.kb-prose :where(ul[data-type="taskList"] li) { display: flex; align-items: flex-start; gap: 0.5em; }
+.kb-prose :where(ul[data-type="taskList"] li > label) { margin-top: 0.25em; }
+.kb-prose :where(ul[data-type="taskList"] li > div) { flex: 1; }
+/* Placeholder（空文档引导） */
+.kb-prose :where(p.is-editor-empty:first-child::before) {
+  content: attr(data-placeholder); color: hsl(var(--muted-foreground));
+  float: left; height: 0; pointer-events: none;
+}
+
+/* Prism workspace: restrained blue-gray canvas, violet active state, matte content faces. */
+html[data-color-scheme="prism"] [data-shell-deep] {
+  --shell-bg: 220 39.4% 11.2%;
+  --shell-bg-2: 218 34.9% 15.5%;
+  --shell-fg: 216 43.8% 94.7%;
+  --shell-muted: 215 29.6% 78.2%;
+  --shell-faint: 216 27.6% 72.5%;
+  --shell-line: 215 26.7% 28.8%;
+  --shell-hover: 215 33.3% 19.0%;
+}
+html[data-color-scheme="prism"]:not(.dark) [data-shell-deep] {
+  --shell-bg: 216 42.9% 96.1%;
+  --shell-bg-2: 215 29% 87.7%;
+  --shell-fg: 216 38.3% 14.7%;
+  --shell-muted: 216 25% 30.6%;
+  --shell-faint: 216 20% 43.9%;
+  --shell-line: 215 29% 87.7%;
+  --shell-hover: 215 33.3% 94.3%;
+}
+html[data-color-scheme="prism"] .nav-item,
+html[data-color-scheme="prism"] .nav-item-active {
+  border-radius: 10px;
+  background-color: hsl(260 100% 95.3%);
+  box-shadow: inset 0 0 0 1px hsl(var(--shell-primary) / 0.45);
+  color: hsl(var(--accent-foreground));
+  font-weight: 600;
+}
+html[data-color-scheme="prism"].dark .nav-item-active {
+  background-color: hsl(257.3 37.2% 23.7%);
+  color: hsl(var(--accent-foreground));
+}
+
+/* Prism keeps ordinary content matte even if a legacy glass preference is retained. */
+html[data-color-scheme="prism"][data-material="glass"] [data-surface="shell"]:not([data-shell-deep]),
+html[data-color-scheme="prism"][data-material="glass"] [data-surface="panel"],
+html[data-color-scheme="prism"][data-material="glass"] [data-surface="data"] {
+  background-color: hsl(var(--card));
+  border-color: hsl(var(--border));
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+html[data-color-scheme="prism"][data-material="glass"] [data-surface="panel"][data-lift]:hover {
+  background-color: hsl(var(--card));
+  box-shadow: none;
+}
+html[data-color-scheme="prism"][data-material="glass"] main {
+  background-color: hsl(var(--background));
+  background-image: none;
+}
+html[data-color-scheme="prism"][data-material="glass"] [data-app-shell]::before {
+  display: none;
+}
+html[data-color-scheme="prism"][data-material="glass"] [data-shell-deep] {
+  background-color: hsl(var(--card) / 0.90);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+html[data-color-scheme="prism"].dark[data-material="glass"] [data-shell-deep] {
+  background-color: hsl(var(--card) / 0.88);
+}
+
+/* Prism geometry and elevations are intentionally denser and quieter. */
+html[data-color-scheme="prism"] [data-surface="shell"] {
+  box-shadow: none;
+}
+html[data-color-scheme="prism"] [data-surface="panel"],
+html[data-color-scheme="prism"] [data-surface="data"] {
+  border-radius: 10px;
+  box-shadow: none;
+}
+html[data-color-scheme="prism"] [data-surface="overlay"] {
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(23, 35, 56, 0.12);
+}
+html[data-color-scheme="prism"] button:not([role="switch"]),
+html[data-color-scheme="prism"] input:not([type="checkbox"]):not([type="radio"]),
+html[data-color-scheme="prism"] select,
+html[data-color-scheme="prism"] textarea,
+html[data-color-scheme="prism"] [role="combobox"] {
+  border-radius: 8px;
+}
+html[data-color-scheme="prism"] .glass-inner {
+  background-color: hsl(var(--muted));
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+html[data-color-scheme="prism"].dark [data-surface="overlay"] {
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+}
+html[data-color-scheme="prism"][data-material="glass"] [data-surface="overlay"] {
+  background-color: hsl(var(--elevated) / 0.94);
+  border-color: hsl(var(--border));
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+}
+html[data-color-scheme="prism"].dark[data-material="glass"] [data-surface="overlay"] {
+  background-color: hsl(var(--elevated) / 0.92);
+}
+
+/* Daidai visual language: warm canvas, ink outlines, offset hard shadows; Prism routes and data stay unchanged. */
+html[data-color-scheme="daidai"] {
+  --radius-xs: 12px;
+  --radius-sm: 12px;
+  --radius-md: 18px;
+  --radius-lg: 18px;
+  --radius-xl: 18px;
+  --radius: 18px;
+  --dd-blob-1: 210.0 100.0% 88.0%;
+  --dd-blob-2: 260.0 100.0% 91.0%;
+  --dd-blob-3: 200.0 80.0% 90.0%;
+  --dd-blob-4: 250.0 80.0% 93.0%;
+  --dd-blob-opacity: 0.4;
+}
+html[data-color-scheme="daidai"] [data-ui-frame="sidebar"] {
+  --shell-bg: var(--background);
+  --shell-bg-2: var(--muted);
+  --shell-fg: var(--foreground);
+  --shell-muted: var(--muted-foreground);
+  --shell-faint: var(--faint-foreground);
+  --shell-line: var(--border);
+  --shell-hover: var(--accent);
+  background-color: hsl(var(--shell-bg));
+  border-right: 1px solid hsl(var(--border));
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+html[data-color-scheme="daidai"] [data-ui-frame="topbar"] {
+  /* 顶栏已透明化（胶囊自带边框），不再画底部横线 */
+  border-bottom: none;
+}
+/* 呆呆浮岛侧栏（≥1200px）：墨线 1.5px + 硬阴影 4px4px0，覆盖上面的柔和阴影 */
+@media (min-width: 1200px) {
+  html[data-color-scheme="daidai"] [data-ui-frame="sidebar"] {
+    border: 1px solid hsl(var(--border));
+    border-radius: var(--radius-md);
+    box-shadow: none;
+  }
+  html[data-color-scheme="daidai"].dark [data-ui-frame="sidebar"] {
+    box-shadow: none;
+  }
+}
+/* 呆呆顶栏胶囊：墨线 1.5px + 硬阴影 4px4px0 */
+html[data-color-scheme="daidai"] [data-ui-frame="topbar-chip"] {
+  border-width: 1px;
+  border-color: hsl(var(--border));
+  box-shadow: none;
+}
+html[data-color-scheme="daidai"].dark [data-ui-frame="topbar-chip"] {
+  box-shadow: none;
+}
+html[data-color-scheme="daidai"] [data-ui-frame="app-shell"] main {
+  background-color: transparent;
+  background-image: none;
+}
+html[data-color-scheme="daidai"] [data-surface="panel"],
+html[data-color-scheme="daidai"] [data-surface="data"] {
+  background-color: hsl(var(--card));
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--radius-md);
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  transition: box-shadow 160ms ease, border-color 160ms ease;
+}
+html[data-color-scheme="daidai"] [data-surface="panel"][data-lift]:hover {
+  box-shadow: none;
+}
+html[data-color-scheme="daidai"] [data-surface="data"] th,
+html[data-color-scheme="daidai"] [data-surface="data"] td {
+  padding-top: 0.5rem;
+  padding-bottom: 0.5rem;
+}
+html[data-color-scheme="daidai"] [data-surface="overlay"] {
+  background-color: hsl(var(--popover));
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--radius-md);
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+html[data-color-scheme="daidai"] [data-ui-control],
+html[data-color-scheme="daidai"] [data-ui-frame="topbar"] button:not([role="switch"]) {
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--radius-sm);
+}
+
+/* 内容区控件贴纸化：按钮大硬阴影（hover 加深），字段/分段/徽章小硬阴影 */
+html[data-color-scheme="daidai"] [data-ui-control="button"] {
+  box-shadow: none;
+}
+html[data-color-scheme="daidai"] [data-ui-control="button"]:hover:not(:disabled) {
+  box-shadow: none;
+}
+html[data-color-scheme="daidai"] [data-ui-control="field"],
+html[data-color-scheme="daidai"] [data-ui-control="segmented"],
+html[data-color-scheme="daidai"] [data-ui-control="badge"] {
+  box-shadow: none;
+}
+html[data-color-scheme="daidai"].dark [data-ui-control="button"] {
+  box-shadow: none;
+}
+html[data-color-scheme="daidai"].dark [data-ui-control="button"]:hover:not(:disabled) {
+  box-shadow: none;
+}
+html[data-color-scheme="daidai"].dark [data-ui-control="field"],
+html[data-color-scheme="daidai"].dark [data-ui-control="segmented"],
+html[data-color-scheme="daidai"].dark [data-ui-control="badge"] {
+  box-shadow: none;
+}
+html[data-color-scheme="daidai"] [data-nav-item],
+html[data-color-scheme="daidai"] [data-nav-item-active] {
+  border-radius: var(--radius-sm);
+}
+html[data-color-scheme="daidai"] [data-nav-item-active] {
+  position: relative;
+  background-color: hsl(var(--primary) / 0.1);
+  color: color-mix(in srgb, hsl(var(--primary)) 55%, hsl(var(--foreground)));
+  font-weight: 600;
+}
+
+html[data-color-scheme="daidai"] [data-nav-item]:hover:not([data-nav-item-active]) {
+  background-color: hsl(var(--accent));
+  color: hsl(var(--foreground));
+}
+html[data-color-scheme="daidai"].dark [data-surface="panel"],
+html[data-color-scheme="daidai"].dark [data-surface="data"] {
+  box-shadow: none;
+}
+html[data-color-scheme="daidai"].dark [data-surface="overlay"] {
+  box-shadow: none;
+}
+html[data-color-scheme="daidai"].dark [data-surface="panel"][data-lift]:hover {
+  box-shadow: none;
+}
+
+
+@media (max-width: 767px) {
+  html[data-color-scheme="daidai"] {
+    --radius-xs: 14px;
+    --radius-sm: 14px;
+    --radius-md: 20px;
+    --radius-lg: 20px;
+    --radius-xl: 20px;
+    --radius: 20px;
+  }
+}
+
+html[data-color-scheme="daidai"].dark {
+  --dd-blob-1: 46.1 100% 64.5%;
+  --dd-blob-2: 217.2 91.2% 59.8%;
+  --dd-blob-3: 28.7 100% 56.1%;
+  --dd-blob-4: 48.0 100% 76.7%;
+  --dd-blob-opacity: 0.14;
+}
+
+html[data-color-scheme="daidai"] body {
+  isolation: isolate;
+}
+
+html[data-color-scheme="daidai"] body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    radial-gradient(circle closest-side, hsl(var(--dd-blob-1)) 0%, hsl(var(--dd-blob-1)) 50%, 80%, transparent 100%),
+    radial-gradient(circle closest-side, hsl(var(--dd-blob-2)) 0%, hsl(var(--dd-blob-2)) 50%, 80%, transparent 100%),
+    radial-gradient(circle closest-side, hsl(var(--dd-blob-3)) 0%, hsl(var(--dd-blob-3)) 50%, 80%, transparent 100%),
+    radial-gradient(circle closest-side, hsl(var(--dd-blob-4)) 0%, hsl(var(--dd-blob-4)) 50%, 80%, transparent 100%);
+  background-size: 68vmax 68vmax, 68vmax 68vmax, 68vmax 68vmax, 50vmax 50vmax;
+  background-position: -18vmax -28vmax, calc(100% + 26vmax) -14vmax, 12vmax calc(100% + 36vmax), calc(100% + 13vmax) calc(100% + 31vmax);
+  background-repeat: no-repeat;
+  opacity: var(--dd-blob-opacity);
+}
+
+html[data-color-scheme="daidai"] [data-landing],
+html[data-color-scheme="daidai"] [data-landing] section {
+  background-color: transparent;
+}
+
+/* —— 主题工坊：背景效果 + 圆角覆盖 —— */
+html[data-bg-effect] body {
+  isolation: isolate;
+}
+html[data-bg-effect] [data-ui-frame="app-shell"],
+html[data-bg-effect] [data-ui-frame="app-shell"] main {
+  background-color: transparent;
+  background-image: none;
+}
+html[data-bg-effect] body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+}
+html[data-bg-effect="plain"] body::before {
+  display: none;
+}
+html[data-bg-effect="grid"] body::before {
+  background-image: linear-gradient(hsl(var(--foreground) / 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, hsl(var(--foreground) / 0.05) 1px, transparent 1px);
+  background-size: 24px 24px;
+  background-position: 0 0;
+  background-repeat: repeat;
+  opacity: 1;
+}
+html[data-bg-effect="aurora"] body::before {
+  background-image: radial-gradient(ellipse 55% 45% at 8% 12%, hsl(215 100% 60% / 0.30), transparent 60%),
+    radial-gradient(ellipse 50% 50% at 88% 6%, hsl(280 100% 68% / 0.26), transparent 60%),
+    radial-gradient(ellipse 60% 45% at 50% 96%, hsl(160 90% 46% / 0.24), transparent 60%);
+  background-size: 100% 100%;
+  background-position: 0 0;
+  background-repeat: no-repeat;
+  opacity: 1;
+}
+/* ThemeStudio drawer: fixed daidai-style shell independent of active scheme (theme workshop). */
+html [data-surface="overlay"][data-theme-studio] {
+  background-color: hsl(var(--popover));
+  border: 1.5px solid hsl(var(--border));
+  border-radius: 18px;
+  box-shadow: 0 16px 40px -12px hsl(var(--foreground) / 0.22);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+@media (max-width: 767px) {
+  html [data-surface="overlay"][data-theme-studio] {
+    border-radius: 0;
+    border: none;
+    box-shadow: none;
+  }
 }

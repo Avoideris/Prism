@@ -1,0 +1,1 @@
+"""Vendored mysqltest parser from sjyango/rosetta (MIT; see LICENSE)."""

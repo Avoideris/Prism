@@ -58,9 +58,8 @@ class ApiOut(BaseModel):
 
 
 # ==================== 接口夹具 ApiFixture ====================
-# 与本文件其它 schema 的一处刻意差异：`suite_ids` 用 `list[int]` 而不是 JSON 字符串。
-# headers/body/assertions 那些是**用户任意 JSON**，pydantic 帮不上忙才存原文；
-# suite_ids 是纯 int 数组，能在边界上校验就别留到计划期在线程池里炸。
+# 与本文件其它 schema 的差异：suite_ids 用 list[int] 而非 JSON 字符串。
+# headers/body 那些是用户任意 JSON 才存原文；suite_ids 是纯 int 数组，能在边界校验就别留到计划期炸。
 class ApiFixtureCreate(BaseModel):
     project_id: int
     name: str
@@ -121,8 +120,7 @@ class ApiFixtureOut(BaseModel):
     enabled: int
     created_at: datetime | None = None
 
-    # 库里存的是 JSON 文本，出参给前端 int 数组。脏值（历史手工改库、非数组 JSON）
-    # 一律降级成 None 而不是抛 500——读列表不该因为一行坏数据整页打不开。
+    # 库里存 JSON 文本，出参给 int 数组。脏值降级成 None 而非抛 500（读列表不该因一行坏数据整页打不开）。
     @field_validator("suite_ids", mode="before")
     @classmethod
     def _parse_suite_ids(cls, v):
@@ -146,6 +144,7 @@ class ApiFixtureOut(BaseModel):
 # 提取器（extractors）**不在用例 schema 里**：只在接口资产上维护（§5.35 单源）。
 class CaseCreate(BaseModel):
     project_id: int
+    folder_id: int | None = None
     name: str
     case_type: str = "api"
     method: str | None = None
@@ -171,6 +170,7 @@ class CaseCreate(BaseModel):
 
 
 class CaseUpdate(BaseModel):
+    folder_id: int | None = None
     name: str | None = None
     case_type: str | None = None
     method: str | None = None
@@ -197,6 +197,7 @@ class CaseUpdate(BaseModel):
 class CaseOut(BaseModel):
     id: int
     project_id: int
+    folder_id: int | None = None
     name: str
     case_type: str
     method: str | None
@@ -207,6 +208,8 @@ class CaseOut(BaseModel):
     ui_steps: str | None
     script_source: str | None = None
     api_steps: str | None = None
+    source: str = "manual"
+    source_ref: str | None = None
     pre_language: str
     pre_script: str | None
     pre_ref_case_id: int | None

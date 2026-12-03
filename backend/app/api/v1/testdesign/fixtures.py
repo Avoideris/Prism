@@ -11,7 +11,7 @@ from app.models.project import DBConnection
 from app.models.testdesign import Api, ApiFixture, Suite
 from app.schemas.testdesign import ApiFixtureCreate, ApiFixtureOut, ApiFixtureUpdate
 router = APIRouter()
-# ==================== 接口夹具 ApiFixture（§5.39） ====================
+# ==================== 接口夹具 ApiFixture ====================
 # conftest 式共享前后置：装载后对范围内所有用例隐式生效，按作用域只跑一次并自动倒序收尾。
 # 执行侧见 services/exec_engine.py::load_fixtures + runner/fixtures.py。
 FIXTURE_SCOPES = ("session", "case")
@@ -135,8 +135,7 @@ async def update_api_fixture(
     if not obj:
         raise NotFoundError("接口夹具不存在")
     payload = data.model_dump(exclude_unset=True)
-    # 校验要对「改完之后的整体形态」做：只改 teardown_kind=sql 而不带库连接时，
-    # 光看 payload 是看不出缺不缺的，得把库里现有值合进来一起判。
+    # 校验对「改完后的整体形态」做：只改 teardown_kind=sql 不带库连接时，得把库里现有值合进来一起判
     merged = {
         "scope": obj.scope,
         "setup_kind": obj.setup_kind,

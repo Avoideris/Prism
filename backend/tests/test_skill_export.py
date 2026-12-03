@@ -215,6 +215,20 @@ def test_pdf_table_with_br_builds():
 # --------------------------------------------------------------------------
 
 
+def test_xmind_preserves_column_indexes_when_cells_are_empty():
+    md = "| A | B | C |\n|---|---|---|\n| x |  | z |"
+    z = zipfile.ZipFile(io.BytesIO(to_xmind(md)))
+    content = json.loads(z.read("content.json").decode("utf-8"))
+    serialized = json.dumps(content, ensure_ascii=False)
+    assert '"title": "x"' in serialized
+    assert '"title": "C: z"' in serialized
+    assert "B: z" not in serialized
+
+    xml = z.read("content.xml").decode("utf-8")
+    assert "C: z" in xml
+    assert "B: z" not in xml
+
+
 def test_xmind_node_titles_keep_newlines():
     """XMind 两种格式都原生承载 `\\n`：JSON 走 json.dumps 转义，XML 里换行是合法文本。"""
     z = zipfile.ZipFile(io.BytesIO(to_xmind(BR_MD, "技能")))

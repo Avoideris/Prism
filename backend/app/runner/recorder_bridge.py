@@ -1,18 +1,9 @@
-"""服务器端录制 bridge：一个**独立进程**里的 headless chromium（CDP 出画面 + 转发输入 + 采集动作）。
+"""服务器端录制 bridge：一个独立进程里的 headless chromium（CDP 出画面 + 转发输入 + 采集动作）。
 
-## 为什么必须是独立进程（不是后端起个 task）
+必须是独立进程：Windows 上 uvicorn --reload 把全局事件循环策略换成 Selector，Playwright node 驱动起不来
+（异常 str() 为空串、无线索）。独立进程可显式换回 Proactor（见 main），且崩了不带走后端。
 
-Windows 上 `uvicorn --reload` 会把全局事件循环策略换成 `WindowsSelectorEventLoopPolicy`，
-而 Playwright 的 node 驱动在 Selector 循环上根本起不来 —— 而且抛出来的异常 `str()` 是空串，
-现场只剩一句「起不来」没有任何线索。进程内 async playwright 因此不可用。
-独立进程可以在自己进程里把策略显式换回 Proactor（见 `main`），与后端怎么起服务无关。
-附带两个好处：录制把浏览器跑崩了不带走后端；`docker` 里也是同一个进程模型。
-
-## 协议（stdin/stdout，一行一个 JSON）
-
-stdout 只走协议，stderr 交给调用方落日志 —— **绝不用 `print()`**：
-Windows 控制台编码会把中文选择器写坏，中文选择器在这个平台是常见情形。
-
+协议（stdin/stdout，一行一个 JSON）。stdout 只走协议，stderr 落日志 —— 绝不用 print()（Windows 控制台编码会把中文选择器写坏）。
 出（bridge → 后端）::
 
     {"t":"ready","viewport":{"width":..,"height":..},"url":..,"capture":"1"}
@@ -29,16 +20,13 @@ Windows 控制台编码会把中文选择器写坏，中文选择器在这个平
     {"t":"idle","on":true}
     {"t":"stop"}
 
-## 几个必须守住的事实
-
-- **每帧必须回 `Page.screencastFrameAck`**：不回，chromium 就不再发下一帧，画面会「卡住」。
-- 画面只发最新一帧：发不出去就丢旧的（`emitting` 标志），积压帧只会让画面越来越滞后。
-- 定位器**用 Playwright 引擎校验唯一性**（`page.locator(串).count() == 1`），而不是页面里的
-  `querySelectorAll`：`role=` / `internal:` 这些引擎只有 Playwright 有，而校验用的正是落库后
-  执行时那同一串（`recorder_locators.LocatorSpec.validation`）。
-- 动作只上报「做了什么 + 定位器候选」，**不在这里生成 python 文本**：脚本由后端纯函数生成，
-  bridge 崩了也能从已收到的动作出脚本。
-- `stop` 要先把页面里还没落定的最后一次输入 flush 出来再关浏览器，否则最后打的字会丢。
+几个必须守住的事实：
+- 每帧必须回 Page.screencastFrameAck，不回 chromium 就不发下一帧、画面卡住。
+- 画面只发最新一帧，发不出去就丢旧的（emitting 标志）。
+- 定位器用 Playwright 引擎校验唯一性（count()==1），而非 querySelectorAll（role=/internal: 只有 Playwright 有），
+  校验用的正是落库执行时那同一串（recorder_locators.LocatorSpec.validation）。
+- 动作只上报「做了什么 + 定位器候选」，不在这里生成 python 文本（bridge 崩了也能从动作出脚本）。
+- stop 要先 flush 最后一次输入再关浏览器，否则最后打的字会丢。
 """
 from __future__ import annotations
 
@@ -57,6 +45,10 @@ from app.services.recorder_locators import LocatorError, build
 _PAGE_ACTIONS = frozenset(
     {"click", "dblclick", "fill", "press", "select_option", "set_checked"}
 )
+
+# 不走定位器校验的页面动作：`scroll` 不带元素时是整页滚轮，没有「哪个元素」要校验，
+# 直接按 value（"dx,dy"）落定；带元素的滚动则由带候选的普通路径处理。
+_NO_LOCATOR_ACTIONS = frozenset({"scroll"})
 
 _MOD_BITS = {"alt": 1, "ctrl": 2, "meta": 4, "shift": 8}
 _BUTTONS = frozenset({"left", "middle", "right"})
@@ -187,6 +179,9 @@ class _Session:
         """切到这张页面：重建 CDP 会话并挂上帧回调与导航上报。"""
         self.page = page
         page.on("framenavigated", lambda frame: self._on_navigated(page, frame))
+        # 网络响应采集：录制时把页面发出的 XHR/fetch JSON 响应上报给录制面板，
+        # 用户可一键「存为接口元素」（URL 匹配 + 方法）。只报元数据，不传 body（省带宽）。
+        page.on("response", lambda resp: asyncio.get_running_loop().create_task(self._on_response(resp)))
         try:
             self.cdp = await page.context.new_cdp_session(page)
         except Exception as exc:  # noqa: BLE001 — 没 CDP 就没画面，但动作采集照旧
@@ -209,6 +204,33 @@ class _Session:
         self.last_goto = url
         _emit({"t": "action", "action": "goto", "url": url})
         _emit({"t": "nav", "url": url, "switch": False})
+
+
+    async def _on_response(self, resp: Any) -> None:
+        """XHR/fetch JSON 响应 → 上报一条 api 事件（url + method + status）给录制面板。
+
+        只报 JSON 类型，去掉静态资源噪音；不读 body（录制面板只需要知道有哪些接口可抓，
+        body 由执行时真抓）。任何异常都吞掉——采集失败不该打断录制。
+        """
+        try:
+            ctype = (resp.headers or {}).get("content-type", "")
+            if "json" not in ctype.lower():
+                return
+            url = resp.url or ""
+            # 过滤掉自己的截图/帧通道等噪音（about:/data: 不是业务接口）
+            if not url.startswith("http"):
+                return
+            method = (resp.request.method or "").upper()
+            _emit(
+                {
+                    "t": "api",
+                    "url": url,
+                    "method": method,
+                    "status": resp.status,
+                }
+            )
+        except Exception:  # noqa: BLE001 — 采集失败不打断录制
+            pass
 
     def _on_new_page(self, page: Any) -> None:
         """新标签页（`target=_blank` 等）：切过去，并上报一次「换了页面」。"""
@@ -245,6 +267,16 @@ class _Session:
             return
 
         action = str(payload.get("action") or "")
+        if action in _NO_LOCATOR_ACTIONS:
+            # 无定位器动作（整页滚轮）：没有「哪个元素」要校验，直接按 value 落定
+            _emit(
+                {
+                    "t": "action",
+                    "action": action,
+                    "value": str(payload.get("value") or "")[:_MAX_TEXT],
+                }
+            )
+            return
         if action not in _PAGE_ACTIONS:
             self._warn_once(f"action:{action}", f"页面里发生了录制器不认识的动作 {action!r}")
             return

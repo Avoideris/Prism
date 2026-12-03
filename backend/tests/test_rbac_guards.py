@@ -4,7 +4,7 @@
 
 1. **工厂本身**（`require_permission`）——超管直通、按角色 permissions 放行、
    无权抛 403、逗号串两侧空白要吃掉。这是"权限判定"的唯一实现，错了整站都错。
-2. **路由覆盖**——从 `app.routes` 里把每条路由实际挂的权限点读出来（靠
+2. **路由覆盖**——从 `_effective_routes(app)` 里把每条路由实际挂的权限点读出来（靠
    `require_permission` 挂回的 `required_permission` 属性），断言受管前缀下
    **不存在无权限的路由**。这条锁的价值在于：以后有人新增一条
    `@router.post(...)` 却忘了接守卫，这里会直接红，而不是等出事。
@@ -154,7 +154,7 @@ def _api_routes():
     import app.main as main_module
     from fastapi.routing import APIRoute
 
-    return [r for r in main_module.app.routes if isinstance(r, APIRoute)]
+    return [r for r in _effective_routes(main_module.app) if isinstance(getattr(r, "original_route", r), APIRoute)]
 
 
 def _guarded_routes():
@@ -276,17 +276,17 @@ def test_prefix_matching_is_segment_aware():
         ("POST", "/api/v1/reports/generate", "exec:run"),
         ("DELETE", "/api/v1/reports/{report_id}", "exec:run"),
         # CI 配置：读 vs 改
-        ("GET", "/api/v1/ci/triggers", "exec:view"),
+        ("GET", "/api/v1/ci/triggers", "exec:run"),
         ("DELETE", "/api/v1/ci/triggers/{trigger_id}", "exec:run"),
         # 定时任务：读 vs 改 / 立即跑
         ("GET", "/api/v1/schedules", "exec:view"),
         ("POST", "/api/v1/schedules/{task_id}/run-now", "exec:run"),
-        # §1.1b：AI 生态（含 LLM 密钥）——整域一个点，读写不分离
-        ("POST", "/api/v1/ai/chat", "ai:manage"),
-        ("GET", "/api/v1/ai/llm-configs", "ai:manage"),
-        ("DELETE", "/api/v1/ai/llm-configs/{cfg_id}", "ai:manage"),
-        ("POST", "/api/v1/ai/upload", "ai:manage"),
-        ("GET", "/api/v1/ai/sessions", "ai:manage"),
+        # AI 聊天与模型配置分权，旧 ai:manage 仅部分读路由保留兼容别名。
+        ("POST", "/api/v1/ai/chat", "ai:chat"),
+        ("GET", "/api/v1/ai/llm-configs", "llm:manage"),
+        ("DELETE", "/api/v1/ai/llm-configs/{cfg_id}", "llm:manage"),
+        ("POST", "/api/v1/ai/upload", "ai:chat"),
+        ("GET", "/api/v1/ai/sessions", "ai:chat"),
         # §1.1b：Skills（可导入并执行第三方代码）
         ("POST", "/api/v1/skills/import/github", "skill:manage"),
         ("DELETE", "/api/v1/skills/{skill_id}", "skill:manage"),
@@ -318,7 +318,7 @@ def test_specific_route_permission_mapping(method: str, path: str, expected: str
 # 做法：只挂被测路由的最小 app + 覆盖 `get_current_user_dep` 换人，
 # 这样不依赖真库、也不受登录流程影响，只测"这道门在不在"。
 
-def _client(module_path: str, current) -> "TestClient":
+def _client(module_path: str, current, db=None) -> "TestClient":
     """搭一个只含目标路由的最小 app，并把当前用户换成 `current`。"""
     import importlib
 
@@ -335,7 +335,7 @@ def _client(module_path: str, current) -> "TestClient":
     app.include_router(router, prefix="/api/v1")
     app.dependency_overrides[get_current_user_dep] = lambda: current
     # 无权限时守卫先抛，端点是跑不到的；给个 None 只是让依赖树能解析完。
-    app.dependency_overrides[get_db] = lambda: None
+    app.dependency_overrides[get_db] = lambda: db
     return TestClient(app, raise_server_exceptions=False)
 
 
@@ -363,9 +363,9 @@ def test_endpoint_really_rejects_a_logged_in_user_without_the_permission(module_
 
 def test_endpoint_lets_a_user_with_the_permission_through():
     """有权限的用户不该被自己的权限挡在外面（对照，防止把门焊死）。"""
-    with _client("app.api.v1.ai", _User("ai:manage")) as c:
+    with _client("app.api.v1.ai", _User("llm:manage")) as c:
         res = c.get("/api/v1/ai/llm-configs")
-    assert res.status_code != 403, "有 ai:manage 却被拦：权限判定写反了？"
+    assert res.status_code != 403, "有 llm:manage 却被拦：权限判定写反了？"
 
 
 def test_superuser_passes_the_new_guards():
@@ -373,3 +373,76 @@ def test_superuser_passes_the_new_guards():
     with _client("app.api.v1.ai", _User(None, superuser=True)) as c:
         res = c.get("/api/v1/ai/llm-configs")
     assert res.status_code != 403, "超管被拦：新四域漏了 is_superuser 直通"
+
+
+class _ReorderDB:
+    def __init__(self, rows):
+        self.rows = rows
+        self.committed = False
+
+    async def execute(self, _query):
+        return self
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return self.rows
+
+    async def commit(self):
+        self.committed = True
+
+
+def test_llm_config_reorder_rejects_other_users_configs_atomically():
+    from types import SimpleNamespace
+
+    db = _ReorderDB([
+        SimpleNamespace(id=1, created_by=1, priority=70),
+        SimpleNamespace(id=2, created_by=2, priority=80),
+    ])
+    with _client("app.api.v1.ai", _User("llm:manage"), db=db) as client:
+        response = client.post("/api/v1/ai/llm-configs/reorder", json={"ids": [1, 2]})
+    assert response.status_code == 404
+    assert [row.priority for row in db.rows] == [70, 80]
+    assert not db.committed
+
+
+def test_llm_config_reorder_allows_owner_and_superuser():
+    from types import SimpleNamespace
+
+    for user, owner in [(_User("llm:manage"), 1), (_User(None, superuser=True), 2)]:
+        db = _ReorderDB([
+            SimpleNamespace(id=1, created_by=owner, priority=70),
+            SimpleNamespace(id=2, created_by=owner, priority=80),
+        ])
+        with _client("app.api.v1.ai", user, db=db) as client:
+            response = client.post("/api/v1/ai/llm-configs/reorder", json={"ids": [2, 1]})
+        assert response.status_code == 200
+        assert [row.priority for row in db.rows] == [20, 10]
+        assert db.committed
+
+
+def test_ci_view_only_user_cannot_read_webhook_credentials():
+    with _client("app.api.v1.ci", _User("exec:view")) as client:
+        response = client.get("/api/v1/ci/triggers")
+    assert response.status_code == 403
+    assert response.json().get("data") is None
+
+def _effective_routes(router):
+    from types import SimpleNamespace
+    router = getattr(router, "router", router)
+    result = []
+    for route in router.routes:
+        if hasattr(route, "effective_route_contexts"):
+            result.extend(
+                SimpleNamespace(
+                    path=context.path_format,
+                    methods=context.methods,
+                    dependant=context.dependant,
+                    original_route=context.original_route,
+                )
+                for context in route.effective_route_contexts()
+            )
+        else:
+            result.append(route)
+    return result

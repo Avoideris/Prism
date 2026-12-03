@@ -1,6 +1,5 @@
 """Skills 产物库：列表、详情、上传、下载、删除。"""
 import os
-import secrets
 from typing import Annotated
 from fastapi import APIRouter, Depends, File, Query, UploadFile
 from fastapi.responses import FileResponse
@@ -9,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.auth import require_permission
 from app.config import settings
 from app.core.exceptions import BadRequestError, NotFoundError
-from app.core.paths import safe_filename, safe_join
+from app.core.paths import safe_filename
 from app.core.uploads import UploadTooLargeError, read_upload_limited
 from app.database import get_db
 from app.models.ai import Skill, SkillArtifact
@@ -232,8 +231,7 @@ async def upload_artifact(
     db: AsyncSession = Depends(get_db),
 ):
     """上传产物到产物库。"""
-    # 文件名压成纯文件名（防 ../ 穿越）+ 随机前缀（同名上传不再互相覆盖——
-    # 覆盖会让两条产物记录指向同一个文件，先上传的那条下载下来是别人的内容）
+    # 文件名压成纯文件名（防 ../ 穿越）+ 随机前缀（同名上传不互相覆盖，否则两条记录指向同一文件、先上传那条下到别人内容）
     try:
         raw = await read_upload_limited(
             file, settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024

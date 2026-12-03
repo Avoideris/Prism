@@ -1,14 +1,7 @@
-// AI 调用计量（§1.12f）：把 `GET /api/v1/ai/usage` 与 `/ai/usage/summary` 包成 hook。
-//
-// 后端在 §1.12c 就把四个 token 列落进了 `chat_messages`，但**没有任何查询入口** ——
-// 想知道"这个月用了多少 token、哪家在漏计量"，只能自己连库敲 SQL。
-// 这一层补的是入口，页面在 `app/(main)/ai/usage/page.tsx`。
-//
-// 复用而不是重写：分页走 `usePagedApi`（§1.12d 立的基元）、查询串走 `toQueryString`、
-// 本地时间转 ISO 走 `hooks/audit` 的 `toIsoFromLocalInput`。§25.5 的原话是
-// **"别另起一套列表样式"** —— 第二份实现最容易出的错（空值被当成筛选、时间丢了时区）
-// 都是"请求发出去了、结果不对"那种看不见的错。
+// AI 调用计量：把 GET /api/v1/ai/usage 与 /ai/usage/summary 包成 hook（页面在 ai/usage/page.tsx）。
+// 复用既有基元：分页 usePagedApi、查询串 toQueryString、本地时间转 ISO 用 audit 的 toIsoFromLocalInput。
 import { DEFAULT_PAGE_SIZE, invalidatePaged, toQueryString, useApi, usePagedApi } from "../swr";
+import type { ExportFormat } from "./_shared";
 import { toIsoFromLocalInput } from "./audit";
 
 /** 一条计量行（与后端 `api/v1/ai/usage.py::ChatUsageOut` 逐字对应）。 */
@@ -21,9 +14,8 @@ export interface ChatUsageItem {
   provider: string | null;
   model: string | null;
   /**
-   * 上游报的用量。**`null` 是有意义的值**，不是"没填"：
-   * 可能"这轮压根没连上模型"，也可能"连上了但上游没回 usage"（计量有洞）。
-   * 界面必须显示「—」而不是 0 —— 渲染成 0 会让"洞"与"没用过"变成同一个数。
+   * 上游报的用量。null 是有意义的值（没连上模型，或连上但上游没回 usage）；
+   * 界面必须显示「—」而非 0，否则"洞"与"没用过"分不出。
    */
   prompt_tokens: number | null;
   completion_tokens: number | null;
@@ -51,6 +43,8 @@ export interface ChatUsageByModel {
   completion_tokens: number;
   total_tokens: number;
   gap_rows: number;
+  /** 该模型费用：按配置单价（每 1M token）算；没配价为 0。 */
+  cost: number;
 }
 
 /** 一天的聚合用量（与后端 `DailyUsageOut` 对应）。`day` 是 **UTC 日历日**字符串。 */
@@ -62,6 +56,8 @@ export interface DailyUsage {
   total_tokens: number;
   /** 当天有洞的行数 —— "这一天没人用"（rows=0 不出现）与"有调用但全是洞"靠它分辨。 */
   gap_rows: number;
+  /** 当天费用：按各模型单价加权算；没配价的模型不计入。 */
+  cost: number;
 }
 
 /** 当前筛选条件下的合计（**对整个结果集**，不是当前页）。 */
@@ -72,20 +68,18 @@ export interface ChatUsageSummary {
   total_tokens: number;
   /** `usage_note` 非空的行数 = 计量有洞的行数（不是"没连上"的行数）。 */
   gap_rows: number;
+  /** 全窗口总费用：by_model 各组 cost 之和（没配价的模型不计入）。 */
+  cost: number;
   by_provider: ChatUsageByProvider[];
   by_model: ChatUsageByModel[];
+  /** 当前筛选下最早/最晚有数据的 UTC 日历日（YYYY-MM-DD），空窗口为 null。时间窗快捷段以 last_day 为锚。 */
+  first_day: string | null;
+  last_day: string | null;
 }
 
-/* ============================================================
-   展示口径
-   ============================================================ */
+/* —— 展示口径 —— */
 
-/**
- * token 数的显示。
- *
- * `null` → `—`，**不是 0**：见 `ChatUsageItem.total_tokens` 的注释。
- * 这是本文件里最要紧的一个函数 —— 把 NULL 显示成 0 会让对账表说假话。
- */
+/** token 数的显示。null → 「—」而非 0（见 ChatUsageItem.total_tokens）；显示成 0 会让对账表说假话。 */
 export function formatTokens(value: number | null): string {
   if (value === null || value === undefined) return "—";
   return value.toLocaleString("zh-CN");
@@ -97,25 +91,17 @@ export function isGap(item: ChatUsageItem): boolean {
 }
 
 /**
- * 模型/供应商的显示。
- *
- * `model` 为 null 有明确含义（没有任何配置连上 / 上游没报模型名），照实说，
- * **不要回落成配置名** —— 那等于给一次没调模型的生成配张模型的凭证。
- * 入参收窄成 `Pick<…>`：`by_model` 分组行（只有 provider/model 两列）也能直接用。
+ * 模型/供应商的显示。model 为 null 有明确含义（没连上/上游没报模型名），照实说、不回落成配置名。
+ * 入参收窄成 Pick<…>，by_model 分组行也能直接用。
  */
 export function modelLabel(item: Pick<ChatUsageItem, "provider" | "model">): string {
   if (!item.model) return "未连模型";
   return item.provider ? `${item.model}（${item.provider}）` : item.model;
 }
 
-/* ============================================================
-   过滤与查询
-   ============================================================ */
+/* —— 过滤与查询 —— */
 
-/**
- * 过滤条件。字段名与后端查询参数**逐字一致**（下划线命名）：
- * 中间再包一层驼峰映射，就是同一份契约的第二个名字，改名时必然漏一处。
- */
+/** 过滤条件。字段名与后端查询参数逐字一致（下划线命名）。 */
 export interface UsageFilters {
   provider?: string;
   model?: string;
@@ -139,12 +125,8 @@ const FILTER_KEYS: (keyof UsageFilters)[] = [
 ];
 
 /**
- * 实际生效的筛选条件个数（空值不算；`gaps=false` 也算一个条件）。
- *
- * 名字带 `Usage` 前缀是**必须的**：`hooks/audit.ts` 已经导出了一个
- * `activeFilterCount`，而 `lib/hooks.ts` 是 `export *` 的 barrel ——
- * 两个同名导出会让 `tsc` 报 `TS2308: has already exported a member named ...`，
- * 且报错位置在 barrel 那一行，看不出是谁撞的。
+ * 实际生效的筛选条件个数（空值不算；gaps=false 也算一个）。
+ * 名字带 Usage 前缀是必须的：audit.ts 已导出同名 activeFilterCount，barrel export * 会撞名。
  */
 export function activeUsageFilterCount(filters: UsageFilters): number {
   return FILTER_KEYS.filter((k) => {
@@ -165,8 +147,7 @@ export function buildUsageQuery(
   if (page === undefined || pageSize === undefined) {
     return toQueryString(base);
   }
-  // `page` / `page_size` 放最后：即使调用方在 filters 里塞了同名的键，
-  // 分页口径也以参数为准。
+  // page/page_size 放最后：filters 里的同名键不会劫持分页
   return toQueryString({ ...base, page, page_size: pageSize });
 }
 
@@ -180,23 +161,20 @@ export function useAiUsage(
 }
 
 /**
- * 导出的 URL（§1.12h）。**不带 `page` / `page_size`** —— 导出的是"当前筛选下的
- * 全部匹配行"，不是当前页（对账要的就是全部）。
- *
- * 与 `buildUsageQuery` 共用同一份 `toQueryString` 与同一个 `filters` 对象，
- * 所以导出与列表筛出来的必然是同一批。
+ * 导出 URL。不带 page/page_size——导出的是当前筛选下的全部匹配行（对账要全部）。
+ * 与 buildUsageQuery 共用 filters，保证导出与列表同源。
  */
-export function buildUsageExportUrl(filters: UsageFilters): string {
-  const q = buildUsageQuery(filters);
+export function buildUsageExportUrl(
+  filters: UsageFilters,
+  format: ExportFormat = "csv"
+): string {
+  const q = toQueryString({ ...filters, ...(format === "csv" ? {} : { format }) });
   return `/api/v1/ai/usage/export${q ? `?${q}` : ""}`;
 }
 
 /**
- * 当前筛选条件下的合计。
- *
- * **单独一个请求而不是从列表算**：列表只有一页，算出来的是"本页合计"——
- * 翻一页数就变，对账时没有意义。后端另给了 `/usage/summary`（对**整个结果集**求和）。
- * 传 `null` 作为 key 可以关掉这次请求（页面在首屏之外才需要时用）。
+ * 当前筛选条件下的合计。单独请求 /usage/summary（对整个结果集求和），不从列表算（列表只一页）。
+ * 传 null key 可关掉这次请求。
  */
 export function useAiUsageSummary(filters: UsageFilters = {}, enabled = true) {
   return useApi<ChatUsageSummary>(
@@ -205,9 +183,8 @@ export function useAiUsageSummary(filters: UsageFilters = {}, enabled = true) {
 }
 
 /**
- * 按天聚合（`/usage/daily`）。与列表/汇总**共用同一个 `filters`** ——
- * 改了筛选，三个视图一起收窄，不会出现"列表和图表对不上"。
- * 返回按 `day` 升序的数组；空结果集是 `[]`。传 `null` key 可关掉请求。
+ * 按天聚合（/usage/daily）。与列表/汇总共用同一个 filters，三视图一起收窄。
+ * 返回按 day 升序的数组，空结果集为 []；传 null key 可关掉请求。
  */
 export function useAiUsageDaily(filters: UsageFilters = {}, enabled = true) {
   return useApi<DailyUsage[]>(
@@ -215,12 +192,8 @@ export function useAiUsageDaily(filters: UsageFilters = {}, enabled = true) {
   );
 }
 /**
- * 让计量列表的**所有页**缓存失效。
- *
- * 目前没有写入口（token 是随对话落库的，这一页只读），留着是为了**一致性**：
- * 分页之后 key 是 `/ai/usage?page=1&page_size=20&...`，
- * 裸路径 `mutate("/ai/usage")` **匹配不上任何一条缓存**，
- * 会变成"看着刷新了其实没有"且不报错。
+ * 让计量列表所有页缓存失效。这一页只读、暂无写入口，留着为一致性：
+ * 分页后 key 带 ?query，裸路径 mutate 匹配不上。
  */
 export function invalidateAiUsage() {
   return invalidatePaged("/ai/usage");

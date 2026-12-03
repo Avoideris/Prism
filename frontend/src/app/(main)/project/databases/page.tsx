@@ -1,12 +1,14 @@
 "use client";
 
 import { useState } from "react";
+import { useBulkSelection, BulkToolbar } from "@/components/ui/BulkActions";
 import { Plug, Plus, Trash2, Database, CheckCircle2, XCircle, Pencil } from "lucide-react";
 import {
   PageHeader,
   Button,
   Card,
   Input,
+  Field,
   Select,
   Modal,
   Table,
@@ -23,6 +25,7 @@ import {
   testDBConnection,
   type DBConnection,
 } from "@/lib/hooks";
+import { NoProjectGuide } from "@/components/project/NoProjectGuide";
 
 // 基线 §3.8：kingdata 系笔误，已合并到人大金仓 kingbase。
 // 下拉口径以后端 GET /config/db-dialects 为准（含通用 dialect+driver:// 形态），
@@ -59,6 +62,7 @@ export default function DatabasesPage() {
   const activeProject = projectId ?? projects?.[0]?.id ?? null;
 
   const { data: conns, isLoading } = useDBConnections(activeProject);
+  const bulk = useBulkSelection<DBConnection>(activeProject && !isLoading ? conns ?? [] : [], `project-databases:${activeProject}`);
   // 下拉方言以后端为准（含通用 dialect+driver:// 形态）；
   // 后端未返回时回退本地已知枚举，保证页面始终可用。
   const { dialects } = useDBDialects();
@@ -72,6 +76,7 @@ export default function DatabasesPage() {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<DBConnection | null>(null);
   const [saving, setSaving] = useState(false);
+  const [errs, setErrs] = useState<{ name?: string; host?: string }>({});
   const [testing, setTesting] = useState<number | null>(null);
   const [testResult, setTestResult] = useState<
     Record<
@@ -97,6 +102,7 @@ export default function DatabasesPage() {
 
   function openCreate() {
     setEditing(null);
+    setErrs({});
     setForm({
       name: "",
       dialect: "mysql",
@@ -111,6 +117,7 @@ export default function DatabasesPage() {
 
   function openEdit(c: DBConnection) {
     setEditing(c);
+    setErrs({});
     setForm({
       name: c.name,
       dialect: c.dialect,
@@ -124,7 +131,12 @@ export default function DatabasesPage() {
   }
 
   async function handleSave() {
-    if (!activeProject || !form.name.trim() || !form.host.trim()) return;
+    if (!activeProject) return;
+    const e: { name?: string; host?: string } = {};
+    if (!form.name.trim()) e.name = "请输入连接名称";
+    if (!form.host.trim()) e.host = "请输入主机地址";
+    setErrs(e);
+    if (Object.keys(e).length) return;
     setSaving(true);
     try {
       if (editing) {
@@ -287,6 +299,7 @@ export default function DatabasesPage() {
         actions={
           <div className="flex items-center gap-2.5">
             <Select
+              aria-label="选择项目"
               value={activeProject ?? ""}
               onChange={(e) => setProjectId(Number(e.target.value))}
             >
@@ -303,7 +316,18 @@ export default function DatabasesPage() {
         }
       />
 
-      {isLoading ? (
+      <BulkToolbar selection={bulk} actions={[{
+        label: "批量删除", danger: true,
+        confirm: (rows) => `确定删除所选 ${rows.length} 个数据库连接配置？仅删除连接配置，不会删除远程数据库；此操作无法撤销。`,
+        run: async (row) => {
+          if (!activeProject) throw new Error("请先选择项目");
+          await deleteDBConnection(activeProject, row.id);
+        },
+      }]} />
+
+      {projects && projects.length === 0 ? (
+        <NoProjectGuide feature="数据库连接" />
+      ) : isLoading ? (
         <Card className="p-10 text-center text-small text-muted-foreground">加载中…</Card>
       ) : !conns || conns.length === 0 ? (
         <EmptyState
@@ -315,7 +339,7 @@ export default function DatabasesPage() {
           }
         />
       ) : (
-        <Table columns={columns} data={conns} />
+        <Table columns={columns} data={conns} selection={bulk} />
       )}
 
       <Modal
@@ -334,15 +358,18 @@ export default function DatabasesPage() {
         }
       >
         <div className="space-y-4">
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">连接名称</label>
+          <Field label="连接名称" required error={errs.name}>
             <Input
               className="w-full"
               value={form.name}
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              error={!!errs.name}
+              onChange={(e) => {
+                setForm({ ...form, name: e.target.value });
+                if (errs.name) setErrs((p) => ({ ...p, name: undefined }));
+              }}
               placeholder="如：测试库主节点"
             />
-          </div>
+          </Field>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
               <label className="mb-1.5 block text-small text-muted-foreground">数据库类型</label>
@@ -371,15 +398,18 @@ export default function DatabasesPage() {
               />
             </div>
           </div>
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">主机地址</label>
+          <Field label="主机地址" required error={errs.host}>
             <Input
               className="w-full"
               value={form.host}
-              onChange={(e) => setForm({ ...form, host: e.target.value })}
+              error={!!errs.host}
+              onChange={(e) => {
+                setForm({ ...form, host: e.target.value });
+                if (errs.host) setErrs((p) => ({ ...p, host: undefined }));
+              }}
               placeholder="localhost / IP"
             />
-          </div>
+          </Field>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
               <label className="mb-1.5 block text-small text-muted-foreground">用户名</label>

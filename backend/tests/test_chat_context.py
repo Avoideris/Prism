@@ -204,10 +204,6 @@ async def test_skill_turn_streams_then_hands_everything_to_the_model(
     修之前技能走的是独立生成器：不发 diag（前端只能挂着上一轮的"实际使用 xxx"，
     等于给一次没调模型的生成配了张模型的凭证），头帧却照报 cfg.model。
     """
-    # 本例的查询是技能触发码（163417），与知识库内容无语义/字面关联——检索噪声地板
-    # 会把它滤掉。这条测试锁的是"技能输出与知识库上下文共存"，不是检索相关性，
-    # 所以把地板暂时归零，回到"top_k 直接取前 N"的旧行为。
-    monkeypatch.setattr(settings, "RAG_SEMANTIC_FLOOR", 0.0)
     session_id, kb_id = fixture_ids
     captured: dict = {}
 
@@ -229,7 +225,7 @@ async def test_skill_turn_streams_then_hands_everything_to_the_model(
 
     payload = ai.ChatIn(
         session_id=session_id,
-        content="163417",
+        content="163417 最大回撤口径",
         ref_skills=["fund-manager-alpha"],
         ref_kbs=[kb_id],
         files=[ai.UploadedFileRef(name="持仓.xlsx", url="/uploads/x.xlsx", size=2048)],
@@ -242,6 +238,7 @@ async def test_skill_turn_streams_then_hands_everything_to_the_model(
             async for chunk in ai._stream_chat(
                 session_id=session_id,
                 cfg=None,
+                user_id=await db.scalar(select(User.id).where(User.username == "tester")),
                 payload=payload,
                 skill_id=7,
                 skill_name="fund-manager-alpha",
@@ -305,6 +302,7 @@ async def test_skill_output_is_never_covered_by_the_local_fallback_text(
             async for chunk in ai._stream_chat(
                 session_id=session_id,
                 cfg=None,
+                user_id=await db.scalar(select(User.id).where(User.username == "tester")),
                 payload=payload,
                 skill_id=7,
                 skill_name="fund-manager-alpha",
@@ -382,6 +380,7 @@ async def test_crashed_skill_output_survives_and_still_reaches_the_model(
             async for chunk in ai._stream_chat(
                 session_id=session_id,
                 cfg=None,
+                user_id=await db.scalar(select(User.id).where(User.username == "tester")),
                 payload=payload,
                 skill_id=7,
                 skill_name="fund-manager-alpha",
@@ -448,6 +447,7 @@ async def test_crashed_skill_without_any_model_is_a_failed_round(
             async for chunk in ai._stream_chat(
                 session_id=session_id,
                 cfg=None,
+                user_id=await db.scalar(select(User.id).where(User.username == "tester")),
                 payload=payload,
                 skill_id=7,
                 skill_name="fund-manager-alpha",
@@ -558,6 +558,7 @@ async def test_skill_that_crashed_with_zero_output_still_names_itself_in_diag(
             async for chunk in ai._stream_chat(
                 session_id=session_id,
                 cfg=None,
+                user_id=await db.scalar(select(User.id).where(User.username == "tester")),
                 payload=payload,
                 skill_id=7,
                 skill_name="fund-manager-alpha",

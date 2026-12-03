@@ -141,11 +141,12 @@ def _fake_llm(pieces: list[str], gate: asyncio.Event | None = None, *, ok: bool 
     return stream
 
 
-def _run_stream(session_id: int, content: str = "问题"):
+def _run_stream(session_id: int, user_id: int, content: str = "问题"):
     return ai._stream_chat(
         session_id=session_id,
         cfg=None,
         payload=ai.ChatIn(session_id=session_id, content=content, stream=True),
+        user_id=user_id,
     )
 
 
@@ -201,7 +202,7 @@ async def test_subscriber_disconnect_does_not_stop_generation(maker, ids, monkey
         ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["前半段。", "后半段。"], gate)
     )
 
-    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
+    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"], ids["user"].id))
     agen = chat_runs.subscribe(ids["a"], 0)
     first = await agen.__anext__()  # 头帧（session_id）
     assert json.loads(first[len("data: "):])["session_id"] == ids["a"]
@@ -227,7 +228,7 @@ async def test_reattach_replays_everything_generated_so_far(maker, ids, monkeypa
         ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["第一段。", "第二段。"], gate)
     )
 
-    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
+    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"], ids["user"].id))
     await _wait_frames(run, "第一段")
 
     collector = asyncio.create_task(_collect(chat_runs.subscribe(ids["a"], 0)))
@@ -308,9 +309,9 @@ async def test_two_sessions_generate_at_the_same_time(maker, ids, monkeypatch):
 
     monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", dispatch)
 
-    run_a = chat_runs.start_run(ids["a"], _run_stream(ids["a"], "A 的问题"))
+    run_a = chat_runs.start_run(ids["a"], _run_stream(ids["a"], ids["user"].id, "A 的问题"))
     await _wait_frames(run_a, "A1")
-    run_b = chat_runs.start_run(ids["b"], _run_stream(ids["b"], "B 的问题"))
+    run_b = chat_runs.start_run(ids["b"], _run_stream(ids["b"], ids["user"].id, "B 的问题"))
 
     assert chat_runs.live_session_ids() == {ids["a"], ids["b"]}
     await asyncio.wait_for(asyncio.gather(run_a.task, run_b.task), 8)
@@ -329,7 +330,7 @@ async def test_same_session_second_send_is_rejected_without_orphan_message(
     gate = asyncio.Event()
     monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["一", "二"], gate))
 
-    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
+    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"], ids["user"].id))
     await _wait_frames(run, "一")
 
     async with maker() as db:
@@ -364,7 +365,7 @@ async def test_same_session_second_send_is_rejected_without_orphan_message(
 async def test_live_session_must_be_stopped_before_delete(maker, ids, monkeypatch):
     gate = asyncio.Event()
     monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["一", "二"], gate))
-    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
+    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"], ids["user"].id))
     await _wait_frames(run, "一")
 
     async with maker() as db:
@@ -417,7 +418,7 @@ async def test_without_any_model_the_reply_keeps_duration_but_no_model_name(
         ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["【本地降级模式】", "占位回答。"], ok=False)
     )
 
-    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
+    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"], ids["user"].id))
     await asyncio.wait_for(run.task, 5)
 
     replies = await _replies(maker, ids["a"])
@@ -434,7 +435,7 @@ async def test_stop_is_a_real_server_side_action_and_keeps_partial(maker, ids, m
         ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["半截。", "永远到不了"], never)
     )
 
-    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
+    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"], ids["user"].id))
     await _wait_frames(run, "半截")
 
     assert chat_runs.cancel(ids["a"]) is run
@@ -462,7 +463,7 @@ async def test_buffer_cap_truncates_the_replay_not_the_generation(maker, ids, mo
     pieces = [f"第{i}块内容。" for i in range(40)]
     monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", _fake_llm(pieces))
 
-    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
+    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"], ids["user"].id))
     await asyncio.wait_for(run.task, 5)
 
     assert run.truncated is True
@@ -498,7 +499,7 @@ async def test_startup_sweep_reclassifies_orphans_but_spares_live_runs(
         await asyncio.wait_for(gate.wait(), 5)
 
     monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", slow)
-    run = chat_runs.start_run(ids["b"], _run_stream(ids["b"]))
+    run = chat_runs.start_run(ids["b"], _run_stream(ids["b"], ids["user"].id))
     await _wait_frames(run, "在跑")
 
     await app_main._sweep_stuck_generations()
@@ -518,7 +519,7 @@ async def test_startup_sweep_reclassifies_orphans_but_spares_live_runs(
 async def test_finished_runs_are_pruned_after_ttl(ids, monkeypatch):
     """终态 run 留一会儿供切回来看尾巴，过了 TTL 必须清掉，别攒着占内存。"""
     monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["完"]))
-    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"]))
+    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"], ids["user"].id))
     await asyncio.wait_for(run.task, 5)
 
     assert chat_runs.get_run(ids["a"]) is run  # TTL 内还在
@@ -526,3 +527,97 @@ async def test_finished_runs_are_pruned_after_ttl(ids, monkeypatch):
     assert chat_runs.get_run(ids["a"]) is None
     # 清掉之后同一个会话可以再起新 run
     assert chat_runs.live_run(ids["a"]) is None
+
+
+def _fake_nonstream(reply: str, gate: asyncio.Event | None = None, *, used: bool = True):
+    """造一个假的**非流式**模型（对应 `_call_llm_failover`）：可选卡在 gate 上，
+    便于在第一发还没收尾时制造\"正在生成中\"。返回 (reply, used_cfg)。"""
+
+    async def failover(_db, _primary, _messages, diag=None):
+        if gate is not None:
+            await gate.wait()
+        if diag is not None and used:
+            diag.setdefault("attempts", []).append(
+                {"name": "假配置", "provider": "openai", "ok": True, "error": ""}
+            )
+            diag["succeeded"] = "假配置"
+            diag["model"] = "fake-model"
+        return reply, None
+
+    return failover
+
+
+@pytest.mark.asyncio
+async def test_nonstream_same_session_second_send_is_rejected(maker, ids, monkeypatch):
+    """非流式同样要独占会话：第一发还在跑时，第二发非流式必须挡成 409。
+
+    改之前这条必挂——非流式从不注册 run，`live_run` 只挡得住流式 run，两发并排的
+    非流式请求会双双越过 409、交错写同一会话的历史。收尾后槽要释放、能再发。
+    """
+    gate = asyncio.Event()
+    monkeypatch.setattr(ai_chat_mod, "_call_llm_failover", _fake_nonstream("非流式回复", gate))
+
+    async def first():
+        async with maker() as db:
+            return await ai.chat(
+                ai.ChatIn(session_id=ids["a"], content="第一发", stream=False),
+                current=ids["user"],
+                db=db,
+            )
+
+    task = asyncio.create_task(first())
+    # 等第一发占住会话槽：reserve 是同步的，但它前面还有 await（存消息/查配置），
+    # 得让出事件循环让第一发跑到 reserve。
+    deadline = time.monotonic() + 3.0
+    while chat_runs.live_run(ids["a"]) is None:
+        if time.monotonic() > deadline:
+            task.cancel()
+            raise AssertionError("第一发始终没占住会话槽")
+        await asyncio.sleep(0.01)
+
+    async with maker() as db:
+        with pytest.raises(ConflictError) as err:
+            await ai.chat(
+                ai.ChatIn(session_id=ids["a"], content="第二发", stream=False),
+                current=ids["user"],
+                db=db,
+            )
+    assert "正在生成中" in str(getattr(err.value, "detail", err.value))
+
+    # 被拒的第二发没在历史里留痕（没有\"第二发\"这条 user 消息）
+    async with maker() as check:
+        rows = await check.execute(
+            select(ChatMessage).where(
+                ChatMessage.session_id == ids["a"], ChatMessage.role == "user"
+            )
+        )
+        contents = [m.content for m in rows.scalars().all()]
+    assert "第二发" not in contents
+
+    gate.set()
+    result = await asyncio.wait_for(task, 5)
+    assert result["data"]["reply"] == "非流式回复"
+    # 收尾后槽必须释放，同一会话可以再发（否则此后永久 409）
+    assert chat_runs.live_run(ids["a"]) is None
+
+
+@pytest.mark.asyncio
+async def test_stream_and_nonstream_share_one_lock(maker, ids, monkeypatch):
+    """流式与非流式共用同一把会话锁：流式在跑时，同一会话发非流式也必须 409。"""
+    gate = asyncio.Event()
+    monkeypatch.setattr(ai_chat_mod, "_call_llm_stream_failover", _fake_llm(["一", "二"], gate))
+    run = chat_runs.start_run(ids["a"], _run_stream(ids["a"], ids["user"].id))
+    await _wait_frames(run, "一")
+
+    async with maker() as db:
+        with pytest.raises(ConflictError):
+            await ai.chat(
+                ai.ChatIn(session_id=ids["a"], content="插一发非流式", stream=False),
+                current=ids["user"],
+                db=db,
+            )
+
+    # 另一个会话不受影响：并发粒度仍是会话
+    assert chat_runs.live_run(ids["b"]) is None
+    gate.set()
+    await asyncio.wait_for(run.task, 5)

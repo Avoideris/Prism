@@ -22,6 +22,19 @@ function buildWorkbook(): ArrayBuffer {
 }
 
 describe("parseXlsx", () => {
+  it.each(["xlsx", "biff8"] as const)("保留 %s 格式、显示值与空单元格", (bookType) => {
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet([["名称", "日期", "比例", "空", "公式"], ["测试", 45292, 0.125, null, 3]]);
+    ws.B2.z = "yyyy-mm-dd";
+    ws.C2.z = "0.0%";
+    ws.E2.f = "1+2";
+    XLSX.utils.book_append_sheet(wb, ws, "兼容");
+    const bytes = XLSX.write(wb, { type: "array", bookType }) as ArrayBuffer;
+    const parsed = parseXlsx(new Uint8Array(bytes));
+    expect(parsed.sheets[0].rows[1]).toEqual(["测试", "2024-01-01", "12.5%", "", "3"]);
+    expect(parsed.sheets[0].totalCols).toBe(5);
+  });
+
   it("解析两个 sheet，单元格值与 sheet 名一致", () => {
     const { sheets } = parseXlsx(buildWorkbook());
     expect(sheets.map((s) => s.name)).toEqual(["结果", "大表"]);

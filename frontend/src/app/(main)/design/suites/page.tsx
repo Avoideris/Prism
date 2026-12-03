@@ -1,4 +1,5 @@
 "use client";
+import { useBulkSelection, BulkToolbar, BulkCheckbox } from "@/components/ui/BulkActions";
 
 import { useState, useEffect } from "react";
 import {
@@ -17,6 +18,7 @@ import {
   Button,
   Card,
   Input,
+  Field,
   Textarea,
   Select,
   Modal,
@@ -39,6 +41,8 @@ import {
   runTests,
   type SuiteItem,
 } from "@/lib/hooks";
+import { error as toastError } from "@/lib/toast";
+import { NoProjectGuide } from "@/components/project/NoProjectGuide";
 
 export default function SuitesPage() {
   const { data: projects } = useProjects();
@@ -60,6 +64,7 @@ export default function SuitesPage() {
   const [caseFilter, setCaseFilter] = useState<"api" | "ui">("api");
   const [form, setForm] = useState({ name: "", description: "", on_failure: "continue" });
   const [saving, setSaving] = useState(false);
+  const [nameErr, setNameErr] = useState("");
 
   const [running, setRunning] = useState(false);
   // 默认选第一个环境：默认「不指定环境」时没有 base_url，接口的相对路径拼不出完整地址。
@@ -70,6 +75,12 @@ export default function SuitesPage() {
     passed: number;
     failed: number;
   } | null>(null);
+
+  const bulk = useBulkSelection(suites ?? [], JSON.stringify([activeProject]));
+  const memberBulk = useBulkSelection(pickOpen ? picked.flatMap((p) => {
+    const c = allCases?.find((c) => c.id === p.case_id);
+    return c ? [{ ...p, id: p.case_id, name: c.name }] : [];
+  }) : [], JSON.stringify([activeProject, activeSuiteId, pickOpen]));
 
   // 默认选中首个套件；选中项被删除时回落到首个
   useEffect(() => {
@@ -92,12 +103,14 @@ export default function SuitesPage() {
 
   function openCreate() {
     setEditingId(null);
+    setNameErr("");
     setForm({ name: "", description: "", on_failure: "continue" });
     setFormOpen(true);
   }
 
   function openEdit(s: SuiteItem) {
     setEditingId(s.id);
+    setNameErr("");
     setForm({
       name: s.name,
       description: s.description ?? "",
@@ -107,7 +120,11 @@ export default function SuitesPage() {
   }
 
   async function handleSubmit() {
-    if (!form.name.trim() || saving) return;
+    if (saving) return;
+    if (!form.name.trim()) {
+      setNameErr("请输入套件名称");
+      return;
+    }
     setSaving(true);
     try {
       if (editingId) {
@@ -120,7 +137,7 @@ export default function SuitesPage() {
       setEditingId(null);
       setForm({ name: "", description: "", on_failure: "continue" });
     } catch (e) {
-      alert("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
+      toastError("保存失败：" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
       setSaving(false);
     }
@@ -136,7 +153,7 @@ export default function SuitesPage() {
   }
 
   async function handleRunSuite() {
-    if (!activeSuite) return;
+    if (!activeSuite || running || bulk.busy || memberBulk.busy) return;
     setRunning(true);
     try {
       const res = await runTests({
@@ -146,7 +163,7 @@ export default function SuitesPage() {
       });
       setResult(res);
     } catch (e) {
-      alert("执行失败：" + (e instanceof Error ? e.message : "未知错误"));
+      toastError("执行失败：" + (e instanceof Error ? e.message : "未知错误"));
     } finally {
       setRunning(false);
     }
@@ -161,6 +178,7 @@ export default function SuitesPage() {
         actions={
           <div className="flex items-center gap-2">
             <Select
+              aria-label="选择项目"
               value={activeProject ?? ""}
               onChange={(e) => {
                 setProjectId(Number(e.target.value));
@@ -181,7 +199,9 @@ export default function SuitesPage() {
         }
       />
 
-      {isLoading ? (
+      {projects && projects.length === 0 ? (
+        <NoProjectGuide feature="用例套件" />
+      ) : isLoading ? (
         <Card className="p-8 text-center text-body text-muted-foreground">加载中…</Card>
       ) : !suites || suites.length === 0 ? (
         <EmptyState
@@ -197,6 +217,7 @@ export default function SuitesPage() {
         <div className="flex flex-col gap-4 lg:grid lg:grid-cols-[280px_1fr] lg:gap-6">
           {/* 套件列表 */}
           <div>
+            <BulkToolbar selection={bulk} actions={[{ label: "批量删除", danger: true, confirm: "删除所选套件？仅删除套件及成员关联，不删除正式用例。", eligible: () => !running, run: (s) => deleteSuite(s.id) }]} />
             <Select
               className="w-full lg:hidden"
               value={String(activeSuite?.id ?? "")}
@@ -210,7 +231,7 @@ export default function SuitesPage() {
               ))}
             </Select>
 
-            <Card className="hidden p-2 lg:block">
+            <Card className="p-2">
               {suites.map((s) => (
                 <div
                   key={s.id}
@@ -222,6 +243,7 @@ export default function SuitesPage() {
                       : "text-muted-foreground hover:bg-muted/60")
                   }
                 >
+                  <span onClick={(e) => e.stopPropagation()}><BulkCheckbox checked={bulk.selected.has(s.id)} onChange={() => bulk.toggle(s.id)} label={"选择" + s.name} disabled={bulk.busy} /></span>
                   <Layers className="h-4 w-4 shrink-0 text-faint-foreground" />
                   <div className="min-w-0 flex-1">
                     <div className="truncate">{s.name}</div>
@@ -288,7 +310,7 @@ export default function SuitesPage() {
                     </Button>
                     <Button
                       onClick={handleRunSuite}
-                      disabled={running || !suiteCases || suiteCases.length === 0}
+                      disabled={running || bulk.busy || memberBulk.busy || !suiteCases || suiteCases.length === 0}
                     >
                       {running ? (
                         <>
@@ -364,15 +386,18 @@ export default function SuitesPage() {
         }
       >
         <div className="space-y-4">
-          <div>
-            <label className="mb-1.5 block text-small text-muted-foreground">套件名称</label>
+          <Field label="套件名称" required error={nameErr}>
             <Input
               className="w-full"
               value={form.name}
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              error={!!nameErr}
+              onChange={(e) => {
+                setForm({ ...form, name: e.target.value });
+                if (nameErr) setNameErr("");
+              }}
               placeholder="如:登录冒烟套件"
             />
-          </div>
+          </Field>
           <div>
             <label className="mb-1.5 block text-small text-muted-foreground">描述</label>
             <Textarea
@@ -420,6 +445,12 @@ export default function SuitesPage() {
               <div className="mb-2 text-caption uppercase tracking-wide text-muted-foreground">
                 执行顺序（拖动顺序即执行顺序，可禁用单条）
               </div>
+              <BulkToolbar selection={memberBulk} actions={[
+                { label: "批量启用", run: async (row) => { setPicked((prev) => prev.map((p) => p.case_id === row.id ? { ...p, enabled: 1 } : p)); } },
+                { label: "批量禁用", run: async (row) => { setPicked((prev) => prev.map((p) => p.case_id === row.id ? { ...p, enabled: 0 } : p)); } },
+                { label: "移出套件", danger: true, confirm: "从当前编辑草稿移出所选成员？不会删除正式用例，点击保存后生效。", run: async (row) => { setPicked((prev) => prev.filter((p) => p.case_id !== row.id)); } },
+              ]} />
+              <p className="text-caption text-muted-foreground">批量成员变更点击保存后生效，取消将放弃。</p>
               {picked.length === 0 ? (
                 <div className="rounded-md border border-border px-3 py-6 text-center text-small text-muted-foreground">
                   尚未选入用例，从下方添加
@@ -437,6 +468,7 @@ export default function SuitesPage() {
                           on ? "" : "opacity-50"
                         }`}
                       >
+                        <BulkCheckbox checked={memberBulk.selected.has(c.id)} onChange={() => memberBulk.toggle(c.id)} label={"选择" + c.name} disabled={memberBulk.busy} />
                         <span className="w-5 shrink-0 text-center text-caption tnum text-faint-foreground">
                           {idx + 1}
                         </span>

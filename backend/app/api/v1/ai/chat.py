@@ -1,17 +1,17 @@
 """对话主链路：上下文组装（Skills 注入 / 知识库 RAG / 产物自动落库）、/chat 端点与流式生成。"""
 import asyncio
 import json
-import os
 import re
 import time
+import unicodedata
 from pathlib import Path
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.auth import require_permission
 from app.config import settings
-from app.core.exceptions import ConflictError
+from app.core.exceptions import ConflictError, ForbiddenError
 from app.core.paths import safe_filename, safe_join
 from app.core.sse import SSE_HEADERS
 from app.database import get_db
@@ -28,12 +28,60 @@ from app.services.knowledge import (
 )
 from app.services.skill_runtime import execute_skill, resolve_skill_run
 from app.core.sse import sse as _sse
-from app.services.skill_artifacts import save_artifact_data
+from app.services.mcp_agent import run_mcp_agent
 from ._shared import _call_llm_failover, _call_llm_stream_failover, _generation_error_text, _mark_generation_state, _notify_generation, _reply_stats, _set_generation_state, finalize_generation_detached
 from .sessions import _get_owned_session
 from .uploads import ChatIn
+from .chat_artifacts import (
+    SKILL_ARTIFACT_INSTRUCTION,
+    _extract_artifacts,
+    _persist_artifacts,
+    _strip_artifact_blocks,
+)
+from .chat_context import MAX_PICK, MAX_PICK_CHARS, _load_history, _load_picked_history
+
 router = APIRouter()
-_ARTIFACT_TAG = "PRISM-ARTIFACT"  # 模型产出产物用的围栏标记头
+
+_RAG_FINAL_INSTRUCTION = (
+    "\nKnowledge-base search is already complete and relevant passages are included below. "
+    "No tools are available. Answer the user directly by synthesizing those passages, "
+    "cite relevant passages with [n], and distinguish missing evidence from established facts. "
+    "Never output tool calls, XML/DSML, or plans to search again."
+)
+_RAG_RETRY_INSTRUCTION = (
+    "\nThe previous draft was an invalid tool request, not an answer. "
+    "The passages above are all available evidence. No tools are available. "
+    "Write a complete answer now, using [n] citations where supported."
+)
+_RAG_REPLY_FAILURE = (
+    "Unable to synthesize an answer from the retrieved knowledge-base passages. "
+    "Please retry or choose another model."
+)
+
+
+def _user_has_permission(user: User, permission: str) -> bool:
+    if user.is_superuser:
+        return True
+    return any(
+        permission in {item.strip() for item in (role.permissions or "").split(",")}
+        for role in (user.roles or [])
+    )
+
+
+def _looks_like_fake_kb_tool_call(text: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", text or "")
+    return bool(
+        re.search(r"<\s*(?:\|\s*){0,2}DSML\b", normalized, re.IGNORECASE)
+        and re.search(r"\bknowledge_search\b", normalized, re.IGNORECASE)
+    )
+
+
+def _rag_retry_messages(messages: list[dict]) -> list[dict]:
+    return [
+        {**messages[0], "content": messages[0]["content"] + _RAG_RETRY_INSTRUCTION},
+        *messages[1:],
+    ]
+
 
 
 async def _skill_runtime_context(db: AsyncSession, skill_names: list[str]) -> dict[str, str]:
@@ -81,16 +129,6 @@ def _read_skill_body(skill: Skill) -> str:
     return (skill.description or "").strip()
 
 
-SKILL_ARTIFACT_INSTRUCTION = (
-    "你可以按要求产出 Skills 运行产物（如生成的测试脚本/配置/数据集等）。"
-    "当需要把一个文件作为产物落库时，用如下围栏格式输出（可多个），"
-    "中文+原文不要改动围栏内部：\n"
-    f"```{_ARTIFACT_TAG}:<文件名>::<content-type>\n<文件内容>\n```\n"
-    "示例：\n"
-    f"```{_ARTIFACT_TAG}:test_demo.py::text/x-python\nimport pytest\n"
-    "def test_ok(): assert True\n```\n"
-    "围栏内的文件名不可含换行；content-type 可省略（默认纯文本）。"
-)
 
 
 _LARGE_LIST_RE = re.compile(r"(\d+)\s*条")
@@ -110,104 +148,10 @@ def _large_list_instruction(content: str) -> str:
     return _BATCH_HINT
 
 
-def _extract_artifacts(reply: str) -> list[dict]:
-    """从模型回复中解析 `<ARTIFACT_TAG>:filename::ctype\n<body>\n``` 产物块。
-
-    返回 [{filename, content_type, content}]。解析用简单状态机，正则在多语言围栏里不稳。
-    """
-    out: list[dict] = []
-    fence = f"```{_ARTIFACT_TAG}"
-    i = 0
-    while True:
-        idx = reply.find(fence, i)
-        if idx < 0:
-            break
-        # 头行：fence:filename::ctype
-        line_end = reply.find("\n", idx)
-        if line_end < 0:
-            break
-        header = reply[idx + len(fence):line_end].strip().strip(":")
-        # end fence = 下一个 ``` (从 body 开始找)
-        body_start = line_end + 1
-        close = reply.find("```", body_start)
-        if close < 0:
-            break
-        body = reply[body_start:close]
-        if body.endswith("\n"):
-            body = body[:-1]
-        # 解析 filename::ctype
-        if "::" in header:
-            filename, ctype = header.split("::", 1)
-        else:
-            filename, ctype = header.strip(), ""
-        filename = filename.strip()
-        if filename:
-            out.append(
-                {
-                    "filename": os.path.basename(filename),
-                    "content_type": ctype.strip() or None,
-                    "content": body,
-                }
-            )
-        i = close + 3
-    return out
 
 
-async def _persist_artifacts(
-    db: AsyncSession,
-    artifacts: list[dict],
-    *,
-    skill_id: int | None,
-    session_id: int | None,
-    generation_duration_ms: int | None = None,
-) -> int:
-    """把产物落盘并写入 SkillArtifact 表。返回落库条数。"""
-    if not artifacts:
-        return 0
-    count = 0
-    for a in artifacts:
-        data = a["content"].encode("utf-8")
-        # 文件名是模型生成的，同样不可信：save_artifact_data 内部会压成纯文件名
-        # （防 ../ 穿越）并加 8 位随机前缀防同名覆盖。
-        save_artifact_data(
-            db,
-            data=data,
-            filename=a["filename"],
-            skill_id=skill_id,
-            session_id=session_id,
-            generation_duration_ms=generation_duration_ms,
-            content_type=a["content_type"],
-        )
-        count += 1
-    if count:
-        await db.flush()
-    return count
 
 
-def _strip_artifact_blocks(reply: str) -> str:
-    """把回复中的产物围栏块替换成简短「产物已落库」提示行，避免重复展示内容。"""
-    fence = f"```{_ARTIFACT_TAG}"
-    out = reply
-    # 反复移除首个匹配块
-    while True:
-        idx = out.find(fence)
-        if idx < 0:
-            break
-        line_end = out.find("\n", idx)
-        if line_end < 0:
-            break
-        close = out.find("```", line_end + 1)
-        if close < 0:
-            break
-        header = out[idx + len(fence):line_end].strip().strip(":")
-        fname = header.split("::", 1)[0].strip() if "::" in header else header.strip()
-        placeholder = f"📦 产物已落库：{fname}" if fname else "📦 产物已落库"
-        # 去 close 后的换行
-        end = close + 3
-        if end < len(out) and out[end] == "\n":
-            end += 1
-        out = out[:idx] + placeholder + out[end:]
-    return out
 
 
 SKILL_RESULT_INSTRUCTION = (
@@ -232,129 +176,6 @@ def _clip_middle(text: str, limit: int) -> str:
     return f"{text[:head]}\n...（中间省略 {len(text) - limit} 字）...\n{text[-tail:]}"
 
 
-# pick 档的两道预算。超限**必须说出来**：静默截断会让用户以为勾了的都送到了。
-MAX_PICK = 40
-MAX_PICK_CHARS = 24000
-
-
-async def _load_history(
-    db: AsyncSession,
-    session_id: int,
-    *,
-    mode: str,
-    picked_ids: list[int],
-) -> tuple[list, str]:
-    """按上下文档位取历史消息。返回 (历史消息, 要补进系统提示的说明)。
-
-    三档刻意走三条路而不合并：``auto`` 那条查询与本功能上线前**逐字节一致**。
-    它是默认档，绝大多数对话走它；任何“顺手统一一下”的重构都会让这部分
-    行为发生不可见的漂移。不对称是故意的。
-
-    **本函数不负责本轮用户消息**。注意一个反直觉的事实：本轮用户消息在
-    调到这里之前就已经 commit 进库了，所以 ``auto`` 那条查询会把它一并抓回来。
-    ``none``/``pick`` 拿不到它，由调用方显式补在末尾。
-    """
-    if mode == "none":
-        return [], ""
-
-    if mode == "pick":
-        return await _load_picked_history(db, session_id, picked_ids)
-
-    # auto：原样保留，勿动。
-    rows = await db.execute(
-        select(ChatMessage)
-        .where(ChatMessage.session_id == session_id)
-        .order_by(ChatMessage.id.desc())
-        .limit(20)
-    )
-    return list(reversed(rows.scalars().all())), ""
-
-
-async def _load_picked_history(
-    db: AsyncSession, session_id: int, picked_ids: list[int]
-) -> tuple[list, str]:
-    """只取用户勾选的那几条历史（及其配对的提问）。
-
-    四条约束，每一条都对应一种会静默出错的写法：
-
-    1. **不带 limit**。前端消息列表是全量返回的，用户能勾到第 1 轮；
-       沿用 auto 那条的 ``limit(20)`` 会把早期勾选静默丢掉——UI 显示“已选”、实际没带。
-    2. **归属校验写进 where**（而非事后过滤），否则传他人会话的 id 就能把别人的
-       对话内容读出来。排序也不信前端，一律按 id 升序。
-    3. **剔除本轮**。本轮用户消息已落库，是本会话 role='user' 的最大 id。
-       前端不会勾它（界面上还没这一轮），但带进来就会拼重。
-    4. **只勾 assistant 时补齐配对的 user**。否则模型看到连着两条 assistant，
-       会当成自己连说了两次话，role 序列破裂后回答质量明显下降。
-    """
-    if not picked_ids:
-        return [], ""
-
-    current_user_id = await db.scalar(
-        select(func.max(ChatMessage.id)).where(
-            ChatMessage.session_id == session_id,
-            ChatMessage.role == "user",
-        )
-    )
-    # 用 set 去重（顺序稍后一律按 id 重排，不依赖入参顺序）。
-    # 本轮不在这里剔：配对补齐还会往 wanted 里加东西，剔除只能放在那之后。
-    # 在两处各剔一次看着更保险，实则是两份必须同时正确的真相：删掉任一处
-    # 行为都不变，于是两处都测不出来，它们会一起腐掉。
-    wanted = set(picked_ids)
-
-    # 只拉 (id, role) 算配对：整会话的 content 可能很大，没必要为了配对全拿回来。
-    skeleton = (
-        await db.execute(
-            select(ChatMessage.id, ChatMessage.role)
-            .where(ChatMessage.session_id == session_id)
-            .order_by(ChatMessage.id)
-        )
-    ).all()
-
-    for idx, (mid, role) in enumerate(skeleton):
-        if mid in wanted and role == "assistant":
-            for prev_id, prev_role in reversed(skeleton[:idx]):
-                if prev_role == "user":
-                    wanted.add(prev_id)
-                    break
-
-    # 剔除本轮的**唯一**落点，必须在配对补齐之后：被勾的 assistant
-    # 紧跟在本轮之后时，它的“最近一条 user”正是本轮，补齐会把它加回来。
-    # 本轮拼两遍 = 模型看到用户把同一句话说了两次。
-    wanted.discard(current_user_id)
-
-    # 超条数预算时保留**最近**的：距离本轮越近的上下文通常越相关。
-    ordered = [mid for mid, _ in skeleton if mid in wanted]
-    dropped = 0
-    if len(ordered) > MAX_PICK:
-        dropped = len(ordered) - MAX_PICK
-        ordered = ordered[-MAX_PICK:]
-
-    rows = await db.execute(
-        select(ChatMessage)
-        .where(
-            # 归属校验的第二道：骨架查询已按 session 过滤过一次。看着冗余，
-            # 但两道都在才叫防线——删其中任一道都测不出来，一起删就漏别人的对话。
-            ChatMessage.session_id == session_id,
-            ChatMessage.id.in_(ordered),
-        )
-        .order_by(ChatMessage.id)  # 不信前端顺序；也不带 limit
-    )
-    picked = list(rows.scalars().all())
-
-    # 字符预算：从最早的那头丢，同样是为了保留离本轮最近的几轮。
-    total = sum(len(m.content or "") for m in picked)
-    while picked and total > MAX_PICK_CHARS:
-        total -= len(picked[0].content or "")
-        picked.pop(0)
-        dropped += 1
-
-    note = ""
-    if dropped:
-        note = (
-            f"\n\n注：用户勾选的历史超出上下文预算，已省略最早的 {dropped} 条。"
-            "如果回答需要那部分内容，请直接告诉用户哪里不够，不要自行脑补。"
-        )
-    return picked, note
 
 
 async def _build_chat_messages(
@@ -465,6 +286,7 @@ async def _build_chat_messages(
         rag_lines.extend(failures)
         if rag_lines:
             system_prompt += "\n以下为引用知识库的检索上下文，请据此作答：\n" + "\n".join(rag_lines)
+        system_prompt += _RAG_FINAL_INSTRUCTION
 
     if skill_hints:
         # 引用了本可执行的技能却没触发，必须说清原因，否则"技能没生效"完全静默。
@@ -498,7 +320,14 @@ async def _build_chat_messages(
         system_prompt += f"\n\n{batch_hint}"
 
     messages = [{"role": "system", "content": system_prompt}]
-    messages += [{"role": m.role, "content": m.content} for m in history]
+    messages += [
+        {"role": m.role, "content": (
+            "Previous assistant reply was invalid; use the current retrieved passages instead."
+            if m.role == "assistant" and _looks_like_fake_kb_tool_call(m.content)
+            else m.content
+        )}
+        for m in history
+    ]
     if context_mode != "auto":
         # 本轮用户消息必须显式补在末尾。
         #
@@ -515,10 +344,12 @@ async def _build_chat_messages(
 @router.post("/chat")
 async def chat(
     payload: ChatIn,
-    current: User = Depends(require_permission("ai:manage")),
+    current: User = Depends(require_permission("ai:chat", aliases=("ai:manage",))),
     db: AsyncSession = Depends(get_db),
 ):
     """发送消息并获取 AI 回复（非流式）。"""
+    if payload.mcp_server_ids and not _user_has_permission(current, "mcp:use"):
+        raise ForbiddenError("无权限：mcp:use")
     # 1) 确定会话（无则自动创建，标题取首句）
     if payload.session_id:
         session = await _get_owned_session(db, payload.session_id, current.id)
@@ -546,6 +377,7 @@ async def chat(
         "files": [f.model_dump() for f in payload.files],
         "kb": payload.ref_kbs,
         "skills": payload.ref_skills,
+        "mcp": payload.mcp_server_ids,
     }
     user_msg = ChatMessage(
         session_id=session.id,
@@ -595,6 +427,7 @@ async def chat(
                     export_skill_id=(
                         executable_skill.id if executable_skill else None
                     ),
+                    user_id=current.id,
                 ),
             )
         except chat_runs.RunAlreadyLive as exc:
@@ -616,6 +449,20 @@ async def chat(
 
     # 5) 非流式：同样"先跑技能、再交给模型收口"，两条路的语义必须一致，
     #    否则同一次请求换个 stream 开关就得到不同的对话内容。
+    #    并发守卫（补流式那道 409 的盲区）：非流式不挂 SSE run，但同样要独占会话。
+    #    上面第 528 行的 live_run 只认得 start_run 起的流式 run，非流式若不在这里占槽，
+    #    两发并排的非流式请求会双双越过 409、交错写同一会话的历史与终态位。
+    #    reserve 是同步原子操作：即便两发都挤过了 528，先到这里的占住、后到的拿 409。
+    try:
+        chat_runs.reserve(session.id)
+    except chat_runs.RunAlreadyLive as exc:
+        # 与流式分支同一处理：撤掉刚存下的用户消息，别在历史里留一条没人回答的提问。
+        await db.delete(user_msg)
+        await db.commit()
+        raise ConflictError(
+            "该会话正在生成中，请等它结束或先点停止（不同会话可以同时生成）"
+        ) from exc
+
     generation_started = time.perf_counter()
     # 会话主键先落成普通 int：下面任何一处 rollback 都会把 ORM 属性全置为 expired，
     # 此后 `session.id` 这种裸属性访问会触发一次隐式懒加载——在 async session 里
@@ -659,9 +506,37 @@ async def chat(
             context_message_ids=payload.context_message_ids,
         )
         # diag 与流式那份同形（attempts / succeeded / model / usage）：统计口径只有
-        # `_reply_stats` 一处实现，两条路径共用，非流式不再自己判断"谁答的"（§1.12c）。
+        # `_reply_stats` 一处实现、"模型没收口"的实话只有 `_model_skipped_note` 一处实现，
+        # 两条路径共用，非流式不再自己判断"谁答的"、也不再写第二份未收口文案（§1.12c）。
         diag: dict = {}
-        reply, used_cfg = await _call_llm_failover(db, cfg, messages, diag)
+        if payload.mcp_server_ids:
+            reply, used_cfg = await run_mcp_agent(
+                db,
+                cfg,
+                messages,
+                payload.mcp_server_ids,
+                session_id=session_pk,
+                user_id=current.id,
+                diag=diag,
+            )
+        else:
+            reply, used_cfg = await _call_llm_failover(db, cfg, messages, diag)
+        if (
+            not payload.mcp_server_ids
+            and payload.ref_kbs
+            and used_cfg
+            and _looks_like_fake_kb_tool_call(reply)
+        ):
+            retry_diag: dict = {}
+            retried, retry_cfg = await _call_llm_failover(
+                db, used_cfg, _rag_retry_messages(messages), retry_diag
+            )
+            if retry_cfg and not _looks_like_fake_kb_tool_call(retried):
+                reply, used_cfg = retried, retry_cfg
+                diag.update(retry_diag)
+            else:
+                reply = _RAG_REPLY_FAILURE
+                diag["rag_reply_failed"] = True
         if skill_error:
             # 技能崩了这件事要进正文，别只留在 generation_error 里：这条回复会被
             # 当成历史带进下一轮，读到它的人（和模型）都得知道数据是残缺的。
@@ -671,12 +546,12 @@ async def chat(
                 else f"（{skill_error}，已回退到模型对话。）"
             )
             head = f"{skill_text}\n\n{note}" if skill_text else note
-            reply = f"{head}\n\n" + (reply if used_cfg else _MODEL_UNAVAILABLE_NOTE)
+            reply = f"{head}\n\n" + (reply if used_cfg else _model_skipped_note(diag))
         elif skill_text:
             # 技能已经真跑出结果了，这时候再把"本地降级文案"接在后面等于用一段假回答
             # 盖掉真产出；换成一句实话，正文仍以技能输出为准。
             reply = skill_text + "\n\n" + (
-                reply if used_cfg else _MODEL_UNAVAILABLE_NOTE
+                reply if used_cfg else _model_skipped_note(diag)
             )
         generation_duration_ms = round((time.perf_counter() - generation_started) * 1000)
         # 回复导出改为**用户主动触发**：生成完成后前端弹框让用户勾选格式，确认后
@@ -687,7 +562,9 @@ async def chat(
             await _persist_artifacts(
                 db,
                 artifacts,
-                skill_id=None,
+                # 与流式一致：产物归属于本轮命中的可执行技能（没有则 None），别一律写 None，
+                # 否则同一次技能对话产出的产物在两条路径下 skill 归属会不一样。
+                skill_id=executable_skill.id if executable_skill else None,
                 session_id=session.id,
                 generation_duration_ms=generation_duration_ms,
             )
@@ -710,11 +587,16 @@ async def chat(
         db.add(ai_msg)
         # 与流式同一套分档：技能挂了且模型也没接住 = failed；模型接住了 = completed
         # 但把技能为什么挂留在 generation_error 里（否则事后查不出技能崩过）。
-        if skill_error and not used_cfg:
+        if diag.get("rag_reply_failed"):
+            nonstream_status = "failed"
+        elif skill_error and not used_cfg:
             nonstream_status = "failed"
         else:
             nonstream_status = "completed"
-        _set_generation_state(session, nonstream_status, skill_error or None)
+        _set_generation_state(
+            session, nonstream_status,
+            _RAG_REPLY_FAILURE if diag.get("rag_reply_failed") else skill_error or None,
+        )
         await db.commit()
         await db.refresh(ai_msg)
         # 非流式的成功收口没走 _mark_generation_state，通知得在这里自己发一次
@@ -735,6 +617,11 @@ async def chat(
             db, session_pk, "failed", f"{type(exc).__name__}: {exc}"
         )
         raise
+    finally:
+        # reserve 占的会话槽必须还回去，否则这个会话此后永远被 live_run 判为"生成中"、
+        # 一直 409。用 session_pk（int）而不是 session.id：异常路径 rollback 后读裸属性会
+        # 撞 MissingGreenlet。release 只移除非流式占位，不影响任何流式 run。
+        chat_runs.release(session_pk)
 
     return {
         "code": 200,
@@ -781,6 +668,7 @@ async def _stream_chat(
     session_id: int,
     cfg: LLMConfig | None,
     payload: ChatIn,
+    user_id: int,
     skill_id: int | None = None,
     skill_name: str | None = None,
     skill_hints: tuple[tuple[str, str], ...] = (),
@@ -846,6 +734,8 @@ async def _stream_chat(
                     # 导出契约技能 id：本轮引用了它 → 回复完成后前端弹"导出产物"框，
                     # 勾选格式确认后调 POST /skills/{id}/export-reply。
                     "export_skill_id": export_skill_id,
+                    "mcp_servers": diag.get("mcp_servers") or [],
+                    "mcp_calls": diag.get("mcp_calls") or [],
                 }
             }
         )
@@ -925,16 +815,45 @@ async def _stream_chat(
             if skill_pieces:
                 collected.append("\n")
                 yield _sse({"txt": "\n"})
-            async for piece in _call_llm_stream_failover(
-                db,
-                cfg,
-                messages,
-                diag,
-                # 技能轮次不要降级文案：宁可说"没模型解读"，也不能拿模板文字冒充解读。
-                fallback_on_all_failed=not skill_pieces,
-            ):
-                collected.append(piece)
-                yield _sse({"txt": piece})
+            if payload.mcp_server_ids:
+                answer, _used_cfg = await run_mcp_agent(
+                    db,
+                    cfg,
+                    messages,
+                    payload.mcp_server_ids,
+                    session_id=session_id,
+                    user_id=user_id,
+                    diag=diag,
+                )
+                if answer:
+                    collected.append(answer)
+                    yield _sse({"txt": answer})
+            elif payload.ref_kbs:
+                pieces = [piece async for piece in _call_llm_stream_failover(
+                    db, cfg, messages, diag, fallback_on_all_failed=not skill_pieces,
+                )]
+                answer = "".join(pieces)
+                if diag.get("succeeded") and _looks_like_fake_kb_tool_call(answer):
+                    retry_diag: dict = {}
+                    retried = "".join([piece async for piece in _call_llm_stream_failover(
+                        db, cfg, _rag_retry_messages(messages), retry_diag,
+                        fallback_on_all_failed=not skill_pieces,
+                    )])
+                    if retry_diag.get("succeeded") and not _looks_like_fake_kb_tool_call(retried):
+                        answer = retried
+                        diag.update(retry_diag)
+                    else:
+                        answer = _RAG_REPLY_FAILURE
+                        diag["rag_reply_failed"] = True
+                if answer:
+                    collected.append(answer)
+                    yield _sse({"txt": answer})
+            else:
+                async for piece in _call_llm_stream_failover(
+                    db, cfg, messages, diag, fallback_on_all_failed=not skill_pieces,
+                ):
+                    collected.append(piece)
+                    yield _sse({"txt": piece})
             if skill_pieces and not diag.get("succeeded"):
                 note = _model_skipped_note(diag)
                 collected.append(note)
@@ -975,7 +894,7 @@ async def _stream_chat(
         full = ("".join(skill_pieces) + "".join(collected)).rstrip()
         # 所有候选都没连上：正文里是本地降级文案，状态必须记 failed 并带上逐候选原因，
         # 否则前端只看到一段"看着像回答"的文字，完全不知道模型根本没被调用到。
-        model_ok = bool(diag.get("succeeded"))
+        model_ok = bool(diag.get("succeeded")) and not diag.get("rag_reply_failed")
         attempted = bool(diag.get("attempts"))
         # 耗时上移出 `if full:`：它是"这一轮花了多久"，空回复那一轮同样花了时间，
         # 而且下面写助手消息时要用同一个数，不能各算一遍算出两个值。
@@ -1011,7 +930,10 @@ async def _stream_chat(
             session = await db.get(ChatSession, session_id)
             terminal_status: str | None = None
             if session is not None:
-                if skill_error and not model_ok:
+                if diag.get("rag_reply_failed"):
+                    _set_generation_state(session, "failed", _RAG_REPLY_FAILURE)
+                    terminal_status = "failed"
+                elif skill_error and not model_ok:
                     # 技能挂了、模型也没接住：这一轮确实没交付东西，记 failed。
                     # （哪怕留着半截原始输出——那是"有残骸"，不是"生成成功"。）
                     _set_generation_state(

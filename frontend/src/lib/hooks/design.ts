@@ -1,8 +1,9 @@
-// 从 lib/hooks.ts 拆分（2026-09-06）：测试设计：接口 / 内置函数 / 用例 / 元素 / 套件。
+// 测试设计：接口 / 内置函数 / 用例 / 元素 / 套件。
 import { mutate } from "swr";
 import api from "../api";
 import { useApi } from "../swr";
 import { ApiItem, TestCaseItem } from "./types";
+import type { CaseFolderItem } from "../caseTree";
 
 // ==================== 接口 ====================
 /**
@@ -69,10 +70,8 @@ export async function deleteApiItem(id: number) {
   await mutate((k) => typeof k === "string" && k.startsWith("/design/apis"));
 }
 
-/** 调试请求回声：后端**渲染后**的真实请求。界面上「请求地址 / 请求参数」显示的就是它。
-
-    前端刻意不重算：`${字段名}` 与内置函数只有后端一份实现（runner/varsub），
-    前端照抄一遍必然与后端漂开，而漂开的表现是"页面显示替换了、实际发的是字面量"。 */
+/** 调试请求回声：后端渲染后的真实请求（界面「请求地址/参数」显示的就是它）。
+    前端不重算：${字段名} 与内置函数只有后端一份实现，重算必然与后端漂开。 */
 export interface ApiDebugRequestEcho {
   method: string;
   url: string;
@@ -104,15 +103,12 @@ export interface ApiDebugResult {
   error?: string;
   /** 成功与失败分支都会带（地址拼错/变量没替换上正是最常见的失败原因） */
   request?: ApiDebugRequestEcho;
-  /** 未命中的占位符原文（如 `${没这个变量}`）。非空即表示后端**拒发了这次请求**：
-      变量名/内置函数名写错时把字面量发出去，只会换回一个语义无关的 4xx，真因就此消失。 */
+  /** 未命中的占位符原文。非空表示后端拒发了这次请求（变量/函数名写错）。 */
   unresolved?: string[];
-  /** 提取器的逐条结果（§5.35）。调试**只验不写**：不落库、不进变量表，
-      用的是执行器同一份实现，所以"调试取到了"能代表"执行也取得到"。 */
+  /** 提取器逐条结果。调试只验不写，用执行器同一份实现。 */
   extractions?: ApiExtractionRow[];
-  /** 前置脚本回执：只有请求里带了 pre_script 才有。`set_vars` 是这段脚本**实际交出去的名字**
-      ——body 里该引的就是它们（脚本内部的局部变量名不出沙箱）。`output` 是脚本 print 的内容。
-      前置真失败时后端不发请求：`ok=false` + error 前缀「前置条件执行失败」。 */
+  /** 前置脚本回执（仅当带了 pre_script）。set_vars 是脚本实际交出的名字；
+      output 是 print 内容；前置失败时后端不发请求、error 前缀「前置条件执行失败」。 */
   pre?: {
     ok: boolean;
     skipped: boolean;
@@ -169,20 +165,49 @@ export function useBuiltins() {
 }
 
 // ==================== 用例 ====================
-export function useCases(projectId: number | null, keyword?: string) {
+export function useCases(projectId: number | null, keyword?: string, folderId?: number | null) {
   const params = new URLSearchParams();
   if (projectId) params.set("project_id", String(projectId));
   if (keyword) params.set("keyword", keyword);
+  if (folderId !== null && folderId !== undefined) params.set("folder_id", String(folderId));
   const qs = params.toString();
-  return useApi<TestCaseItem[]>(`/design/cases${qs ? `?${qs}` : ""}`);
+  return useApi<TestCaseItem[]>(projectId ? `/design/cases${qs ? `?${qs}` : ""}` : null);
+}
+
+export function useCaseFolders(projectId: number | null) {
+  return useApi<CaseFolderItem[]>(projectId ? `/design/case-folders?project_id=${projectId}` : null);
+}
+
+export async function createCaseFolder(data: {
+  project_id: number; parent_id: number | null; name: string; keywords: string[];
+}): Promise<{ id: number; name: string }> {
+  const response = await api.post("/design/case-folders", data) as { data: { id: number; name: string } };
+  await mutate((key) => typeof key === "string" && key.startsWith("/design/case-folders?"));
+  return response.data;
+}
+
+export async function updateCaseFolder(id: number, data: {
+  name?: string; parent_id?: number | null; keywords?: string[];
+}) {
+  await api.put(`/design/case-folders/${id}`, data);
+  await mutate((key) => typeof key === "string" && key.startsWith("/design/case-folders?"));
+}
+
+export async function deleteCaseFolder(id: number) {
+  await api.delete(`/design/case-folders/${id}`);
+  await mutate((key) => typeof key === "string" && key.startsWith("/design/case-folders?"));
 }
 
 export async function createCase(data: {
   project_id: number;
   name: string;
   case_type?: string;
+  folder_id?: number | null;
 }): Promise<TestCaseItem> {
-  return api.post("/design/cases", data);
+  const created = await api.post("/design/cases", data) as TestCaseItem;
+  await mutate((key) => typeof key === "string" && key.startsWith("/design/cases?"));
+  await mutate((key) => typeof key === "string" && key.startsWith("/design/case-folders?"));
+  return created;
 }
 
 /** 单条用例详情（详情页用）。 */
@@ -290,10 +315,7 @@ export interface TestScriptItem {
 }
 
 /**
- * 前置脚本模板列表。
- *
- * 默认只取 `manual`（手写脚本）：UI 录制产物同居这张表，但那是一整段 playwright
- * codegen，不是用来被前置条件引用的。要看录制存档传 `recording`，要全部传 `all`。
+ * 前置脚本模板列表。默认只取 manual（手写）；UI 录制存档传 recording，全部传 all。
  */
 export function useTestScripts(
   projectId: number | null,
@@ -353,8 +375,7 @@ export async function debugTestScript(data: {
   content: string;
   project_id?: number | null;
 }): Promise<ScriptDebugResult> {
-  // 沙箱超时是 30s（与执行期同口径）。axios 实例默认也是 30s，撞上就会先被前端掐断，
-  // 把后端那句「前置脚本执行超时」换成一句 axios 的 timeout of 30000ms exceeded。
+  // 沙箱超时 30s（与执行期同口径）。axios 默认也 30s，撞上会被前端先掐断，故放宽到 45s。
   return api.post("/design/scripts/debug", data, { timeout: 45000 });
 }
 
@@ -411,13 +432,27 @@ export interface ElementPageItem {
   element_count: number;
 }
 
+export interface ApiExtractor {
+  name: string;
+  jsonpath: string;
+}
+
+export interface ApiMatch {
+  url_pattern: string;
+  method: string;
+}
+
 export interface ElementItem {
   id: number;
   page_id: number;
   name: string;
+  /** 元素种类：element=普通 UI 定位器；api=抓取接口 */
+  element_kind?: string;
   locator_type: string;
   locator_value: string;
   description: string | null;
+  api_match?: ApiMatch | null;
+  api_extractors?: ApiExtractor[] | null;
 }
 
 export function useElementPages(projectId: number | null) {
@@ -452,9 +487,12 @@ export async function updateElementPage(
 export async function createElement(data: {
   page_id: number;
   name: string;
-  locator_type: string;
-  locator_value: string;
+  element_kind?: string;
+  locator_type?: string;
+  locator_value?: string;
   description?: string;
+  api_match?: ApiMatch | null;
+  api_extractors?: ApiExtractor[] | null;
 }) {
   await api.post("/elements", data);
   await mutate(`/elements?page_id=${data.page_id}`);

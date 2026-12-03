@@ -473,9 +473,7 @@ async def test_db_connection(
             "driver_installed": bool(res.get("driver_installed")),
             "driver": res.get("driver"),
             "stage": res.get("stage"),
-            # 实际连上的库名（库名留空时会是探测用的默认库），以及验证范围/环境提示。
-            # note 与 message 分开：note 讲的是本机环境或验证范围，不是失败原因，
-            # 混进 message 会把排查引向错误的方向。
+            # 实际连上的库名（留空时是探测默认库）与验证范围/环境提示。note 讲环境或验证范围而非失败原因，与 message 分开以免误导排查
             "database": res.get("database"),
             "note": res.get("note"),
         },

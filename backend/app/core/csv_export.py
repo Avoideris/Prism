@@ -1,42 +1,23 @@
 """CSV 导出（§1.12h）。
 
-唯一职责：把"一批行"变成**能直接被 Excel 打开的 CSV 响应**。
-审计与用量两个读侧共用这一份 —— 各写一遍的症状是"两个导出一个有 BOM 一个没有"、
-"一个 NULL 是空单元格另一个是 `None`"，而这两种错都要等用户拿 Excel 打开才看得见。
+把"一批行"变成能直接被 Excel 打开的 CSV 响应（或同数据的 JSON，见⑤）。审计与用量共用，避免
+"一个有 BOM 一个没有"这类要 Excel 打开才看得见的分歧。
 
-## 四个刻意的决定
+五个刻意的决定：
+① NULL 是空单元格，不是 0 也不是 "None"（total_tokens IS NULL 可能"没连上"或"计量有洞"，导出用于对账）。
+② 上限 + 响亮报错，绝不静默截断：超过 EXPORT_MAX_ROWS 直接 400（静默截断是另一种谎）。
+③ CSV 公式注入防护：以 = + - @ 开头的单元格加前导 '（Excel 文本标记，不显示），防 =cmd|... 被当公式执行。
+④ 文件名用 ASCII：前端只认 filename="..."，不认 RFC 5987 的 filename*=UTF-8''，中文名会变百分号编码。
+⑤ JSON 是同一份数据的机读形态：?format=json 与 CSV 共用同一批行、同一上限、同一审计标注；
+   差别是键用稳定英文名、值保留原始类型（不过 csv_cell 那道字符串化）。
 
-**① NULL 是空单元格，不是 `0` 也不是 `"None"`。**
-与 §1.12f 同一条纪律：`total_tokens IS NULL` 可能"没连上"也可能"计量有洞"，
-写成 0 会让两者与"真的用了 0 个"变成同一个数 —— 而导出唯一的用途就是对账。
-
-**② 上限 + 响亮报错，绝不静默截断。**
-审计表只增不减，不带筛选导出会拉全表。所以超过 `EXPORT_MAX_ROWS` 直接 **400**
-并报出"匹配 N 条、上限 M 条、请缩小范围" —— **静默截断是另一种谎**
-（`scripts/_clean_gate_records.py` 打印"复查：还剩 0 条"并以退出码 0 结束，就是那个教训）。
-
-**③ CSV 公式注入防护。**
-以 `= + - @` 开头的单元格加前导 `'`：Excel 把它当"这是文本"的标记（**不显示**），
-于是显示值与真实值一致，而 `=cmd|'/c calc'!A1` 这类内容不会被当公式执行。
-审计/用量的值大量来自用户输入（动作名、路径、操作者名）—— 不加这一层，
-"导出给合规看"这个动作本身就是一个攻击面。
-
-**④ 文件名用 ASCII。**
-既有前端解析 `content-disposition` 用的是 `filename="?([^";]+)"?`，
-**认不出 RFC 5987 的 `filename*=UTF-8''`** —— 中文名会变成一串百分号编码。
-所以这里只发 ASCII 名（带时间戳区分多次导出），不做编码兜底：
-兜底会让"有人传了中文名"悄悄过关，然后在前端变成一个乱码文件名。
-
-## 为什么不用流式响应
-
-`StreamingResponse` 在发送时**请求 session 已经结束**（`api/v1/ai/chat.py` 的注释
-记过这个坑：要用独立 session 贯穿整个生成器）。上限内一次性构建的代价可控，
-不值得为此再引入那个坑。
+不用流式响应：StreamingResponse 发送时请求 session 已结束（见 ai/chat.py 的坑），上限内一次性构建代价可控。
 """
 from __future__ import annotations
 
 import csv
 import io
+import json
 from datetime import datetime, timezone
 from typing import Any, Iterable, Sequence
 
@@ -46,17 +27,20 @@ from app.config import settings
 from app.core.exceptions import BadRequestError
 
 __all__ = [
+    "EXPORT_FORMATS",
     "EXPORT_MAX_ROWS",
     "csv_cell",
     "csv_response",
+    "json_response",
     "ensure_exportable",
     "stamped_filename",
 ]
 
-#: 单次导出的行数上限。超过就 400 让用户缩小范围（见模块 docstring ②）。
-#: 值来自 Settings（env `EXPORT_MAX_ROWS` 可调）；保留模块级名字是为了既有引用
-#: 与测试 monkeypatch 兼容 —— `ensure_exportable` 读的是模块全局，不是 settings。
+#: 单次导出行数上限，超过 400（见 docstring ②）。值来自 Settings，保留模块级名字为兼容测试 monkeypatch。
 EXPORT_MAX_ROWS = settings.EXPORT_MAX_ROWS
+
+#: 导出格式取值域。端点用 check_vocabulary 校验，域外 400 而非静默按 CSV 导。
+EXPORT_FORMATS = frozenset({"csv", "json"})
 
 #: Excel 会把以这些字符开头的单元格当公式（见模块 docstring ③）。
 _FORMULA_PREFIXES = ("=", "+", "-", "@")
@@ -114,11 +98,28 @@ def csv_response(
     )
 
 
-def stamped_filename(prefix: str) -> str:
-    """`audit-logs-20260917-200530.csv` 这种带时间戳的 ASCII 文件名。
+def json_response(
+    filename: str,
+    keys: Sequence[str],
+    rows: Iterable[Sequence[Any]],
+) -> Response:
+    """键 + 行 → JSON 导出响应（对象数组）。
 
-    时间戳取 **UTC**：文件名里的时间不该随服务器时区变，而导出内容里各行的
-    时间字段已经带了自己的时区信息，两者不冲突。
+    与 csv_response 吃同一批 rows（见 docstring ⑤）：keys[i] 对应每行第 i 个值，键用稳定英文名，
+    值保持原始类型（None → null，时间等由 default=str 兜底成 ISO 文本）。
+    """
+    data = [dict(zip(keys, row)) for row in rows]
+    return Response(
+        content=json.dumps(data, ensure_ascii=False, default=str).encode("utf-8"),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def stamped_filename(prefix: str, *, ext: str = "csv") -> str:
+    """带时间戳的 ASCII 文件名，如 audit-logs-20260917-200530.csv。
+
+    时间戳取 UTC（文件名的时间不该随服务器时区变）。ext 只接受导出格式名（csv/json）。
     """
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    return f"{prefix}-{ts}.csv"
+    return f"{prefix}-{ts}.{ext}"

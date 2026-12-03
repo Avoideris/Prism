@@ -1,26 +1,20 @@
 """Rerank 重排可选位（阶段一）。
 
-失败策略与向量通道刻意**分层**：
+失败策略与向量通道刻意分层：向量空间错了是正确性问题（静默零命中难定位），故 `resolve_kb_provider`
+宁可报错不降级；重排挂了只是质量问题（候选已在手，跳过只是退回 RRF 序），故失败抛 `RerankError`、
+由 `search_kb` 转 warning 透传，检索照常返回。
 
-- 向量空间错了是**正确性**问题——静默零命中、事后无法定位，所以 `resolve_kb_provider`
-  采取"宁可报错不要降级"（见 services/knowledge.py 的模块注释）。
-- 重排挂了只是**质量**问题——候选集已经在手上，跳过重排只是排序退回 RRF 融合序，
-  结果不会错，只会"没那么准"。所以这里失败抛 `RerankError`，由 `search_kb` 捕获后
-  转成 warning 透传给界面，检索照常返回。
+配置：`RERANK_API_URL` / `RERANK_API_KEY` / `RERANK_MODEL`。缺 URL 或 MODEL = 未配置，
+`resolve_rerank_provider` 返回 None、调用方直接跳过（可选位、非必装件）。
 
-配置（settings）：`RERANK_API_URL` / `RERANK_API_KEY` / `RERANK_MODEL`。
-缺 URL 或 MODEL 任一项 = 未配置，`resolve_rerank_provider` 返回 None，调用方直接跳过
-（`rerank_applied=False`）——这是"可选位"，不是必装件。
-
-协议：Jina / Cohere / SiliconFlow 兼容的 `POST {base}/rerank`：
-
-    {"model": "...", "query": "...", "documents": ["...", ...], "top_n": n}
+协议（Jina/Cohere/SiliconFlow 兼容的 `POST {base}/rerank`）：
+    {"model": "...", "query": "...", "documents": [...], "top_n": n}
     → {"results": [{"index": 0, "relevance_score": 0.98}, ...]}
-
-`index` 是 documents 数组的原下标——返回按它映射回候选，不依赖响应自身的顺序。
+`index` 是 documents 原下标，按它映射回候选、不依赖响应自身顺序。
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from app.core.httpclient import is_local_host
@@ -79,7 +73,21 @@ def rerank_documents(
     try:
         body = resp.json()
         results = body["results"]
-        pairs = [(int(r["index"]), float(r["relevance_score"])) for r in results]
+        if not isinstance(results, list):
+            raise ValueError("results 必须是数组")
+        pairs = []
+        seen: set[int] = set()
+        for result in results:
+            if not isinstance(result, dict):
+                raise ValueError("result 必须是对象")
+            index = result["index"]
+            if type(index) is not int or not 0 <= index < len(documents) or index in seen:
+                raise ValueError("index 必须是范围内不重复的整数")
+            score = float(result["relevance_score"])
+            if not math.isfinite(score):
+                raise ValueError("relevance_score 必须是有限数值")
+            seen.add(index)
+            pairs.append((index, score))
     except Exception as exc:  # noqa: BLE001
         raise RerankError(f"重排响应体不合规：{exc}") from exc
     pairs.sort(key=lambda x: x[1], reverse=True)

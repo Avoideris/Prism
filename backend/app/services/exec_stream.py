@@ -1,18 +1,10 @@
-"""执行进度 SSE 总线（进程内复用 + Redis pub/sub 可选背板）。
+"""执行进度 SSE 总线（进程内订阅，可选 Redis 镜像）。
 
-为「执行记录实时日志推送」提供 per-record 的异步队列与事件追溯：
+为执行记录实时日志推送提供 per-record 的异步队列与事件追溯：第一个连上 SSE 的客户端订阅该 record 队列，
+执行侧每完成一条用例 publish 一条进度、结束时 publish done。缓存近期事件让晚连的客户端能补看开头。
 
-- 第一个连上 `/execution/records/{id}/stream` 的 SSE 客户端会订阅该 record 的队列。
-- 执行侧每完成一条用例就 publish 一条 `{"event":"step","data":{...}}` 进度。
-- 执行结束时 publish `{"event":"done", ...}`，SSE 随后关闭。
-- 缓存近期已发布事件（capacity 条），让"执行已开始一小段后客户端才连上"也能补看开头。
-
-Redis 背板（基线技术栈点名 Redis，原「配而未用」）：
-- 若 `settings.REDIS_URL` 可连通，`publish`/`complete` 会把同一帧额外写入 Redis
-  （pub/sub 通道 + 历史列表），使多进程/多实例订阅成为可能；连接失败/未配置时
-  静默回退到纯进程内总线，单机 MVP 不受影响。
-- 订阅侧默认使用进程内队列（同进程最实时）；后台 pump 把进程内帧同步到 Redis 供
-  跨进程订阅使用。当 Redis 不可达时，整个链路退化到进程内，正确性不受影响。
+配置 `REDIS_URL` 时额外写入 Redis 通道与历史列表；订阅仍仅使用进程内队列，
+尚不支持跨进程消费。Redis 不可用不影响单进程内投递。
 """
 from __future__ import annotations
 
@@ -96,10 +88,7 @@ class _ExecBus:
         self._final = _frame(final_event)
         self._recent.append(self._final)
         for q in list(self._subs):
-            try:
-                q.put_nowait(self._final)
-            except asyncio.QueueFull:
-                pass
+            _put_final(q, self._final)
         self._done = True
         self._done_at = time.time()
         self._mirror_to_redis(self._final)
@@ -117,11 +106,16 @@ class _ExecBus:
 
     async def subscribe(self, queue: asyncio.Queue[str]) -> None:
         """订阅：先把历史事件灌入，再加入活跃订阅列表。"""
-        for frame in list(self._recent):
+        history = list(self._recent)
+        if self._done and history and history[-1] == self._final:
+            history.pop()
+        for frame in history:
             try:
                 queue.put_nowait(frame)
             except asyncio.QueueFull:
                 break
+        if self._done and self._final is not None:
+            _put_final(queue, self._final)
         self._subs.append(queue)
 
     def unsubscribe(self, queue: asyncio.Queue[str]) -> None:
@@ -196,6 +190,13 @@ def sweep_buses(*, retention: float = _BUS_RETENTION) -> int:
     for rid in stale:
         _buses.pop(rid, None)
     return len(stale)
+
+
+def _put_final(queue: asyncio.Queue[str], frame: str) -> None:
+    """完成帧必须投递；慢订阅者队列满时淘汰最旧的进度帧。"""
+    if queue.full():
+        queue.get_nowait()
+    queue.put_nowait(frame)
 
 
 def _frame(event: dict[str, Any]) -> str:

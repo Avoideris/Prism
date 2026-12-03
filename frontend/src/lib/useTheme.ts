@@ -15,6 +15,14 @@ import {
   MATERIAL_TOUCHED_KEY,
   materialOnSchemeChange,
 } from "./material";
+import {
+  DEFAULT_APPEARANCE,
+  applyAppearance,
+  readAppearance,
+  writeAppearance,
+  type AppearanceState,
+  type BackgroundEffect,
+} from "./appearance";
 
 type Mode = "light" | "dark";
 const MODE_KEY = "theme";
@@ -53,10 +61,14 @@ function readMaterial(scheme: ColorSchemeKey): Material {
   return resolveMaterial(localStorage.getItem(MATERIAL_KEY), scheme);
 }
 
+/** 读取当前明暗（以 DOM 的 .dark 类为准，避免读 localStorage 的竞态）。 */
+function currentMode(): Mode {
+  return document.documentElement.classList.contains("dark") ? "dark" : "light";
+}
+
 /**
- * 主题钩子：明暗（light/dark）与色相方案两维解耦。
- * - 明暗 → 切 html 的 .dark 类（沿用旧机制，globals.css 的顶光/动画仍生效）。
- * - 色相 → 以 CSS 变量注入 :root，运行时换色无需重编译。
+ * 主题钩子：明暗（light/dark）、色相方案、材质三维，外加主题工坊的外观偏好
+ * （主色 / 背景效果 / 圆角）作为第四维本地覆盖。
  * 初始返回 undefined，挂载后据实际状态收敛，避免 SSR 不一致。
  */
 export function useTheme() {
@@ -65,7 +77,9 @@ export function useTheme() {
     undefined,
   );
   const [material, setMaterialState] = useState<Material | undefined>(undefined);
-
+  const [appearance, setAppearanceState] = useState<AppearanceState | undefined>(
+    undefined,
+  );
 
   // UI-13: mirror prefers-reduced-transparency onto data attr
   // (CSS media query is primary; attr enables tests + any matchMedia-only path)
@@ -85,13 +99,16 @@ export function useTheme() {
     const m = readMode();
     const sc = readScheme();
     const mat = readMaterial(sc);
+    const app = readAppearance();
     document.documentElement.classList.toggle("dark", m === "dark");
     document.documentElement.setAttribute("data-color-scheme", sc);
     applyTokens(getScheme(sc).tokens[m]);
+    applyAppearance(app, document.documentElement);
     applyMaterial(mat);
     setModeState(m);
     setSchemeState(sc);
     setMaterialState(mat);
+    setAppearanceState(app);
   }, []);
 
   const setMode = useCallback(
@@ -100,6 +117,7 @@ export function useTheme() {
       localStorage.setItem(MODE_KEY, m);
       const sc = readScheme();
       applyTokens(getScheme(sc).tokens[m]);
+      applyAppearance(readAppearance(), document.documentElement);
       setModeState(m);
     },
     [],
@@ -108,10 +126,9 @@ export function useTheme() {
   const setScheme = useCallback((sc: ColorSchemeKey) => {
     localStorage.setItem(SCHEME_KEY, sc);
     document.documentElement.setAttribute("data-color-scheme", sc);
-    const m: Mode = document.documentElement.classList.contains("dark")
-      ? "dark"
-      : "light";
+    const m: Mode = currentMode();
     applyTokens(getScheme(sc).tokens[m]);
+    applyAppearance(readAppearance(), document.documentElement);
     setSchemeState(sc);
 
     // 材质联动：用户没手动改过时，跟随目标色板的默认材质
@@ -130,6 +147,49 @@ export function useTheme() {
     setMaterialState(m);
   }, []);
 
+  // —— 主题工坊外观覆盖 ——
+  /** 重灌当前方案 token（用于清除可能残留的主色内联覆盖）。 */
+  const reapplyTokens = useCallback(() => {
+    const sc = readScheme();
+    applyTokens(getScheme(sc).tokens[currentMode()]);
+  }, []);
+
+  /** 整体替换（导入 / 恢复默认）。 */
+  const setAppearance = useCallback(
+    (next: AppearanceState) => {
+      reapplyTokens();
+      writeAppearance(next);
+      applyAppearance(next, document.documentElement);
+      setAppearanceState(next);
+    },
+    [reapplyTokens],
+  );
+
+  const setAccent = useCallback(
+    (accent: string | null) => {
+      if (accent === null) reapplyTokens(); // 清除旧主色覆盖，回落方案主色
+      const next = { ...readAppearance(), accent };
+      writeAppearance(next);
+      applyAppearance(next, document.documentElement);
+      setAppearanceState(next);
+    },
+    [reapplyTokens],
+  );
+
+  const setBackground = useCallback((background: BackgroundEffect) => {
+    const next = { ...readAppearance(), background };
+    writeAppearance(next);
+    applyAppearance(next, document.documentElement);
+    setAppearanceState(next);
+  }, []);
+
+  const setRadius = useCallback((radius: number | null) => {
+    const next = { ...readAppearance(), radius };
+    writeAppearance(next);
+    applyAppearance(next, document.documentElement);
+    setAppearanceState(next);
+  }, []);
+
   const toggle = useCallback(() => {
     setMode(mode === "dark" ? "light" : "dark");
   }, [mode, setMode]);
@@ -138,10 +198,15 @@ export function useTheme() {
     mode,
     scheme,
     material,
+    appearance,
     toggle,
     setMode,
     setScheme,
     setMaterial,
+    setAccent,
+    setBackground,
+    setRadius,
+    setAppearance,
     schemes: SCHEMES,
     isDark: mode === "dark",
     isGlass: material === "glass",

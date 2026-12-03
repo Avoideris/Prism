@@ -1,12 +1,8 @@
 """大模型供应商预设：protocol / 兜底 base_url / 是否需要 key。
 
-从 `app/api/v1/ai.py` 下沉到服务层，因为**知识库向量化**也要按同一套预设解析
-base_url 与 protocol（§3.2 的向量模型现在绑到 §3.1 的大模型配置上）。
-留在路由里的话，`app/services/knowledge.py` 只能反过来 import 路由 —— 而
-`app/api/v1/ai.py` 本身又 import 了 services.knowledge，会直接成环。
-
-这里只放**纯数据与纯函数**：没有 DB、没有 HTTP。"按用户输入反查供应商"那套匹配
-逻辑仍留在 ai.py，它是路由层的入参解析，与本模块的"取预设"不是一件事。
+从 `api/v1/ai.py` 下沉到服务层，因为知识库向量化也要按同一套预设解析 base_url 与 protocol；
+留在路由里会让 `services/knowledge.py` 反向 import 路由而成环。
+只放纯数据与纯函数（无 DB、无 HTTP）；"按用户输入反查供应商"的匹配仍留在 ai.py。
 """
 from __future__ import annotations
 
@@ -21,9 +17,7 @@ from app.models.ai import LLMConfig
 # auth_header / api_format 用于「按用户输入反查供应商」：用户只填了 base_url / api_key /
 # 认证字段 / api 格式时，按下述标识匹配预设，套用对应 protocol 与兜底 base_url。
 #
-# matchable=False 表示**不参与反查候选**：这类预设的地址是用户自己的（中转域名、
-# 127.0.0.1），没有可识别指纹。放进候选只有坏处——x-api-key / v1/messages 会从
-# "唯一命中 claude"退化成兜底，而 127.0.0.1 还会把本地 Ollama 误判成 cc-switch 代理。
+# matchable=False 表示不参与反查候选：这类预设地址是用户自己的（中转域名、127.0.0.1），无可识别指纹。
 LLM_PROVIDER_PRESETS: list[dict] = [
     {
         "value": "openai",
@@ -46,9 +40,8 @@ LLM_PROVIDER_PRESETS: list[dict] = [
         "api_format": "v1/messages",
     },
     {
-        # Anthropic 兼容中转/网关（cc-switch 里那批就是这个形态）。
-        # 单列一条而不是复用 claude：claude 的兜底 base_url 是官方地址，中转配置
-        # 万一没填地址，就会拿着中转的 Key 静默打到 api.anthropic.com。
+        # Anthropic 兼容中转/网关。单列一条而非复用 claude：claude 兜底 base_url 是官方地址，
+        # 中转配置没填地址会拿中转 Key 静默打到 api.anthropic.com。
         "value": "claude_compatible",
         "label": "Anthropic 兼容网关/中转",
         "protocol": "anthropic",
@@ -60,10 +53,8 @@ LLM_PROVIDER_PRESETS: list[dict] = [
         "matchable": False,
     },
     {
-        # cc-switch 自带的本地反代（默认 127.0.0.1:15721）：它自己注入上游 Key、
-        # 自己做故障转移与熔断，并把每次请求的 token 与成本落进它的库。
-        # 因此这里 requires_key=False——填 Key 反而可能被上游拒。
-        # 前置条件：cc-switch 里那个代理开关得是开着的，没开就是 connect refused。
+        # cc-switch 自带的本地反代（默认 127.0.0.1:15721）：自己注入上游 Key、做故障转移。
+        # 故 requires_key=False（填 Key 反而可能被上游拒）；需 cc-switch 里代理开关开着。
         "value": "ccswitch_proxy",
         "label": "cc-switch 本地代理",
         "protocol": "anthropic",

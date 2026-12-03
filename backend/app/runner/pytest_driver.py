@@ -285,7 +285,23 @@ def exec_case(session: ExecSession, case_dict: dict) -> dict:
     # 后置处理（Teardown）：无论用例通过/失败/出错均触发，核心场景=清理数据库脏数据。
     # 后置异常不改变用例主状态，仅把结果附到 res["teardown"]（teardown_status: ok/warn/error）。
     run_postcondition(session, case_dict, res)
-    return res
+    secrets = [str(value) for value in (case_dict.get("_private_variables") or {}).values() if value]
+    if not secrets:
+        return res
+
+    def redact(value):
+        if isinstance(value, str):
+            for secret in sorted(secrets, key=len, reverse=True):
+                if secret == value or len(secret) >= 3:
+                    value = value.replace(secret, "[已隐藏]")
+            return value
+        if isinstance(value, dict):
+            return {key: redact(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        return value
+
+    return redact(res)
 
 
 def _exec_case_inner(session: ExecSession, case_dict: dict) -> dict:
@@ -296,6 +312,7 @@ def _exec_case_inner(session: ExecSession, case_dict: dict) -> dict:
         # 不传的话 UI 步骤里的 ${列名} 会被原样当字面量填进输入框。
         variables = dict(session.runner.variables if session.runner else session.variables)
         variables.update(case_dict.get("param_values") or {})
+        variables.update(case_dict.get("_private_variables") or {})
         cr = run_ui_case(
             case_dict,
             session.elements,
@@ -893,12 +910,50 @@ def _run_engine(
         try:
             exit_code = pytest.main(args, plugins=plugins)
         except Exception:  # noqa: BLE001
-            # pytest 自身异常（配置冲突等）：降级直跑，保证执行不中断
+            # 已有结果时不能整批重跑，也不能让未执行项从总数里消失。
             if not session.results:
                 _run_direct(session)
+                return {
+                    "engine": "direct",
+                    "exit_code": None,
+                    "allure_dir": None,
+                    "html_report": None,
+                }
+
+            remaining = {}
+            for result in session.results:
+                key = (result.get("case_id"), result.get("name"))
+                remaining[key] = remaining.get(key, 0) + 1
+            missing = False
+            for item in session.items:
+                case = item.case
+                key = (case.get("id", 0), case.get("name", ""))
+                if remaining.get(key, 0):
+                    remaining[key] -= 1
+                else:
+                    missing = True
+                    session.record(
+                        aborted_result(
+                            case,
+                            reason="pytest 执行器异常中断，未执行项状态不确定",
+                            status="error",
+                        )
+                    )
+            if not missing:
+                last = session.results[-1]
+                previous = last.get("status")
+                if previous == "passed":
+                    session.passed -= 1
+                elif previous == "skipped":
+                    session.skipped -= 1
+                else:
+                    session.failed -= 1
+                last["status"] = "error"
+                last["error"] = "pytest 执行器在用例结束后异常中断"
+                session.failed += 1
             return {
-                "engine": "direct",
-                "exit_code": None,
+                "engine": "pytest-interrupted",
+                "exit_code": 1,
                 "allure_dir": None,
                 "html_report": None,
             }
@@ -985,8 +1040,16 @@ def _run_parallel(session: ExecSession) -> None:
 
     with ThreadPoolExecutor(max_workers=session.workers, thread_name_prefix="prism-pytest") as pool:
         futures = [pool.submit(run_one, item) for item in session.items]
-        for future in futures:
-            session.record(future.result())
+        for item, future in zip(session.items, futures):
+            try:
+                result = future.result()
+            except Exception:  # noqa: BLE001
+                result = aborted_result(
+                    item.case,
+                    reason="并发执行器异常，当前用例未能完成",
+                    status="error",
+                )
+            session.record(result)
 
 
 def elapsed_ms(start: float) -> int:

@@ -199,6 +199,27 @@ def test_unsupported_lines_warn_with_line_number_and_source():
     assert "set_input_files" in result.warnings[0]
 
 
+def test_scroll_maps_from_wheel_and_scroll_into_view():
+    """滚动两形态：整页 `page.mouse.wheel(dx, dy)` → scroll(value="dx,dy")，
+    元素 `scroll_into_view_if_needed()` → scroll（带元素，无值）。坐标点击仍只报 warning。"""
+    result = _parse(
+        """
+        page.mouse.wheel(0, 480)
+        page.get_by_role("button", name="底部").scroll_into_view_if_needed()
+        page.mouse.click(10, 20)
+        """
+    )
+    assert [(s.action, s.value) for s in result.steps] == [
+        ("scroll", "0,480"),
+        ("scroll", ""),
+    ]
+    assert result.steps[0].locator is None
+    assert result.steps[1].locator.locator_value == 'button[name="底部"i]'
+    # 坐标点击没有可落的元素，仍如实报 warning、不静默丢
+    assert len(result.warnings) == 1
+    assert "鼠标" in result.warnings[0]
+
+
 def test_harness_lines_are_skipped_silently():
     """浏览器/上下文管理不是用户操作，既不该变步骤也不该报 warning。"""
     result = parse_codegen_script(

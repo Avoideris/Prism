@@ -15,11 +15,8 @@ import { useAuth } from "@/lib/auth";
  */
 export default function Home() {
   const router = useRouter();
-  const { ready, token, hydrate } = useAuth();
-
-  useEffect(() => {
-    hydrate();
-  }, [hydrate]);
+  // 会话恢复由根布局的 SessionHydrator 统一触发，本页只读 ready/token 决定去向。
+  const { ready, token } = useAuth();
 
   useEffect(() => {
     if (!ready) return;
