@@ -47,6 +47,35 @@ docker compose up -d
 
 > ⚠ 对外前请用防火墙只放行自己的 IP；MySQL 3306 与后端 3088 永远只绑回环，不会跟着对外。
 
+## 免构建部署（拉 GHCR 预构建镜像）
+
+不想在服务器 build（省 5~15 分钟）、或想快速起一套：直接拉 GitHub Container Registry 上构建好的镜像，**无需 clone 代码、无需构建**。
+
+```bash
+mkdir -p ~/prism && cd ~/prism
+
+# 1. 只下载 compose 文件（不用 clone 整个仓库）
+curl -fsSL -o docker-compose.yml https://raw.githubusercontent.com/Avoideris/Prism/main/docker-compose.yml
+
+# 2. 写 .env：指定拉 GHCR 镜像（关键）
+cat > .env <<'EOF'
+BACKEND_IMAGE=ghcr.io/avoideris/prism-backend:latest
+FRONTEND_IMAGE=ghcr.io/avoideris/prism-frontend:latest
+BIND_HOST=0.0.0.0
+SECRET_KEY=改成你自己的随机长字符串
+EOF
+
+# 3. 一键启动（自动拉镜像，免构建、免登录）
+docker compose up -d
+```
+
+访问 http://<服务器IP>:3066 ，账号 `admin` / 密码 `admin123`。
+
+> ⚠ `SECRET_KEY` 必填（`openssl rand -hex 32` 生成）；留空则每次重启密钥会变，库里已加密的 API Key / 被测库密码解不开。
+>
+> 改端口在 `.env` 里加 `FRONTEND_HOST_PORT` / `BACKEND_HOST_PORT` / `MYSQL_HOST_PORT`；生产建议同时设 `MYSQL_ROOT_PASSWORD` / `MYSQL_PASSWORD`。
+
+
 ## 配置说明
 
 `docker compose up -d` 不需要任何 `.env` —— 每项都有开箱默认值，SECRET_KEY 由后端入口自动生成并持久化。
