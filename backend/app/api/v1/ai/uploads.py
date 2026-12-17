@@ -39,6 +39,12 @@ class ChatIn(BaseModel):
     context_message_ids: list[int] = []
     # 本轮允许模型使用的 MCP 服务。空数组 = 不启用 MCP。
     mcp_server_ids: list[int] = []
+    # 本轮要注入的预设提示词 id（None = 不注入）
+    prompt_preset_id: int | None = None
+    # 本轮选用的领域专家 id（None = 不启用）：注入专家系统提示词并合并其技能/知识库引用
+    expert_id: int | None = None
+    # 可执行 Skill 的结构化输入，键为 Skill id，值为参数名到字符串值。
+    skill_inputs: dict[int, dict[str, str]] = {}
 
 
 @router.post("/upload")

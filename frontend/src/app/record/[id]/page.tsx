@@ -376,7 +376,7 @@ function RecordingLiveInner({ recordingId }: { recordingId: string }) {
                       return (
                         <div key={key} className="rounded bg-muted/40 px-2 py-1.5 text-small">
                           <div className="flex items-baseline gap-1.5">
-                            <span className="shrink-0 rounded bg-accent/10 px-1 font-mono text-caption text-accent">
+                            <span className="shrink-0 rounded bg-accent/10 px-1 font-mono text-caption text-foreground">
                               {apiItem.method || "?"}
                             </span>
                             <span className="truncate font-mono text-caption" title={apiItem.url}>

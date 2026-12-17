@@ -62,6 +62,7 @@ export function ThemeStudio({
     schemes,
     isDark,
     isGlass,
+    setMode,
     setMaterial,
     appearance,
     setAccent,
@@ -166,7 +167,10 @@ export function ThemeStudio({
                   return (
                     <button
                       key={s.key}
-                      onClick={() => setScheme(s.key)}
+                      onClick={() => {
+                        if (s.key === "frost") setMode("light");
+                        setScheme(s.key);
+                      }}
                       className={cn(
                         "rounded-[18px] border p-2 text-left transition-[transform,border-color] duration-200",
                         active

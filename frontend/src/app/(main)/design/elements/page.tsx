@@ -259,7 +259,7 @@ export default function ElementsPage() {
           </span>
         ) : (
           /* 定位方式 = 参数化 tag,indigo(accent)在此正当存活 */
-          <span className="inline-flex rounded border border-border bg-accent/10 px-2 py-0.5 text-small font-medium text-accent">
+          <span className="inline-flex rounded border border-border bg-accent/10 px-2 py-0.5 text-small font-medium text-foreground">
             {r.locator_type}
           </span>
         ),

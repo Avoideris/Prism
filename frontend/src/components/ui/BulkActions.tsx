@@ -61,7 +61,7 @@ export function useBulkSelection<T extends {id:BulkId}>(items:readonly T[], scop
 export function BulkCheckbox({checked,partial=false,onChange,label,disabled=false}:{checked:boolean;partial?:boolean;onChange:()=>void;label:string;disabled?:boolean}) {
  const ref=useRef<HTMLInputElement>(null);
  useEffect(()=>{if(ref.current)ref.current.indeterminate=partial;},[partial]);
- return <input ref={ref} type="checkbox" checked={checked} aria-checked={partial?"mixed":checked} aria-label={label} disabled={disabled} onClick={event=>event.stopPropagation()} onChange={onChange} className="h-4 w-4 shrink-0 cursor-pointer accent-current disabled:cursor-not-allowed disabled:opacity-40" />;
+ return <input data-ui-control="checkbox" ref={ref} type="checkbox" checked={checked} aria-checked={partial?"mixed":checked} aria-label={label} disabled={disabled} onClick={event=>event.stopPropagation()} onChange={onChange} className="h-4 w-4 shrink-0 cursor-pointer accent-current disabled:cursor-not-allowed disabled:opacity-40" />;
 }
 export function BulkToolbar<T extends {id:BulkId}>({selection,actions}:{selection:ReturnType<typeof useBulkSelection<T>>;actions:BulkAction<T>[]}) {
  const latestActions=useRef(actions);latestActions.current=actions;
@@ -70,7 +70,7 @@ export function BulkToolbar<T extends {id:BulkId}>({selection,actions}:{selectio
  <label className="inline-flex items-center gap-2"><BulkCheckbox checked={selection.all} partial={selection.partial} onChange={selection.toggleAll} label="选择当前列表全部" disabled={selection.busy}/>全选当前列表</label>
  <span aria-live="polite">已选 {selection.rows.length} 项</span>
  {actions.map((action,index)=><button key={`${action.label}-${index}`} type="button" data-ui-control="button" disabled={selection.busy || !selection.rows.some(row=>!action.eligible || action.eligible(row))} onClick={()=>void selection.run(action,()=>latestActions.current[index])} className={`rounded border border-border px-2 py-1 transition-colors hover:bg-muted disabled:opacity-40 ${action.danger?"text-destructive":"text-foreground"}`}>{action.label}</button>)}
- <button type="button" disabled={selection.busy || !selection.rows.length} onClick={selection.clear} className="text-muted-foreground disabled:opacity-40">取消选择</button>
+ <button data-ui-control="button" type="button" disabled={selection.busy || !selection.rows.length} onClick={selection.clear} className="text-muted-foreground disabled:opacity-40">取消选择</button>
  {selection.busy && <span role="status">正在执行，请勿重复操作…</span>}
  </div>
  {selection.receipt && <div role="status" className="rounded border border-border px-3 py-2 text-small"><p>{selection.receipt.text}</p>{selection.receipt.failures.length>0 && <ul className="max-h-48 overflow-auto text-destructive">{selection.receipt.failures.map((failure,index)=><li key={index}>{failure}</li>)}</ul>}</div>}

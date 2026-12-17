@@ -152,7 +152,7 @@ export default function CiPage() {
           className={
             r.target_type === "suite"
               ? "inline-flex rounded px-2 py-0.5 text-small font-medium text-warning"
-              : "inline-flex rounded px-2 py-0.5 text-small font-medium text-accent"
+              : "inline-flex rounded px-2 py-0.5 text-small font-medium text-foreground"
           }
         >
           {r.target_type === "suite" ? "套件" : r.target_type === "perf" ? "压测" : "用例"} #{r.target_id}

@@ -125,7 +125,7 @@ export default function DataManagementPage() {
         <span
           className={
             r.scope === "param"
-              ? "inline-flex rounded bg-accent/10 px-2 py-0.5 text-small font-medium text-accent"
+              ? "inline-flex rounded bg-accent/10 px-2 py-0.5 text-small font-medium text-foreground"
               : "inline-flex rounded bg-muted px-2 py-0.5 text-small font-medium text-muted-foreground"
           }
           title={

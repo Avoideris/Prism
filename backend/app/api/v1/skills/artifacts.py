@@ -13,6 +13,7 @@ from app.core.uploads import UploadTooLargeError, read_upload_limited
 from app.database import get_db
 from app.models.ai import Skill, SkillArtifact
 from app.services.skill_artifacts import save_artifact_data
+from app.services.skill_runtime import next_artifact_version
 from app.models.system import User
 router = APIRouter()
 # ==================== 产物库 ====================
@@ -53,7 +54,10 @@ async def list_artifacts(
                 "skill_id": a.skill_id,
                 "skill_name": skill_map.get(a.skill_id) if a.skill_id else None,
                 "session_id": a.session_id,
+                "message_id": a.message_id,
                 "filename": a.filename,
+                "version_no": a.version_no,
+                "version_of_id": a.version_of_id,
                 "size_bytes": a.size_bytes,
                 "content_type": a.content_type,
                 "generation_duration_ms": a.generation_duration_ms,
@@ -68,6 +72,29 @@ async def list_artifacts(
             for a in arts
         ],
     }
+
+
+@router.get("/artifacts/{artifact_id}/versions")
+async def get_artifact_versions(
+    artifact_id: int,
+    _: User = Depends(require_permission("skill:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    art = await db.get(SkillArtifact, artifact_id)
+    if not art:
+        raise NotFoundError("产物不存在")
+    root_id = art.version_of_id or art.id
+    rows = (await db.execute(
+        select(SkillArtifact).where(
+            (SkillArtifact.id == root_id) | (SkillArtifact.version_of_id == root_id)
+        ).order_by(SkillArtifact.version_no.desc())
+    )).scalars().all()
+    return {"code": 200, "message": "success", "data": [
+        {"id": row.id, "filename": row.filename, "version_no": row.version_no,
+         "size_bytes": row.size_bytes, "created_at": row.created_at.isoformat() if row.created_at else None,
+         "file_exists": bool(row.file_path) and os.path.exists(row.file_path)}
+        for row in rows
+    ]}
 
 
 @router.get("/artifacts/{artifact_id}")
@@ -120,7 +147,10 @@ async def get_artifact(
         "id": art.id,
         "skill_id": art.skill_id,
         "session_id": art.session_id,
+        "message_id": art.message_id,
         "filename": art.filename,
+        "version_no": art.version_no,
+        "version_of_id": art.version_of_id,
         "size_bytes": art.size_bytes,
         "content_type": art.content_type,
         "generation_duration_ms": art.generation_duration_ms,
@@ -241,14 +271,18 @@ async def upload_artifact(
             f"文件超过限制（最大 {settings.MAX_UPLOAD_SIZE_MB}MB）"
         ) from exc
 
+    filename = safe_filename(file.filename, fallback="artifact")
+    version = await next_artifact_version(db, skill_id, filename)
     art = save_artifact_data(
         db,
         data=raw,
-        filename=safe_filename(file.filename, fallback="artifact"),
+        filename=filename,
         skill_id=skill_id,
         session_id=None,
         content_type=file.content_type,
     )
+    art.version_of_id = version["version_of_id"]
+    art.version_no = version["version_no"]
     await db.flush()
     await db.refresh(art)
     return {"code": 200, "message": "上传成功", "data": {"id": art.id}}

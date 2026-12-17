@@ -110,6 +110,7 @@ pypdf==7.1.1
 # 注：to_pdf 硬编码 C:/Windows/Fonts 下的中文字体，非 Windows 环境会诚实报错。
 openpyxl==3.1.5
 python-docx==1.2.0
+python-pptx==1.0.2
 reportlab==5.0.1
 # Embeddable cross-DB SQL testing and standalone HTML reports
 sqlparse==0.5.3

@@ -644,7 +644,7 @@ export default function PerformancePage() {
       {runError && (
         <div className="flex items-center justify-between rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3">
           <span className="text-small text-destructive">{runError}</span>
-          <button onClick={() => setRunError(null)} className="text-muted-foreground hover:text-foreground">
+          <button data-ui-control="button" onClick={() => setRunError(null)} className="text-muted-foreground hover:text-foreground">
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -801,7 +801,7 @@ export default function PerformancePage() {
                   <div className="truncate font-medium">{p.name}</div>
                   <div className="text-caption text-muted-foreground tnum">{p.group_count} 个线程组</div>
                 </div>
-                <button
+                <button data-ui-control="button"
                   onClick={(e) => {
                     e.stopPropagation();
                     if (confirm(`删除计划「${p.name}」？`)) deletePerfPlan(p.id);

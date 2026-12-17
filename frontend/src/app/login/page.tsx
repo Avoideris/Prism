@@ -213,7 +213,7 @@ export default function LoginPage() {
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            <button
+            <button data-ui-control="button"
               type="button"
               data-landing-theme-toggle
               aria-label="切换明暗主题"
@@ -224,7 +224,7 @@ export default function LoginPage() {
               <Moon className="h-[18px] w-[18px] dark:hidden" aria-hidden="true" />
               <Sun className="hidden h-[18px] w-[18px] dark:block" aria-hidden="true" />
             </button>
-            <button
+            <button data-ui-control="button"
               type="button"
               onClick={() => openBox()}
               className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:opacity-90"
@@ -250,7 +250,7 @@ export default function LoginPage() {
                 从接口与用例管理，到自动化执行、AI 辅助设计和报告分析，把团队的测试流程连成闭环。
               </p>
               <div className="flex flex-wrap items-center gap-3">
-                <button
+                <button data-ui-control="button"
                   ref={ctaRef}
                   type="button"
                   data-landing-cta
@@ -377,7 +377,7 @@ export default function LoginPage() {
         <section className="bg-background">
           <div className="mx-auto flex w-full max-w-pro flex-col items-start justify-between gap-6 px-4 py-16 sm:px-6 sm:py-20 md:flex-row md:items-center lg:px-10 lg:py-24">
             <div className="max-w-2xl"><p className="mb-3 text-sm font-semibold text-primary">Prism 测试工作台</p><h2 className="text-2xl font-semibold leading-tight text-foreground sm:text-3xl">从下一轮测试开始，让过程和结果都可追踪</h2><p className="mt-4 text-base leading-7 text-muted-foreground">使用已开通的平台账号进入工作台，继续管理项目与测试任务。</p></div>
-            <button type="button" onClick={() => openBox()} className="inline-flex h-12 shrink-0 items-center gap-2 rounded-lg bg-primary px-6 text-sm font-semibold text-primary-foreground transition-colors hover:opacity-90">登录并开始 <ArrowRight className="h-4 w-4" aria-hidden="true" /></button>
+            <button data-ui-control="button" type="button" onClick={() => openBox()} className="inline-flex h-12 shrink-0 items-center gap-2 rounded-lg bg-primary px-6 text-sm font-semibold text-primary-foreground transition-colors hover:opacity-90">登录并开始 <ArrowRight className="h-4 w-4" aria-hidden="true" /></button>
           </div>
         </section>
       </main>
@@ -404,7 +404,7 @@ export default function LoginPage() {
             onKeyDown={onBoxKeyDown}
             className="relative max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-xl border border-border bg-card p-6 text-card-foreground shadow-e4 sm:p-7"
           >
-            <button type="button" onClick={closeBox} aria-label="关闭登录框" className="absolute right-3 top-3 flex h-10 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">
+            <button data-ui-control="button" type="button" onClick={closeBox} aria-label="关闭登录框" className="absolute right-3 top-3 flex h-10 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
             <div className="mb-6 flex items-center gap-3 pr-8">
@@ -425,14 +425,14 @@ export default function LoginPage() {
                 <label htmlFor="landing-password" className="block text-sm font-medium text-foreground">密码</label>
                 <div className="relative">
                   <input id="landing-password" data-ui-control="field" type={pwdVisible ? "text" : "password"} value={password} onChange={(e) => { setPassword(e.target.value); if (fieldErrors.password) setFieldErrors((p) => ({ ...p, password: undefined })); }} onFocus={onPasswordFocus} onBlur={onPasswordBlur} autoComplete="current-password" aria-invalid={!!fieldErrors.password} className={`w-full rounded-md border border-input bg-background pl-3.5 pr-11 py-3 text-sm text-foreground outline-none transition-colors focus:border-ring focus:ring-2 focus:ring-ring/20${fieldErrors.password ? " border-destructive focus:border-destructive focus:ring-destructive/20" : ""}`} />
-                  <button type="button" onClick={togglePwdVisible} onMouseDown={(e) => e.preventDefault()} aria-label={pwdVisible ? "隐藏密码" : "显示密码"} className="absolute inset-y-0 right-0 flex w-11 items-center justify-center text-muted-foreground transition-colors hover:text-foreground">
+                  <button data-ui-control="button" type="button" onClick={togglePwdVisible} onMouseDown={(e) => e.preventDefault()} aria-label={pwdVisible ? "隐藏密码" : "显示密码"} className="absolute inset-y-0 right-0 flex w-11 items-center justify-center text-muted-foreground transition-colors hover:text-foreground">
                     {pwdVisible ? <EyeOff className="h-4 w-4" aria-hidden="true" /> : <Eye className="h-4 w-4" aria-hidden="true" />}
                   </button>
                 </div>
                 {fieldErrors.password && <p role="alert" className="text-sm font-medium text-destructive">{fieldErrors.password}</p>}
               </div>
               {error && <p role="alert" data-landing-error className="text-sm font-medium text-destructive">{error}</p>}
-              <button type="submit" disabled={loading} className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground transition-colors hover:opacity-90 disabled:pointer-events-none disabled:opacity-50">
+              <button data-ui-control="button" type="submit" disabled={loading} className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-primary px-5 text-sm font-semibold text-primary-foreground transition-colors hover:opacity-90 disabled:pointer-events-none disabled:opacity-50">
                 {loading ? <><Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />登录中</> : <>登录平台 <ArrowRight className="h-4 w-4" aria-hidden="true" /></>}
               </button>
               <p className="text-center text-xs leading-5 text-muted-foreground">首次访问请联系管理员开通账号。</p>

@@ -228,7 +228,7 @@ export function UiStepsTab({
             return (
               <Card key={index} className="overflow-hidden">
                 <div className="flex items-center gap-2 px-3 py-2.5">
-                  <button
+                  <button data-ui-control="button"
                     type="button"
                     onClick={() => setExpanded((current) => ({ ...current, [index]: !isExpanded }))}
                     className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -244,16 +244,16 @@ export function UiStepsTab({
                     {step.title || element?.name || (meta.needsElement ? "未选择元素" : meta.label)}
                   </span>
                   <div className="flex shrink-0 items-center gap-0.5">
-                    <button type="button" onClick={() => move(index, -1)} disabled={index === 0} className="rounded p-1.5 text-muted-foreground hover:bg-muted disabled:opacity-30" aria-label="上移步骤">
+                    <button data-ui-control="button" type="button" onClick={() => move(index, -1)} disabled={index === 0} className="rounded p-1.5 text-muted-foreground hover:bg-muted disabled:opacity-30" aria-label="上移步骤">
                       <ChevronUp className="h-4 w-4" />
                     </button>
-                    <button type="button" onClick={() => move(index, 1)} disabled={index === value.length - 1} className="rounded p-1.5 text-muted-foreground hover:bg-muted disabled:opacity-30" aria-label="下移步骤">
+                    <button data-ui-control="button" type="button" onClick={() => move(index, 1)} disabled={index === value.length - 1} className="rounded p-1.5 text-muted-foreground hover:bg-muted disabled:opacity-30" aria-label="下移步骤">
                       <ChevronDown className="h-4 w-4" />
                     </button>
-                    <button type="button" onClick={() => duplicate(index)} className="rounded p-1.5 text-muted-foreground hover:bg-muted" aria-label="复制步骤">
+                    <button data-ui-control="button" type="button" onClick={() => duplicate(index)} className="rounded p-1.5 text-muted-foreground hover:bg-muted" aria-label="复制步骤">
                       <Copy className="h-4 w-4" />
                     </button>
-                    <button type="button" onClick={() => remove(index)} className="rounded p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive" aria-label="删除步骤">
+                    <button data-ui-control="button" type="button" onClick={() => remove(index)} className="rounded p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive" aria-label="删除步骤">
                       <Trash2 className="h-4 w-4" />
                     </button>
                   </div>

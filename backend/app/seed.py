@@ -37,7 +37,6 @@ DEFAULT_MENUS: list[tuple[str | None, str, list[tuple[str, str, str, str | None]
         ("元素管理", "/design/elements", "design.elements", None),
         ("用例管理", "/design/cases", "design.cases", "case:manage"),
         ("用例套件", "/design/suites", "design.suites", "suite:manage"),
-        ("AI 测试工坊", "/design/ai-testing", "design.ai-testing", "case:manage"),
     ]),
     ("Bot", "AI 生态", [
         ("AI 对话", "/ai/chat", "ai.chat", "ai:chat"),

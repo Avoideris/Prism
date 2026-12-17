@@ -297,7 +297,7 @@ export function ScriptLibraryModal({
                 <FileCode className="h-4 w-4 shrink-0 text-muted-foreground" />
                 <button
                   onClick={() => startEdit(s)}
-                  className="truncate text-small font-medium text-foreground transition-colors hover:text-accent"
+                  className="truncate text-small font-medium text-foreground transition-colors hover:text-primary"
                   title={s.name}
                 >
                   {s.name}

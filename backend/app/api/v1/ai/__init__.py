@@ -44,8 +44,15 @@ from .ccswitch import router as ccswitch_router
 from .sessions import router as sessions_router
 from .uploads import router as uploads_router
 from .chat import router as chat_router
+from .experts import router as experts_router
+from .tasks import router as tasks_router
+from .projects import router as projects_router
+from .flows import router as flows_router
 from .usage import router as usage_router
 from .mcp import router as mcp_router
+from .prompt_presets import router as prompt_presets_router
+from .memories import router as memories_router
+from .chat_exports import router as chat_exports_router
 
 router = APIRouter(prefix="/ai")
 router.include_router(llm_configs_router, tags=["AI 生态"])
@@ -56,3 +63,10 @@ router.include_router(chat_router, tags=["AI 生态"])
 # §1.12c 的读侧：跨会话计量查询（`/ai/usage` + `/ai/usage/summary`）。
 router.include_router(usage_router, tags=["AI 生态"])
 router.include_router(mcp_router, tags=["MCP"])
+router.include_router(prompt_presets_router, tags=["AI 生态"])
+router.include_router(memories_router, tags=["AI 生态"])
+router.include_router(chat_exports_router, tags=["AI 生态"])
+router.include_router(experts_router, tags=["AI 生态"])
+router.include_router(tasks_router, tags=["AI 生态"])
+router.include_router(projects_router, tags=["AI 生态"])
+router.include_router(flows_router, tags=["AI 生态"])

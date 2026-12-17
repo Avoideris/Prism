@@ -78,19 +78,19 @@
 
   .dark {
     /* —— Daidai 暗色底、卡片与浮层 —— */
-    --background: 240.0 6.1% 9.6%;
+    --background: 225.0 11.1% 14.1%;
     --foreground: 46.7 31.0% 94.3%;
 
-    --card: 240.0 5.6% 14.1%;
+    --card: 228.0 10.6% 18.4%;
     --card-foreground: 46.7 31.0% 94.3%;
 
-    --popover: 240.0 6.2% 15.9%;
+    --popover: 229.1 10.7% 20.2%;
     --popover-foreground: 46.7 31.0% 94.3%;
 
-    --elevated: 240.0 6.2% 15.9%;
+    --elevated: 229.1 10.7% 20.2%;
     --elevated-foreground: 46.7 31.0% 94.3%;
 
-    --muted: 240.0 6.4% 21.4%;
+    --muted: 230.0 10.2% 23.1%;
     --muted-foreground: 46.2 10.7% 76.3%;
     --faint-foreground: 46.2 7.0% 63.7%;
 
@@ -101,7 +101,7 @@
     --vermilion: 28.5 100.0% 64.5%;
     --vermilion-foreground: 240.0 5.6% 7.1%;
 
-    --accent: 240.0 6.4% 21.4%;
+    --accent: 230.0 10.2% 23.1%;
     --accent-foreground: 46.7 31.0% 94.3%;
 
     --destructive: 358.1 100.0% 71.0%;
@@ -110,8 +110,8 @@
     --success: 145.1 59.4% 52.9%;
     --warning: 45.0 100.0% 62.0%;
 
-    --border: 45.0 25.8% 87.8%;
-    --input: 46.2 10.7% 76.3%;
+    --border: 225.0 9.0% 32.0%;
+    --input: 225.0 9.0% 38.0%;
     --ring: 213.7 100.0% 65.1%;
 
     /* —— 暗色阴影:Art Design Pro 成型风,暗底下加深一档可辨度;顶光极弱 —— */
@@ -609,16 +609,6 @@ html[data-reduce-transparency="1"][data-material="glass"] main {
   border-right-color: hsl(var(--shell-line));
   color: hsl(var(--shell-fg));
 }
-.dark [data-shell-deep] {
-  /* 暗色页面下侧栏比内容底更深一档，维持纵深分层而非与内容同色 */
-  --shell-bg: 222 30% 8%;
-  --shell-bg-2: 222 26% 10%;
-  --shell-fg: 210 24% 94%;
-  --shell-muted: 214 16% 62%;
-  --shell-faint: 214 14% 48%;
-  --shell-line: 222 14% 17%;
-  --shell-hover: 222 20% 13%;
-}
 
 /* —— 玻璃态侧栏：深底半透明 +.blur，复用既有 glass 规则但不被 milky 覆盖 ——
    覆写侧栏范围内的 --glass-bg 为深底半透，让 backdrop-filter 模糊出深色磨砂；
@@ -824,14 +814,7 @@ html[data-color-scheme="prism"]:not(.dark) [data-shell-deep] {
 html[data-color-scheme="prism"] .nav-item,
 html[data-color-scheme="prism"] .nav-item-active {
   border-radius: 10px;
-  background-color: hsl(260 100% 95.3%);
-  box-shadow: inset 0 0 0 1px hsl(var(--shell-primary) / 0.45);
-  color: hsl(var(--accent-foreground));
   font-weight: 600;
-}
-html[data-color-scheme="prism"].dark .nav-item-active {
-  background-color: hsl(257.3 37.2% 23.7%);
-  color: hsl(var(--accent-foreground));
 }
 
 /* Prism keeps ordinary content matte even if a legacy glass preference is retained. */
@@ -910,14 +893,20 @@ html[data-color-scheme="daidai"] {
   --radius-lg: 18px;
   --radius-xl: 18px;
   --radius: 18px;
-  --dd-blob-1: 210.0 100.0% 88.0%;
-  --dd-blob-2: 260.0 100.0% 91.0%;
-  --dd-blob-3: 200.0 80.0% 90.0%;
-  --dd-blob-4: 250.0 80.0% 93.0%;
-  --dd-blob-opacity: 0.4;
+  --dd-blob-1: 43.5 68.0% 84.0%;
+  --dd-blob-2: 210.0 50.0% 92.0%;
+  --dd-blob-3: 28.0 55.0% 91.0%;
+  --dd-blob-4: 42.0 45.0% 94.0%;
+  --dd-blob-opacity: 0.28;
+  --dd-outline-width: 1.5px;
+  --dd-card-shadow: 4px 4px 0 hsl(var(--foreground) / 0.18);
+  --dd-card-shadow-hover: 6px 6px 0 hsl(var(--foreground) / 0.24);
+}
+html[data-color-scheme="daidai"] [data-ui-frame="app-shell"] {
+  background-color: transparent;
 }
 html[data-color-scheme="daidai"] [data-ui-frame="sidebar"] {
-  --shell-bg: var(--background);
+  --shell-bg: var(--card);
   --shell-bg-2: var(--muted);
   --shell-fg: var(--foreground);
   --shell-muted: var(--muted-foreground);
@@ -926,6 +915,7 @@ html[data-color-scheme="daidai"] [data-ui-frame="sidebar"] {
   --shell-hover: var(--accent);
   background-color: hsl(var(--shell-bg));
   border-right: 1px solid hsl(var(--border));
+  box-shadow: 4px 0 0 hsl(var(--foreground) / 0.12);
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
@@ -938,20 +928,14 @@ html[data-color-scheme="daidai"] [data-ui-frame="topbar"] {
   html[data-color-scheme="daidai"] [data-ui-frame="sidebar"] {
     border: 1px solid hsl(var(--border));
     border-radius: var(--radius-md);
-    box-shadow: none;
-  }
-  html[data-color-scheme="daidai"].dark [data-ui-frame="sidebar"] {
-    box-shadow: none;
+    box-shadow: var(--dd-card-shadow), inset 0 0 0 var(--dd-outline-width) hsl(var(--border));
   }
 }
 /* 呆呆顶栏胶囊：墨线 1.5px + 硬阴影 4px4px0 */
 html[data-color-scheme="daidai"] [data-ui-frame="topbar-chip"] {
   border-width: 1px;
   border-color: hsl(var(--border));
-  box-shadow: none;
-}
-html[data-color-scheme="daidai"].dark [data-ui-frame="topbar-chip"] {
-  box-shadow: none;
+  box-shadow: var(--dd-card-shadow), inset 0 0 0 var(--dd-outline-width) hsl(var(--border));
 }
 html[data-color-scheme="daidai"] [data-ui-frame="app-shell"] main {
   background-color: transparent;
@@ -962,13 +946,13 @@ html[data-color-scheme="daidai"] [data-surface="data"] {
   background-color: hsl(var(--card));
   border: 1px solid hsl(var(--border));
   border-radius: var(--radius-md);
-  box-shadow: none;
+  box-shadow: var(--dd-card-shadow), inset 0 0 0 var(--dd-outline-width) hsl(var(--border));
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
   transition: box-shadow 160ms ease, border-color 160ms ease;
 }
 html[data-color-scheme="daidai"] [data-surface="panel"][data-lift]:hover {
-  box-shadow: none;
+  box-shadow: var(--dd-card-shadow-hover), inset 0 0 0 var(--dd-outline-width) hsl(var(--border));
 }
 html[data-color-scheme="daidai"] [data-surface="data"] th,
 html[data-color-scheme="daidai"] [data-surface="data"] td {
@@ -979,7 +963,7 @@ html[data-color-scheme="daidai"] [data-surface="overlay"] {
   background-color: hsl(var(--popover));
   border: 1px solid hsl(var(--border));
   border-radius: var(--radius-md);
-  box-shadow: none;
+  box-shadow: var(--dd-card-shadow), inset 0 0 0 var(--dd-outline-width) hsl(var(--border));
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
@@ -1020,22 +1004,14 @@ html[data-color-scheme="daidai"] [data-nav-item-active] {
   position: relative;
   background-color: hsl(var(--primary) / 0.1);
   color: color-mix(in srgb, hsl(var(--primary)) 55%, hsl(var(--foreground)));
+  box-shadow: var(--dd-card-shadow), inset 0 0 0 var(--dd-outline-width) hsl(var(--border));
   font-weight: 600;
 }
 
 html[data-color-scheme="daidai"] [data-nav-item]:hover:not([data-nav-item-active]) {
   background-color: hsl(var(--accent));
   color: hsl(var(--foreground));
-}
-html[data-color-scheme="daidai"].dark [data-surface="panel"],
-html[data-color-scheme="daidai"].dark [data-surface="data"] {
-  box-shadow: none;
-}
-html[data-color-scheme="daidai"].dark [data-surface="overlay"] {
-  box-shadow: none;
-}
-html[data-color-scheme="daidai"].dark [data-surface="panel"][data-lift]:hover {
-  box-shadow: none;
+  box-shadow: 2px 2px 0 hsl(var(--foreground) / 0.12);
 }
 
 
@@ -1054,8 +1030,11 @@ html[data-color-scheme="daidai"].dark {
   --dd-blob-1: 46.1 100% 64.5%;
   --dd-blob-2: 217.2 91.2% 59.8%;
   --dd-blob-3: 28.7 100% 56.1%;
-  --dd-blob-4: 48.0 100% 76.7%;
-  --dd-blob-opacity: 0.14;
+  --dd-blob-4: 48.0 96.6% 76.7%;
+  --dd-blob-opacity: 0.26;
+  --dd-outline-width: 1.5px;
+  --dd-card-shadow: 4px 4px 0 hsl(var(--foreground) / 0.14);
+  --dd-card-shadow-hover: 6px 6px 0 hsl(var(--foreground) / 0.20);
 }
 
 html[data-color-scheme="daidai"] body {
@@ -1123,9 +1102,9 @@ html[data-bg-effect="aurora"] body::before {
 /* ThemeStudio drawer: fixed daidai-style shell independent of active scheme (theme workshop). */
 html [data-surface="overlay"][data-theme-studio] {
   background-color: hsl(var(--popover));
-  border: 1.5px solid hsl(var(--border));
+  border: 1px solid hsl(var(--border));
   border-radius: 18px;
-  box-shadow: 0 16px 40px -12px hsl(var(--foreground) / 0.22);
+  box-shadow: inset 0 0 0 1.5px hsl(var(--border)), 0 16px 40px -12px hsl(var(--foreground) / 0.22);
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }

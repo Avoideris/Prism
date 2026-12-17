@@ -135,6 +135,7 @@ class Settings(BaseSettings):
     SKILL_SANDBOX_MAX_PROCESSES: int = 64
     SKILL_SANDBOX_MAX_FILE_MB: int = 512
     SKILL_SANDBOX_ALLOW_NETWORK: bool = True
+    SKILL_RUNNER_URL: str = "http://skill-runner:8090"
 
     # 异步执行的持久化队列：待跑任务落 execution_records（status=queued），进程内消费循环
     # 认领，重启能恢复。实现见 services/exec_queue.py。不用 Celery/RQ 是为保持零依赖。

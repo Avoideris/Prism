@@ -266,6 +266,10 @@ export function sendChatStream(
     context_message_ids?: number[];
     /** 本轮允许模型调用的 MCP 服务。 */
     mcp_server_ids?: number[];
+    /** 本轮要注入的预设提示词 id（null/undefined = 不注入）。 */
+    prompt_preset_id?: number | null;
+    /** 本轮要启用的领域专家 id（null/undefined = 不启用）。 */
+    expert_id?: number | null;
   },
   handlers: ChatStreamHandlers
 ): AbortController {
@@ -313,3 +317,314 @@ export async function deleteChatSession(id: number) {
   await mutate("/ai/sessions");
 }
 
+
+
+/** 预设提示词：选中后发送时注入本轮 system prompt。 */
+export interface PromptPreset {
+  id: number;
+  name: string;
+  content: string;
+  is_default: boolean;
+  created_by: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export function usePromptPresets() {
+  const res = useApi<PromptPreset[]>("/ai/prompt-presets");
+  const list = res.data ?? [];
+
+  async function create(input: { name: string; content: string; is_default: boolean }) {
+    await api.post("/ai/prompt-presets", input);
+    await mutate("/ai/prompt-presets");
+  }
+  async function update(id: number, input: { name: string; content: string; is_default: boolean }) {
+    await api.put(`/ai/prompt-presets/${id}`, input);
+    await mutate("/ai/prompt-presets");
+  }
+  async function remove(id: number) {
+    await api.delete(`/ai/prompt-presets/${id}`);
+    await mutate("/ai/prompt-presets");
+  }
+
+  return { presets: list, loading: res.isLoading, create, update, remove, mutate: res.mutate };
+}
+
+
+/** 领域专家：system prompt + 技能 + 知识库 + 模型偏好的组合，发送时整体生效。 */
+export interface AIExpert {
+  id: number;
+  name: string;
+  description: string | null;
+  system_prompt: string;
+  skill_names: string[];
+  kb_ids: number[];
+  llm_config_id: number | null;
+  is_default: boolean;
+  created_by: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExpertInput {
+  name: string;
+  description: string | null;
+  system_prompt: string;
+  skill_names: string[];
+  kb_ids: number[];
+  llm_config_id: number | null;
+  is_default: boolean;
+}
+
+/** 领域专家 CRUD hook（照 usePromptPresets 模式）。 */
+export function useExperts() {
+  const res = useApi<AIExpert[]>("/ai/experts");
+  const list = res.data ?? [];
+
+  async function create(input: ExpertInput) {
+    await api.post("/ai/experts", input);
+    await mutate("/ai/experts");
+  }
+  async function update(id: number, input: ExpertInput) {
+    await api.put(`/ai/experts/${id}`, input);
+    await mutate("/ai/experts");
+  }
+  async function remove(id: number) {
+    await api.delete(`/ai/experts/${id}`);
+    await mutate("/ai/experts");
+  }
+
+  return { experts: list, loading: res.isLoading, create, update, remove, mutate: res.mutate };
+}
+
+/** 任务式对话：后台「计划-逐步执行」任务的读侧形状（与后端 _task_view 对齐）。 */
+export interface ChatTaskStep {
+  index: number;
+  title: string;
+  status: "pending" | "running" | "done" | "failed";
+  output?: string | null;
+}
+
+export interface ChatTask {
+  id: number;
+  session_id: number | null;
+  expert_id: number | null;
+  goal: string;
+  steps: ChatTaskStep[];
+  status: "planning" | "running" | "completed" | "failed" | "aborted";
+  current_step: number | null;
+  result: string | null;
+  error: string | null;
+  project_id?: number | null;
+  flow_id?: number | null;
+  created_by?: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 创建任务式对话任务：后台自动生成计划并逐步执行，进度轮询 `/ai/tasks/{id}`。 */
+export async function createChatTask(input: {
+  goal: string;
+  expert_id?: number;
+  llm_config_id?: number;
+  session_id?: number;
+  project_id?: number;
+}) {
+  const res = (await api.post("/ai/tasks", input)) as {
+    code: number;
+    message: string;
+    data: ChatTask;
+  };
+  return res.data;
+}
+
+/** ===== 协同项目空间（项目 + 流程模板） ===== */
+
+export interface AIProject {
+  id: number;
+  name: string;
+  description: string | null;
+  status: "active" | "archived";
+  task_count: number;
+  task_done: number;
+  task_running: number;
+  task_failed: number;
+  created_by: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 单个项目下的任务列表（后端直接返回 _task_view 数组，跑动中 5s 轮询）。 */
+export function useProjectTasks(projectId: number | null) {
+  const res = useApi<ChatTask[]>(projectId == null ? null : `/ai/projects/${projectId}/tasks`, {
+    refreshInterval: 5000,
+  });
+  return { tasks: res.data ?? [], loading: res.isLoading };
+}
+
+/** 流程模板步骤：与任务计划步骤同形，另带步骤级专家与并行组。 */
+export interface FlowStep extends ChatTaskStep {
+  expert_id?: number | null;
+  parallel_group?: number | null;
+}
+
+export interface AIFlow {
+  id: number;
+  name: string;
+  description: string | null;
+  steps: FlowStep[];
+  created_by: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 协同项目 CRUD hook（命名加 AI 前缀避免与项目管理 useProjects 冲突）。 */
+export function useAIProjects() {
+  const res = useApi<AIProject[]>("/ai/projects");
+  const list = res.data ?? [];
+
+  async function create(input: { name: string; description?: string | null }) {
+    const r = (await api.post("/ai/projects", input)) as { code: number; data: AIProject };
+    await mutate("/ai/projects");
+    return r.data;
+  }
+  async function update(id: number, input: { name?: string; description?: string | null }) {
+    await api.put(`/ai/projects/${id}`, input);
+    await mutate("/ai/projects");
+  }
+  async function archive(id: number) {
+    await api.post(`/ai/projects/${id}/archive`, {});
+    await mutate("/ai/projects");
+  }
+  async function remove(id: number) {
+    await api.delete(`/ai/projects/${id}`);
+    await mutate("/ai/projects");
+  }
+
+  return { projects: list, loading: res.isLoading, create, update, archive, remove };
+}
+
+/** 流程模板 CRUD + 从任务沉淀 + 从模板发起。 */
+export function useFlows() {
+  const res = useApi<AIFlow[]>("/ai/flows");
+  const list = res.data ?? [];
+
+  async function create(input: { name: string; description?: string | null; steps: FlowStep[] }) {
+    await api.post("/ai/flows", input);
+    await mutate("/ai/flows");
+  }
+  async function update(
+    id: number,
+    input: { name?: string; description?: string | null; steps?: FlowStep[] }
+  ) {
+    await api.put(`/ai/flows/${id}`, input);
+    await mutate("/ai/flows");
+  }
+  async function remove(id: number) {
+    await api.delete(`/ai/flows/${id}`);
+    await mutate("/ai/flows");
+  }
+  async function saveFromTask(taskId: number, input: { name: string; description?: string | null }) {
+    const r = (await api.post(`/ai/flows/from-task/${taskId}`, input)) as {
+      code: number;
+      data: AIFlow;
+    };
+    await mutate("/ai/flows");
+    return r.data;
+  }
+  async function runFlow(
+    flowId: number,
+    input: { goal: string; llm_config_id?: number; session_id?: number; project_id?: number }
+  ) {
+    const r = (await api.post(`/ai/flows/${flowId}/run`, input)) as {
+      code: number;
+      data: ChatTask;
+    };
+    await mutate(`/ai/tasks/${r.data.id}`);
+    return r.data;
+  }
+
+  return { flows: list, loading: res.isLoading, create, update, remove, saveFromTask, runFlow };
+}
+/** 跨会话记忆：后端 /ai/memories 返回结构。 */
+export interface UserMemory {
+  id: number;
+  content: string;
+  is_manual: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MemoriesPayload {
+  items: UserMemory[];
+  enabled: boolean;
+}
+
+/** 跨会话记忆 CRUD + 开关（照 usePromptPresets 模式）。 */
+export function useMemories() {
+  const res = useApi<MemoriesPayload>("/ai/memories");
+  const payload = res.data ?? { items: [], enabled: true };
+
+  async function create(content: string) {
+    await api.post("/ai/memories", { content });
+    await mutate("/ai/memories");
+  }
+  async function update(id: number, content: string) {
+    await api.put(`/ai/memories/${id}`, { content });
+    await mutate("/ai/memories");
+  }
+  async function remove(id: number) {
+    await api.delete(`/ai/memories/${id}`);
+    await mutate("/ai/memories");
+  }
+  async function toggle(enabled: boolean) {
+    await api.put("/ai/memories/toggle", { enabled });
+    await mutate("/ai/memories");
+  }
+
+  return { items: payload.items, enabled: payload.enabled, loading: res.isLoading, create, update, remove, toggle, mutate: res.mutate };
+}
+
+
+export interface ChatExportArtifact {
+  id: number;
+  filename: string;
+  size_bytes: number;
+  content_type: string | null;
+}
+
+export interface ChatExportResult {
+  code: number;
+  message: string;
+  data: {
+    files: string[];
+    artifacts: ChatExportArtifact[];
+    errors: string[];
+    message_id: number;
+    content_organization?: {
+      requested: boolean;
+      applied: boolean;
+      model: string | null;
+      usage: { prompt_tokens: number | null; completion_tokens: number | null } | null;
+    };
+  };
+}
+
+/** 普通对话的回复导出（不依赖技能）：POST /ai/chat/sessions/{id}/export。 */
+export async function exportChatReply(
+  sessionId: number,
+  formats: string[],
+  messageId?: number | null,
+  organizeContent = false,
+): Promise<ChatExportResult> {
+  const res = (await api.post(`/ai/chat/sessions/${sessionId}/export`, {
+    formats,
+    ...(messageId != null ? { message_id: messageId } : {}),
+    organize_content: organizeContent,
+  })) as ChatExportResult;
+  await Promise.all([
+    mutate("/skills/artifacts"),
+    mutate(`/skills/artifacts?session_id=${sessionId}`),
+  ]);
+  return res;
+}

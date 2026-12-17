@@ -861,7 +861,7 @@ export default function ExecutionRecordsPage() {
                   <CheckCircle2 className="h-4 w-4 text-success" />
                 )
               ) : (
-                <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                <Loader2 className="h-4 w-4 animate-spin text-foreground" />
               )}
               <span className="font-mono">
                 {live.done} / {live.total}

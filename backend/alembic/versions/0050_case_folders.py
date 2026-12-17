@@ -1,7 +1,7 @@
 """Case folder tree and conservative classification of existing cases.
 
 Revision ID: 0050_case_folders
-Revises: 0049_ai_test_roles_sliders
+Revises: 0046_perf_agent_ssh_hosts
 """
 from typing import Sequence, Union
 
@@ -12,7 +12,7 @@ from app.migration_guard import add_missing_columns, create_index_if_missing, ha
 from app.services.case_folders import DEFAULT_KEYWORDS, ambiguous_name, default_path
 
 revision: str = "0050_case_folders"
-down_revision: Union[str, None] = "0049_ai_test_roles_sliders"
+down_revision: Union[str, None] = "0046_perf_agent_ssh_hosts"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
@@ -36,20 +36,26 @@ def upgrade() -> None:
         sa.Column("folder_id", sa.Integer(), sa.ForeignKey("case_folders.id", ondelete="SET NULL", name="fk_test_cases_folder_id_case_folders"), nullable=True)
     )
     create_index_if_missing("ix_test_cases_folder_id", "test_cases", ["folder_id"])
+    # Case provenance remains part of the ordinary case-list contract after the workshop retires.
+    add_missing_columns(
+        "test_cases",
+        sa.Column("source", sa.String(16), nullable=False, server_default="manual"),
+        sa.Column("source_ref", sa.String(128), nullable=True),
+    )
+    create_index_if_missing("ix_test_cases_source", "test_cases", ["source"])
 
     import json
 
     conn = op.get_bind()
     rows = conn.execute(sa.text(
-        "SELECT c.id, c.project_id, c.name, d.module_name "
-        "FROM test_cases c LEFT JOIN ai_test_case_drafts d ON d.published_case_id=c.id "
-        "WHERE c.folder_id IS NULL"
+        "SELECT c.id, c.project_id, c.name "
+        "FROM test_cases c WHERE c.folder_id IS NULL"
     )).all()
     folder_ids: dict[tuple[int, int | None, str], int] = {}
-    for case_id, project_id, name, module_name in rows:
+    for case_id, project_id, name in rows:
         if ambiguous_name(name):
             continue
-        path = default_path(name) or default_path(module_name or "")
+        path = default_path(name)
         if path is None:
             continue
         parent_id = None

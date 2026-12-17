@@ -23,7 +23,6 @@ for _stream in (sys.stdout, sys.stderr):
 
 from app.api.v1 import (
     ai,
-    ai_testing,
     audit,
     auth,
     ci,
@@ -208,12 +207,11 @@ async def lifespan(app: FastAPI):
 
     # 异步执行队列（§1.3）。顺序不能反：先恢复、再起消费循环，否则会把本进程刚认领的任务判死。
     from app.services import exec_queue
-    from app.services import ai_test_factory, kb_ingest
+    from app.services import kb_ingest
 
     queue_tasks: list[asyncio.Task] = []
     if exec_queue.queue_enabled():
         await exec_queue.recover_on_startup()
-    await ai_test_factory.recover_on_startup()
     await kb_ingest.recover_on_startup()
 
     # 定时任务调度循环。进程内常驻，triggered_by="schedule" 的唯一来源。
@@ -221,7 +219,6 @@ async def lifespan(app: FastAPI):
     from app.services.scheduler import scheduler_loop
 
     schedule_task = asyncio.create_task(scheduler_loop())
-    ai_test_task = asyncio.create_task(ai_test_factory.worker_loop())
     kb_ingest_task = asyncio.create_task(kb_ingest.worker_loop())
     if exec_queue.queue_enabled():
         # EXEC_QUEUE_WORKERS 默认 1（串行）：认领用乐观锁，调高不会重复跑但会互相抢资源。
@@ -235,21 +232,22 @@ async def lifespan(app: FastAPI):
     # SSH 管理面心跳：与 agent 自报心跳分开。前者回答「Prism 还能否登上主机」，
     # 后者回答「压测守护进程还活着吗」，页面同时展示两条链路。
     ssh_host_probe_task = asyncio.create_task(ssh_host_probe_loop())
+    # 跨会话记忆自动提取循环（§AI-memory）
+    from app.services import memory
+    memory_task = asyncio.create_task(memory.extract_memories_loop())
     try:
         yield
     finally:
         schedule_task.cancel()
-        ai_test_task.cancel()
         kb_ingest_task.cancel()
         agent_sweep_task.cancel()
         ssh_host_probe_task.cancel()
+        memory_task.cancel()
         for task in queue_tasks:
             task.cancel()
         # 等它们收尾：不 await 会留下 "Task was destroyed but it is pending" 噪音。
         with suppress(asyncio.CancelledError):
             await schedule_task
-        with suppress(asyncio.CancelledError):
-            await ai_test_task
         with suppress(asyncio.CancelledError):
             await kb_ingest_task
         with suppress(asyncio.CancelledError):
@@ -491,7 +489,6 @@ app.include_router(
 app.include_router(system.router, prefix=settings.API_V1_PREFIX)
 app.include_router(execution.router, prefix=settings.API_V1_PREFIX)
 app.include_router(ai.router, prefix=settings.API_V1_PREFIX)
-app.include_router(ai_testing.router, prefix=settings.API_V1_PREFIX)
 app.include_router(suites.router, prefix=settings.API_V1_PREFIX)
 app.include_router(notify.router, prefix=settings.API_V1_PREFIX)
 # 站内通知（铃铛收件箱）。与上面的 notify（站外邮件/钉钉/飞书投递配置）是两件事。

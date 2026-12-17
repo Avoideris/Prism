@@ -723,7 +723,7 @@ export default function ReportsPage() {
                 { label: "总用例", value: detail.total, cls: "text-foreground" },
                 { label: "通过", value: detail.passed, cls: "text-success" },
                 { label: "失败", value: detail.failed, cls: "text-destructive" },
-                { label: "通过率", value: `${detail.pass_rate}%`, cls: "text-accent" },
+                { label: "通过率", value: `${detail.pass_rate}%`, cls: "text-foreground" },
               ].map((s) => (
                 <Card key={s.label} className="p-4">
                   <div className={`text-h2 tnum font-semibold ${s.cls}`}>{String(s.value)}</div>

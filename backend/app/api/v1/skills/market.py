@@ -17,7 +17,7 @@ from app.core.exceptions import BadRequestError, NotFoundError
 from app.core.paths import safe_filename, safe_join
 from app.core.uploads import UploadTooLargeError, read_upload_limited
 from app.database import get_db
-from app.models.ai import AppSetting, Skill, SkillArtifact
+from app.models.ai import AppSetting, Skill, SkillArtifact, SkillRun
 from app.models.system import User
 from app.services.skill_runtime import (
     EXPORT_DEFAULT_KEY,
@@ -69,6 +69,7 @@ async def list_skills(
                     resolve_export_formats(contract, s.export_override, default_formats)
                 ),
                 "export_override": _parse_override(s.export_override),
+                "input_parameters": list(contract.parameters) if contract and contract.script else [],
                 "created_at": s.created_at.isoformat() if s.created_at else None,
             }
         )
@@ -666,6 +667,28 @@ async def put_source_note(
         row.value = value
     await db.flush()
     return {"code": 200, "message": "已保存", "data": {"note": payload.note or ""}}
+@router.get("/runs")
+async def list_skill_runs(
+    limit: int = 50,
+    current: User = Depends(require_permission("skill:manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """最近运行记录；普通管理员只见自己触发的记录，系统级账号可看全部。"""
+    limit = max(1, min(limit, 100))
+    stmt = select(SkillRun).order_by(SkillRun.id.desc()).limit(limit)
+    if getattr(current, "is_superuser", False) is not True:
+        stmt = stmt.where(SkillRun.user_id == current.id)
+    rows = (await db.execute(stmt)).scalars().all()
+    return {"code": 200, "message": "success", "data": [
+        {"id": r.id, "skill_id": r.skill_id, "session_id": r.session_id,
+         "status": r.status, "inputs": r.input_json, "output": r.output,
+         "error": r.error, "exit_code": r.exit_code, "duration_ms": r.duration_ms,
+         "created_at": r.created_at.isoformat() if r.created_at else None,
+         "finished_at": r.finished_at.isoformat() if r.finished_at else None}
+        for r in rows
+    ]}
+
+
 # ==================== 导出默认格式（全局设置） ====================
 @router.get("/export-default")
 async def get_export_default(
@@ -706,6 +729,7 @@ class ExportReplyRequest(BaseModel):
     session_id: int
     formats: list[str]
     message_id: int | None = None
+    template: str = "standard"
 
 
 @router.post("/{skill_id}/export-reply")
@@ -719,6 +743,8 @@ async def export_reply_endpoint(
 
     给了 message_id 就钉死那条，否则取最新；归属校验走会话。
     """
+    if payload.template not in {"standard", "compact"}:
+        raise BadRequestError("不支持的文档模板")
     formats = normalize_export_formats(payload.formats)
     if not formats:
         # 三键齐全：前端无条件读 data.errors / data.artifacts，缺键会直接报错。
@@ -731,8 +757,20 @@ async def export_reply_endpoint(
         db, current.id, payload.session_id, payload.message_id
     )
 
+    from app.models.ai import ChatMessage
+
+    message_id = payload.message_id
+    if message_id is None:
+        latest = await db.scalar(
+            select(ChatMessage.id)
+            .where(ChatMessage.session_id == payload.session_id, ChatMessage.role == "assistant")
+            .order_by(ChatMessage.id.desc())
+            .limit(1)
+        )
+        message_id = latest
     saved, errors = await export_session_reply(
-        db, skill_id, reply, payload.session_id, duration_ms=0, formats=formats
+        db, skill_id, reply, payload.session_id, duration_ms=0, formats=formats,
+        message_id=message_id, template=payload.template,
     )
     names = [a["filename"] for a in saved]
     if saved:
@@ -764,6 +802,8 @@ async def export_preview_endpoint(
     from app.services.skill_export import export_reply
     from app.api.v1.skills.artifacts import _docx_to_html
 
+    if payload.template not in {"standard", "compact"}:
+        raise BadRequestError("不支持的文档模板")
     formats = normalize_export_formats(payload.formats)
     if not formats:
         return {"code": 200, "message": "未选择任何格式", "data": {"previews": {}}}
@@ -771,7 +811,7 @@ async def export_preview_endpoint(
     reply = await _assistant_reply(
         db, current.id, payload.session_id, payload.message_id
     )
-    produced, errors = export_reply(reply, formats, title="导出预览")
+    produced, errors = export_reply(reply, formats, title="导出预览", template=payload.template)
     previews: dict[str, dict] = {}
     for item in produced:
         ext = item["filename"].rsplit(".", 1)[-1].lower()

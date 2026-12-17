@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 import useSWR from "swr";
-import { AlertTriangle, CheckCircle2, Loader2, Sparkles, XCircle } from "lucide-react";
+import { AlertTriangle, Brain, CheckCircle2, FolderOpen, Loader2, Sparkles, XCircle } from "lucide-react";
 import { fetcher } from "@/lib/swr";
 import { readParam, useDeepLinkParam, pushDeepLink } from "@/lib/deepLink";
 import { normalizeUiContextMode } from "@/lib/chatTurnMeta";
@@ -19,17 +19,26 @@ import {
   uploadChatFile,
   useUploadLimits,
   getSkillArtifact,
+  getSkillArtifactBlob,
+  downloadSkillArtifact,
+  createChatTask,
+  type ChatTask,
   type ChatMsg,
   type ChatFileRef,
   type SkillArtifactItem,
   type SkillArtifactDetail,
 } from "@/lib/hooks";
 import { error as toastError } from "@/lib/toast";
+import { usePromptPresets, useExperts } from "@/lib/hooks/ai";
 import { PreviewModal } from "@/components/artifacts/PreviewModal";
+import { ExportDialog } from "@/components/chat/ExportDialog";
 import { Composer } from "@/components/chat/Composer";
+import { TaskPanel } from "@/components/chat/TaskPanel";
 import { SessionSidebar, processingSecondsOf } from "@/components/chat/SessionSidebar";
 import { PickHistoryDialog } from "@/components/chat/PickHistoryDialog";
 import { MessageList } from "@/components/chat/MessageList";
+import { MemoryPanel } from "@/components/chat/MemoryPanel";
+import { SkillsArtifactsLibrary } from "@/components/artifacts/SkillsArtifactsLibrary";
 import { useChatRuns } from "@/components/ai-chat/useChatRuns";
 
 /** AI 对话 —— run 生命周期（发送/挂流/停止/善后 + 乐观消息 + 诊断）抽进 useChatRuns，
@@ -52,11 +61,26 @@ export default function AIChatPage() {
     fetcher,
     { keepPreviousData: false }
   );
-  const { data: sessionArtifacts } = useSWR<SkillArtifactItem[]>(
+  const { data: sessionArtifacts, mutate: mutateSessionArtifacts } = useSWR<SkillArtifactItem[]>(
     activeSession ? `/skills/artifacts?session_id=${activeSession}` : null,
     fetcher,
     { keepPreviousData: false }
   );
+
+  // 任务式对话：领域专家与任务模式（发送时创建后台任务，TaskPanel 轮询展示进度）。
+  const [expertId, setExpertId] = useState<number | null>(null);
+  const [taskMode, setTaskMode] = useState(false);
+  const [activeTaskId, setActiveTaskId] = useState<number | null>(null);
+  // 执行中 1.5s 轮询任务视图；终态后停轮询、面板留在页面上直到用户关闭。
+  const [taskRunning, setTaskRunning] = useState(false);
+  const { data: activeTask } = useSWR<ChatTask>(
+    activeTaskId ? `/ai/tasks/${activeTaskId}` : null,
+    fetcher,
+    { keepPreviousData: false, refreshInterval: taskRunning ? 1500 : 0 }
+  );
+  useEffect(() => {
+    setTaskRunning(activeTask?.status === "planning" || activeTask?.status === "running");
+  }, [activeTask?.status]);
 
   // 本轮技能命中后询问是否导出；确认则跳转格式页。null = 不显示条带。
   const [exportPrompt, setExportPrompt] = useState<{
@@ -101,24 +125,59 @@ export default function AIChatPage() {
   const { data: kbs } = useKnowledgeBases();
   const { data: mcpServers } = useAvailableMcpServers();
   const [refSkills, setRefSkills] = useState<string[]>([]);
+  const [skillInputs, setSkillInputs] = useState<Record<number, Record<string, string>>>({});
   const [refKbs, setRefKbs] = useState<number[]>([]);
   const [selectedMcpServers, setSelectedMcpServers] = useState<number[]>([]);
+  const [promptPresetId, setPromptPresetId] = useState<number | null>(null);
+  const { presets } = usePromptPresets();
+  const promptPresetTouchedRef = useRef(false);
+  const { experts } = useExperts();
+  const expertTouchedRef = useRef(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [skillsArtifactsOpen, setSkillsArtifactsOpen] = useState(false);
+
+  // 自动带入默认预设：用户未手动决策且存在默认预设时，自动选中
+  useEffect(() => {
+    if (promptPresetTouchedRef.current) return;
+    const def = (presets ?? []).find((p) => p.is_default);
+    if (def) setPromptPresetId(def.id);
+  }, [presets]);
+
+  // 自动带入默认专家：用户未手动决策且存在默认专家时，自动选中
+  useEffect(() => {
+    if (expertTouchedRef.current) return;
+    const def = (experts ?? []).find((e) => e.is_default);
+    if (def) setExpertId(def.id);
+  }, [experts]);
+
+  function handlePresetChange(id: number | null) {
+    promptPresetTouchedRef.current = true;
+    setPromptPresetId(id);
+  }
+
+  function handleExpertChange(id: number | null) {
+    expertTouchedRef.current = true;
+    setExpertId(id);
+  }
   /**
-   * 上下文结合方式：仅本次 / 自选。历史「自动结合」已下线，读到 auto 一律当 none。
+   * 上下文结合方式：自动 / 仅本次 / 自选。
    * 按会话存 localStorage：切回会话仍是上次的选择，删会话清键。
    */
-  const [contextMode, setContextMode] = useState<"none" | "pick">("none");
+  const [contextMode, setContextMode] = useState<"none" | "pick" | "auto">("auto");
   const [pickedIds, setPickedIds] = useState<number[]>([]);
   /** 自选历史回复的弹框 */
   const [pickModalOpen, setPickModalOpen] = useState(false);
   // 已上传待发附件
   const [files, setFiles] = useState<ChatFileRef[]>([]);
+  const handledContinueArtifactRef = useRef<number | null>(null);
   const [uploading, setUploading] = useState(false);
   /** 导出部分失败的后端原句，按 session 持有；切回会话仍显示，切会话不串台。 */
   const [artifactErrors] = useState<Record<number, string[]>>({});
   const activeArtifactErrors = activeSession ? artifactErrors[activeSession] ?? [] : [];
   const [previewingArtifact, setPreviewingArtifact] = useState<SkillArtifactDetail | null>(null);
+  const [exportMessageId, setExportMessageId] = useState<number | null>(null);
   const [previewLoadingId, setPreviewLoadingId] = useState<number | null>(null);
+  const [artifactDownloadingId, setArtifactDownloadingId] = useState<number | null>(null);
   const [kbPreview, setKbPreview] = useState<{
     id: number;
     name: string;
@@ -128,7 +187,7 @@ export default function AIChatPage() {
 
   // contextMode/pickedIds 的 localStorage 持久化（按会话）
   useEffect(() => {
-    if (activeSession === null) { setContextMode("none"); setPickedIds([]); return; }
+    if (activeSession === null) { setContextMode("auto"); setPickedIds([]); return; }
     const key = `prism:chat:ctx:${activeSession}`;
     try {
       const raw = typeof window !== "undefined" ? window.localStorage.getItem(key) : null;
@@ -139,9 +198,9 @@ export default function AIChatPage() {
         return;
       }
     } catch {
-      // 坏数据不阻断使用，回退默认 none。
+      // 坏数据不阻断使用，回退默认 auto。
     }
-    setContextMode("none");
+    setContextMode("auto");
     setPickedIds([]);
   }, [activeSession]);
   useEffect(() => {
@@ -234,6 +293,39 @@ export default function AIChatPage() {
   }
 
   useEffect(() => {
+    const raw = readParam(window.location.search, "continueArtifact");
+    const artifactId = Number(raw);
+    if (!raw || !Number.isInteger(artifactId) || artifactId <= 0 || handledContinueArtifactRef.current === artifactId) return;
+    handledContinueArtifactRef.current = artifactId;
+    sessionInitializedRef.current = true;
+    setActiveSession(null);
+    clearDraftView();
+    setInput("请基于附件中的原文继续修改，保留原有结构与信息，并说明主要修改。");
+    void (async () => {
+      try {
+        const detail = await getSkillArtifact(artifactId);
+        const blob = await getSkillArtifactBlob(artifactId);
+        const file = new File([blob], detail.filename, { type: detail.content_type || blob.type || "application/octet-stream" });
+        if (uploadLimits?.max_upload_size_bytes != null && file.size > uploadLimits.max_upload_size_bytes) {
+          throw new Error(`文件超过限制（最大 ${uploadLimits.max_upload_size_mb}MB）`);
+        }
+        setUploading(true);
+        const uploaded = await uploadChatFile(file);
+        setFiles([uploaded]);
+      } catch (error) {
+        toastError("继续编辑时载入原文失败：" + (error instanceof Error ? error.message : "未知错误"));
+      } finally {
+        setUploading(false);
+        const url = new URL(window.location.href);
+        url.searchParams.delete("continueArtifact");
+        router.replace(url.pathname + url.search, { scroll: false });
+      }
+    })();
+    // One-shot deep link: upload limits are checked from the current page snapshot.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
     if (!sessions) return;
     // 深链：铃铛里点一条 AI 通知会带 ?session=<id> 进来，它必须**赢过**"默认打开第一个"。
     if (deepSession && handledSessionRef.current !== deepSession) {
@@ -264,15 +356,43 @@ export default function AIChatPage() {
   function handleSend() {
     const content = input.trim();
     if (!content && files.length === 0) return;
+    for (const skill of (skills ?? []).filter((item) => refSkills.includes(item.name))) {
+      const missing = (skill.input_parameters ?? []).find((parameter) =>
+        parameter.required && !(skillInputs[skill.id]?.[parameter.name] ?? "").trim(),
+      );
+      if (missing) {
+        toastError(`请先填写技能「${skill.name}」的参数「${missing.label}」`);
+        return;
+      }
+    }
     // 只挡**眼前这一个**视图：别的会话在生成时照样能发
     if (sending) return;
+    // 任务模式：创建后台任务（计划-执行），进度走 TaskPanel，不挂对话流。
+    if (taskMode && content) {
+      void (async () => {
+        try {
+          const task = await createChatTask({
+            goal: content,
+            expert_id: expertId ?? undefined,
+            llm_config_id: selectedLLM ?? undefined,
+            session_id: activeSession ?? undefined,
+          });
+          setActiveTaskId(task.id);
+          setInput("");
+          setFiles([]);
+        } catch (e) {
+          toastError("任务创建失败：" + (e instanceof Error ? e.message : "未知错误"));
+        }
+      })();
+      return;
+    }
     void send(
-      { content, files, skills: refSkills, kbs: refKbs, mcpServers: selectedMcpServers, contextMode, pickedIds, llmConfigId: selectedLLM },
+      { content, files, skills: refSkills, skillInputs, kbs: refKbs, mcpServers: selectedMcpServers, contextMode, pickedIds, llmConfigId: selectedLLM, promptPresetId, expertId },
       {
         onCommit: () => {
           setExportPrompt(null);
           // 发送即消费掉一次性的自选结合（chips 也随之消失），none 是常驻态不用清
-          if (contextMode === "pick") { setPickedIds([]); setContextMode("none"); }
+          if (contextMode === "pick") { setPickedIds([]); setContextMode("auto"); }
           // 清空输入与附件跟着发送走；确认弹框已下线，走到这里就是真发送。
           setInput("");
           setFiles([]);
@@ -363,6 +483,17 @@ export default function AIChatPage() {
     setExportPrompt(null);
   }
 
+  async function handleArtifactDownload(artifact: SkillArtifactItem) {
+    setArtifactDownloadingId(artifact.id);
+    try {
+      await downloadSkillArtifact(artifact.id, artifact.filename);
+    } catch (error) {
+      toastError("下载产物失败：" + (error instanceof Error ? error.message : "未知错误"));
+    } finally {
+      setArtifactDownloadingId(null);
+    }
+  }
+
   async function handleArtifactPreview(artifact: SkillArtifactItem) {
     setPreviewLoadingId(artifact.id);
     try {
@@ -441,6 +572,22 @@ export default function AIChatPage() {
               <span className="ml-1 inline-flex h-1.5 w-1.5 rounded-full bg-vermilion" />
             )}
           </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setSkillsArtifactsOpen(true)}
+            aria-label="打开 Skills 产物库"
+          >
+            <FolderOpen className="h-4 w-4" /> Skills 产物
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setMemoryOpen(true)}
+            aria-label="管理跨会话记忆"
+          >
+            <Brain className="h-4 w-4" /> 记忆
+          </Button>
         </div>
         <MessageList
           visibleMessages={visibleMessages}
@@ -452,6 +599,8 @@ export default function AIChatPage() {
           sessionArtifacts={sessionArtifacts}
           previewLoadingId={previewLoadingId}
           onArtifactPreview={(artifact) => void handleArtifactPreview(artifact)}
+          artifactDownloadingId={artifactDownloadingId}
+          onArtifactDownload={(artifact) => void handleArtifactDownload(artifact)}
           activeArtifactErrors={activeArtifactErrors}
           backgroundSessionIds={backgroundSessionIds}
           sessions={sessions}
@@ -470,6 +619,7 @@ export default function AIChatPage() {
           onExportReply={(messageId, skillId) => {
             if (activeSession) openExportPage(activeSession, skillId, messageId);
           }}
+          onExportMessage={(messageId) => setExportMessageId(messageId)}
           skills={skills}
           kbs={kbs}
           onKbChipClick={(kb) => setKbPreview(kb)}
@@ -493,6 +643,9 @@ export default function AIChatPage() {
             </div>
           </div>
         ) : null}
+        {activeTask ? (
+          <TaskPanel task={activeTask} onClose={() => setActiveTaskId(null)} />
+        ) : null}
         <Composer
           input={input}
           setInput={setInput}
@@ -507,6 +660,8 @@ export default function AIChatPage() {
           skills={skills}
           refSkills={refSkills}
           setRefSkills={setRefSkills}
+          skillInputs={skillInputs}
+          setSkillInputs={setSkillInputs}
           kbs={kbs}
           refKbs={refKbs}
           setRefKbs={setRefKbs}
@@ -521,8 +676,20 @@ export default function AIChatPage() {
           mcpServers={mcpServers}
           selectedMcpServers={selectedMcpServers}
           setSelectedMcpServers={setSelectedMcpServers}
+          presetPromptId={promptPresetId}
+          setPresetPromptId={handlePresetChange}
+          expertId={expertId}
+          setExpertId={handleExpertChange}
+          taskMode={taskMode}
+          onTaskModeChange={setTaskMode}
         />
       </div>
+      {memoryOpen && (
+        <MemoryPanel open={memoryOpen} onClose={() => setMemoryOpen(false)} />
+      )}
+      {skillsArtifactsOpen && (
+        <SkillsArtifactsLibrary mode="dialog" onClose={() => setSkillsArtifactsOpen(false)} />
+      )}
       {pickModalOpen && (
         <PickHistoryDialog
           messages={messages}
@@ -542,6 +709,13 @@ export default function AIChatPage() {
           onClose={() => setPreviewingArtifact(null)}
         />
       )}
+      <ExportDialog
+        open={exportMessageId != null}
+        onClose={() => setExportMessageId(null)}
+        sessionId={activeSession ?? 0}
+        messageId={exportMessageId}
+        onExported={() => void mutateSessionArtifacts()}
+      />
       <Modal
         open={kbPreview != null}
         onClose={() => setKbPreview(null)}

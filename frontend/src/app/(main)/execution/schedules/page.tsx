@@ -297,7 +297,7 @@ export default function SchedulesPage() {
             <Link
               href={`/execution/records?record=${r.last_record_id}`}
               data-schedule-log
-              className="mt-1 inline-flex items-center gap-1 text-caption text-accent hover:underline"
+              className="mt-1 inline-flex items-center gap-1 text-caption text-foreground hover:underline"
               title="打开这次执行的完整日志（每条用例、每个步骤的定位器与报错）"
             >
               <ScrollText className="h-3 w-3" />

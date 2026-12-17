@@ -18,6 +18,8 @@ export function ExportFormatWorkbench({
   messageId,
   formats,
   onFormatsChange,
+  template,
+  onTemplateChange,
   className,
 }: {
   skillId: number;
@@ -25,6 +27,8 @@ export function ExportFormatWorkbench({
   messageId?: number | null;
   formats: string[];
   onFormatsChange: (next: string[]) => void;
+  template?: "standard" | "compact";
+  onTemplateChange?: (next: "standard" | "compact") => void;
   className?: string;
 }) {
   const [activeFormat, setActiveFormat] = useState<string>(formats[0] ?? "xlsx");
@@ -35,7 +39,7 @@ export function ExportFormatWorkbench({
   function loadPreview(fmt: string) {
     setLoadingFmt(fmt);
     setError(null);
-    fetchExportPreview(skillId, sessionId, [fmt], messageId)
+    fetchExportPreview(skillId, sessionId, [fmt], messageId, template ?? "standard")
       .then(({ previews: got }) => setPreviews((prev) => ({ ...prev, ...got })))
       .catch(() => setError("预览加载失败，可确认导出后在产物库查看"))
       .finally(() => setLoadingFmt(null));
@@ -49,7 +53,7 @@ export function ExportFormatWorkbench({
     if (!fmt) return;
     setActiveFormat(fmt);
     setLoadingFmt(fmt);
-    fetchExportPreview(skillId, sessionId, [fmt], messageId)
+    fetchExportPreview(skillId, sessionId, [fmt], messageId, template ?? "standard")
       .then(({ previews: got }) => {
         if (!alive) return;
         setPreviews((prev) => ({ ...prev, ...got }));
@@ -60,7 +64,7 @@ export function ExportFormatWorkbench({
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [skillId, sessionId, messageId]);
+  }, [skillId, sessionId, messageId, template]);
 
   function openPreview(fmt: string) {
     setActiveFormat(fmt);
@@ -104,6 +108,15 @@ export function ExportFormatWorkbench({
     <div className={cn("flex min-h-0 flex-1", className)}>
       <div className="w-52 shrink-0 space-y-2 overflow-y-auto border-r border-border p-4">
         <p className="text-caption font-medium text-muted-foreground">导出格式（可多选）</p>
+        {formats.some((f) => f === "docx" || f === "pdf") && onTemplateChange && (
+          <label className="block space-y-1.5 text-caption text-muted-foreground">
+            文档模板
+            <select aria-label="文档模板" value={template ?? "standard"} onChange={(e) => onTemplateChange(e.target.value as "standard" | "compact")} className="h-9 w-full rounded-md border border-input bg-card px-2 text-small text-foreground">
+              <option value="standard">标准</option>
+              <option value="compact">简洁</option>
+            </select>
+          </label>
+        )}
         {EXPORT_FORMAT_OPTIONS.map((opt) => {
           const checked = formats.includes(opt.value);
           const isActive = activeFormat === opt.value;
@@ -143,7 +156,7 @@ export function ExportFormatWorkbench({
                 <span
                   className={
                     "text-caption " +
-                    (isActive ? "text-accent" : "text-faint-foreground hover:text-foreground")
+                    (isActive ? "text-foreground" : "text-faint-foreground hover:text-foreground")
                   }
                   title="预览该格式"
                 >

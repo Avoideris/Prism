@@ -170,6 +170,9 @@ class TestCase(IDMixin, TimestampMixin, Base):
         String(16), default="manual", server_default="manual", index=True
     )
     source_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    ai_requirement_id: Mapped[int | None] = mapped_column(
+        ForeignKey("ai_case_requirements.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
     # 前置条件
     pre_language: Mapped[str] = mapped_column(String(16), default="python")

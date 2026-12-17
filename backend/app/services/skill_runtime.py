@@ -8,6 +8,8 @@ import re
 import subprocess
 import sys
 import time
+import uuid
+from datetime import datetime, timezone
 from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -20,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core import skill_sandbox
 from app.core.child_env import build_child_env
-from app.models.ai import Skill, SkillArtifact
+from app.models.ai import Skill, SkillArtifact, SkillRun
 
 FUND_CODE = re.compile(r"^[0-9]{6}$")
 MAX_RUNTIME_SECONDS = 30 * 60
@@ -41,7 +43,7 @@ _MAX_INPUT_LEN = 200
 _MAX_ARGS = 32
 _MAX_ARTIFACTS = 16
 # export 契约支持的格式，与 skill_export.EXPORTERS 一一对应。
-_EXPORT_FORMATS = frozenset({"xlsx", "docx", "pdf", "xmind"})
+_EXPORT_FORMATS = frozenset({"pptx", "xlsx", "docx", "pdf", "xmind"})
 
 # 未声明契约但仓库根有 run.py 时套用的内置契约（基金技能历史行为）。放 prism.skill.json 即可覆盖。
 _LEGACY_FUND_CONTRACT = {
@@ -69,6 +71,7 @@ class SkillContract:
     input_hint: str
     timeout_seconds: int
     source: str  # "manifest" | "legacy-run.py"
+    parameters: tuple[dict, ...] = ()
 
     def matches(self, content: str) -> bool:
         value = content.strip()
@@ -147,6 +150,88 @@ def _str_list(raw: object, *, limit: int) -> list[str] | None:
     if any(not isinstance(x, str) or len(x) > 512 for x in raw):
         return None
     return list(raw)
+
+
+_PARAM_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+_PARAM_TYPES = {"string", "integer", "number", "boolean", "select"}
+
+
+def _parse_parameters(raw: object) -> tuple[dict, ...] | None:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or len(raw) > 16:
+        return None
+    result = []
+    names = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            return None
+        name, kind = item.get("name"), item.get("type", "string")
+        if not isinstance(name, str) or not _PARAM_NAME.fullmatch(name) or name in names or kind not in _PARAM_TYPES:
+            return None
+        label = item.get("label", name)
+        if not isinstance(label, str) or not label.strip() or len(label) > 80:
+            return None
+        param = {"name": name, "type": kind, "label": label.strip(), "required": bool(item.get("required", True))}
+        hint = item.get("hint")
+        if hint is not None:
+            if not isinstance(hint, str) or len(hint) > 240:
+                return None
+            param["hint"] = hint
+        pattern = item.get("pattern")
+        if pattern is not None:
+            if not isinstance(pattern, str) or len(pattern) > _MAX_PATTERN_LEN:
+                return None
+            try:
+                re.compile(pattern)
+            except re.error:
+                return None
+            param["pattern"] = pattern
+        if kind == "select":
+            options = item.get("options")
+            if not isinstance(options, list) or not 1 <= len(options) <= 100 or any(not isinstance(x, str) or len(x) > 128 for x in options):
+                return None
+            param["options"] = options
+        param["sensitive"] = bool(item.get("sensitive", False))
+        names.add(name)
+        result.append(param)
+    return tuple(result)
+
+
+def validate_parameters(contract: SkillContract, values: dict | None) -> tuple[dict[str, str] | None, str]:
+    if not contract.parameters:
+        return {}, ""
+    if not isinstance(values, dict):
+        return None, "请填写技能要求的参数"
+    allowed = {p["name"] for p in contract.parameters}
+    if set(values) - allowed:
+        return None, "包含未声明的技能参数"
+    clean: dict[str, str] = {}
+    for param in contract.parameters:
+        name = param["name"]
+        value = values.get(name, "")
+        if not isinstance(value, str) or len(value) > 512:
+            return None, f"参数「{param['label']}」格式不正确"
+        if not value and param["required"]:
+            return None, f"请填写参数「{param['label']}」"
+        if value and param["type"] == "integer":
+            try:
+                int(value)
+            except ValueError:
+                return None, f"参数「{param['label']}」必须是整数"
+        if value and param["type"] == "number":
+            try:
+                float(value)
+            except ValueError:
+                return None, f"参数「{param['label']}」必须是数字"
+        if value and param["type"] == "boolean" and value not in {"true", "false"}:
+            return None, f"参数「{param['label']}」必须是 true 或 false"
+        if value and param["type"] == "select" and value not in param["options"]:
+            return None, f"参数「{param['label']}」不是有效选项"
+        if value and param.get("pattern") and not re.fullmatch(param["pattern"], value):
+            return None, f"参数「{param['label']}」格式不符合要求"
+        clean[name] = value
+    return clean, ""
 
 
 def load_contract(skill: Skill) -> tuple[SkillContract | None, str]:
@@ -260,6 +345,9 @@ def load_contract(skill: Skill) -> tuple[SkillContract | None, str]:
     hint = spec.get("hint")
     if not isinstance(hint, str) or not hint.strip():
         hint = f"符合 {pattern_src} 的输入"
+    parameters = _parse_parameters(raw.get("parameters"))
+    if parameters is None:
+        return None, f"{MANIFEST_NAME} 的 parameters 格式无效"
 
     timeout = raw.get("timeout_seconds", MAX_RUNTIME_SECONDS)
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= MAX_RUNTIME_SECONDS:
@@ -277,6 +365,7 @@ def load_contract(skill: Skill) -> tuple[SkillContract | None, str]:
             input_hint=hint.strip(),
             timeout_seconds=timeout,
             source=source,
+            parameters=parameters,
         ),
         "",
     )
@@ -407,14 +496,26 @@ def _safe_component(name: str) -> str:
     return cleaned[:120] or "artifact"
 
 
-async def execute_skill(
-    db: AsyncSession, skill_id: int, content: str, session_id: int
-) -> AsyncGenerator[str, None]:
-    """识别技能模式；独立执行器上线前不启动第三方脚本。
+async def next_artifact_version(db: AsyncSession, skill_id: int | None, filename: str) -> dict:
+    """Return a version link for a new same-name artifact; uploads without a Skill stay unversioned."""
+    if skill_id is None:
+        return {"version_of_id": None, "version_no": 1}
+    previous = await db.scalar(
+        select(SkillArtifact).where(
+            SkillArtifact.skill_id == skill_id, SkillArtifact.filename == filename
+        ).order_by(SkillArtifact.id.desc()).limit(1)
+    )
+    return {
+        "version_of_id": (previous.version_of_id or previous.id) if previous else None,
+        "version_no": previous.version_no + 1 if previous else 1,
+    }
 
-    导出契约（contract.script is None）不走子进程：这里只发一句识别提示，产物由 chat 收口
-    拿到模型回复后由 export_session_reply 完成（知识型技能可导出的是回复文本本身）。
-    """
+
+async def execute_skill(
+    db: AsyncSession, skill_id: int, content: str, session_id: int,
+    *, user_id: int | None = None, inputs: dict[str, str] | None = None,
+) -> AsyncGenerator[str, None]:
+    """Run an installed script only through the private, network-disabled container broker."""
     skill = await db.get(Skill, skill_id)
     if not skill:
         yield "技能不存在，已回退到模型对话。"
@@ -424,7 +525,13 @@ async def execute_skill(
         yield f"技能 {skill.name} 无法直接执行（{reason}），已回退到模型对话。"
         return
     value = content.strip()
-    if not contract.matches(value):
+    clean_inputs = inputs or {}
+    if contract.parameters:
+        clean_inputs, error = validate_parameters(contract, clean_inputs)
+        if clean_inputs is None:
+            yield f"技能 {skill.name} 参数无效：{error}。本轮继续模型对话。"
+            return
+    elif not contract.matches(value):
         yield f"技能 {skill.name} 需要的输入是「{contract.input_hint}」，本次输入不符，已回退到模型对话。"
         return
 
@@ -435,7 +542,84 @@ async def execute_skill(
         )
         return
 
-    yield "技能脚本执行已暂停：隔离执行器尚未上线。本次仅继续模型对话。"
+    started = time.perf_counter()
+    run = SkillRun(
+        skill_id=skill.id, session_id=session_id, user_id=user_id, status="running",
+        input_json=json.dumps({p["name"]: ("[已隐藏]" if p.get("sensitive") else clean_inputs.get(p["name"], "")) for p in contract.parameters}, ensure_ascii=False),
+    )
+    db.add(run)
+    await db.flush()
+    run_id = run.id
+    await db.commit()
+    try:
+        root = Path(settings.UPLOAD_DIR, "skills").resolve()
+        skill_root = contract.root.resolve()
+        skill_rel = skill_root.relative_to(root).as_posix()
+        args = []
+        for template in contract.args:
+            rendered = template.replace(INPUT_TOKEN, value)
+            for key, val in clean_inputs.items():
+                rendered = rendered.replace("{" + key + "}", val)
+            args.append(rendered)
+        artifact_paths = []
+        for template in contract.artifacts:
+            rendered = template.replace(INPUT_TOKEN, value)
+            for key, val in clean_inputs.items():
+                rendered = rendered.replace("{" + key + "}", val)
+            artifact_paths.append(rendered)
+        # Existing declared outputs are preserved as staged cache; the execution image itself is throwaway.
+        if any((skill_root / rel).is_file() for rel in artifact_paths):
+            for template in contract.cache_args:
+                rendered = template.replace(INPUT_TOKEN, value)
+                for key, val in clean_inputs.items():
+                    rendered = rendered.replace("{" + key + "}", val)
+                args.append(rendered)
+        from app.services.skill_container import run_skill
+        result = await run_skill({
+            "run_id": str(uuid.uuid4()), "skill_path": skill_rel,
+            "script": contract.script.relative_to(skill_root).as_posix(),
+            "args": args, "artifacts": artifact_paths,
+            "timeout_seconds": contract.timeout_seconds,
+        }, timeout_seconds=contract.timeout_seconds)
+        output = result["output"][:512 * 1024]
+        saved_artifacts = []
+        for item in result["artifacts"]:
+            stored = item.get("stored_name")
+            if not isinstance(stored, str) or Path(stored).name != stored:
+                continue
+            file_path = Path(settings.UPLOAD_DIR, "artifacts", stored)
+            if not file_path.is_file():
+                continue
+            version = await next_artifact_version(db, skill.id, item["filename"])
+            row = SkillArtifact(
+                skill_id=skill.id, session_id=session_id, filename=item["filename"],
+                file_path=str(file_path), size_bytes=file_path.stat().st_size,
+                content_type=item.get("content_type"), generation_duration_ms=0, **version,
+            )
+            db.add(row)
+            saved_artifacts.append(row.filename)
+        run.output = output
+        run.exit_code = result["returncode"]
+        run.status = "success" if result["returncode"] == 0 and not result["timed_out"] else "failed"
+        if result["timed_out"]:
+            run.error = "执行超时，容器已终止"
+        elif result["returncode"] != 0:
+            run.error = f"容器退出码 {result['returncode']}"
+        for line in output.splitlines():
+            if line:
+                yield line
+        for name in saved_artifacts:
+            yield f"已保存产物：{name}"
+        if run.error:
+            yield f"技能执行失败：{run.error}"
+    except Exception as exc:
+        run.status = "failed"
+        run.error = f"{type(exc).__name__}: {exc}"[:2000]
+        yield f"技能执行失败：{run.error}"
+    finally:
+        run.duration_ms = round((time.perf_counter() - started) * 1000)
+        run.finished_at = datetime.now(timezone.utc)
+        await db.commit()
 
 
 async def export_session_reply(
@@ -445,6 +629,8 @@ async def export_session_reply(
     session_id: int,
     duration_ms: int,
     formats: list[str] | None = None,
+    message_id: int | None = None,
+    template: str = "standard",
 ) -> tuple[list[dict], list[str]]:
     """把一轮对话的最终回复按技能的导出契约转成产物落库。
 
@@ -469,7 +655,7 @@ async def export_session_reply(
         chosen = list(resolve_export_formats(contract, skill.export_override, default))
     if not chosen:
         return [], ["本次未勾选任何导出格式"]
-    produced, errors = export_reply(reply, chosen, title=skill.name)
+    produced, errors = export_reply(reply, chosen, title=skill.name, template=template)
     artifact_dir = Path(settings.UPLOAD_DIR, "artifacts")
     rows: list[SkillArtifact] = []
     for item in produced:
@@ -477,9 +663,12 @@ async def export_session_reply(
         filename = _safe_component(item["filename"])
         target = artifact_dir / f"art_{os.urandom(4).hex()}_{filename}"
         target.write_bytes(item["data"])
+        version = await next_artifact_version(db, skill.id, filename)
         row = SkillArtifact(
             skill_id=skill.id,
             session_id=session_id,
+            message_id=message_id,
+            **version,
             filename=filename,
             file_path=str(target),
             size_bytes=len(item["data"]),
@@ -512,6 +701,7 @@ class SkillResolution:
     hints: tuple[tuple[str, str], ...] = ()
     # 命中的导出契约技能本次实际生效的导出格式清单。可执行技能/普通对话为空。
     export_formats: tuple[str, ...] = ()
+    inputs: dict[str, str] | None = None
 
 
 EXPORT_DEFAULT_KEY = "skills.export_default_formats"
@@ -589,14 +779,15 @@ def normalize_export_formats(formats: list[str]) -> list[str]:
         f = f.strip().lower()
         if f not in _EXPORT_FORMATS:
             raise BadRequestError(
-                f"不支持的导出格式：{f}（支持 xlsx/docx/pdf/xmind）"
+                f"不支持的导出格式：{f}（支持 pptx/xlsx/docx/pdf/xmind）"
             )
         cleaned.setdefault(f)
     return list(cleaned)
 
 
 async def resolve_skill_run(
-    db: AsyncSession, names: list[str] | None, content: str
+    db: AsyncSession, names: list[str] | None, content: str,
+    inputs: dict[int, dict[str, str]] | None = None,
 ) -> SkillResolution:
     """一次查询同时得出「跑哪个技能」与「哪些技能因输入不符没跑」。"""
     if not names:
@@ -610,12 +801,19 @@ async def resolve_skill_run(
         contract, _ = load_contract(skill)
         if contract is None:
             continue
-        if contract.matches(content):
+        values = (inputs or {}).get(skill.id, {})
+        if contract.parameters:
+            clean, error = validate_parameters(contract, values)
+            matched = clean is not None
+        else:
+            clean, error = {}, ""
+            matched = contract.matches(content)
+        if matched:
             formats: tuple[str, ...] = ()
             if contract.script is None:
                 if default_formats is None:
                     default_formats = await get_export_default_formats(db)
                 formats = resolve_export_formats(contract, skill.export_override, default_formats)
-            return SkillResolution(skill=skill, export_formats=formats)
-        hints.append((skill.name, contract.input_hint))
+            return SkillResolution(skill=skill, export_formats=formats, inputs=clean)
+        hints.append((skill.name, error or contract.input_hint))
     return SkillResolution(skill=None, hints=tuple(hints))

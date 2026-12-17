@@ -12,6 +12,7 @@ import {
   BookOpen,
   FileText,
   History,
+  ListTodo,
   Loader2,
   Paperclip,
   Send,
@@ -25,6 +26,8 @@ import type { ChatFileRef, KnowledgeBaseItem, McpAvailableItem, SkillItem } from
 import type { UiContextMode } from "@/lib/chatTurnMeta";
 import { usePromptHistory } from "./usePromptHistory";
 import { McpPicker } from "./McpPicker";
+import { PromptPresetPicker } from "./PromptPresetPicker";
+import { ExpertPicker } from "./ExpertPicker";
 
 export type ContextMode = UiContextMode;
 
@@ -44,6 +47,8 @@ export interface ComposerProps {
   skills: SkillItem[] | undefined;
   refSkills: string[];
   setRefSkills: React.Dispatch<React.SetStateAction<string[]>>;
+  skillInputs: Record<number, Record<string, string>>;
+  setSkillInputs: React.Dispatch<React.SetStateAction<Record<number, Record<string, string>>>>;
   kbs: KnowledgeBaseItem[] | undefined;
   refKbs: number[];
   setRefKbs: React.Dispatch<React.SetStateAction<number[]>>;
@@ -62,6 +67,14 @@ export interface ComposerProps {
   mcpServers: McpAvailableItem[] | undefined;
   selectedMcpServers: number[];
   setSelectedMcpServers: (ids: number[]) => void;
+  presetPromptId: number | null;
+  setPresetPromptId: (id: number | null) => void;
+  /** 领域专家（受控单选） */
+  expertId: number | null;
+  setExpertId: (id: number | null) => void;
+  /** 任务模式：发送即创建后台任务，走计划/执行面板 */
+  taskMode: boolean;
+  onTaskModeChange: (v: boolean) => void;
 }
 
 export function Composer({
@@ -78,6 +91,8 @@ export function Composer({
   skills,
   refSkills,
   setRefSkills,
+  skillInputs,
+  setSkillInputs,
   kbs,
   refKbs,
   setRefKbs,
@@ -92,6 +107,12 @@ export function Composer({
   mcpServers,
   selectedMcpServers,
   setSelectedMcpServers,
+  presetPromptId,
+  setPresetPromptId,
+  expertId,
+  setExpertId,
+  taskMode,
+  onTaskModeChange,
 }: ComposerProps) {
   // 输入区选择器状态，Skills 使用独立弹框以容纳搜索和长列表。
   const [skillsOpen, setSkillsOpen] = useState(false);
@@ -146,7 +167,7 @@ export function Composer({
                 className="inline-flex max-w-[16rem] items-center gap-1 rounded-full border border-accent/40 bg-accent/10 px-2 py-0.5 text-caption text-foreground"
               >
                 <span className="truncate">{excerpt}</span>
-                <button
+                <button data-ui-control="button"
                   onClick={() => {
                     const next = pickedIds.filter((x) => x !== id);
                     setPickedIds(next);
@@ -160,7 +181,7 @@ export function Composer({
               </span>
             );
           })}
-          <button
+          <button data-ui-control="button"
             onClick={() => {
               setPickedIds([]);
               setContextMode("none");
@@ -184,31 +205,46 @@ export function Composer({
             if (fileInputRef.current) fileInputRef.current.value = "";
           }}
         />
-        <Button
-          size="sm"
-          variant="ghost"
-          className="h-7 gap-1 px-2 text-caption text-muted-foreground"
+        <button data-ui-control="button"
+          type="button"
+          className="flex h-7 items-center gap-1 rounded-md border border-border bg-muted/40 px-2 text-caption text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
           onClick={() => fileInputRef.current?.click()}
           disabled={uploading}
         >
           {uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Paperclip className="h-3.5 w-3.5" />}
           附件
-        </Button>
-        <button type="button" aria-haspopup="dialog" aria-expanded={skillsOpen} onClick={() => {
+        </button>
+        <button data-ui-control="button" type="button" aria-haspopup="dialog" aria-expanded={skillsOpen} onClick={() => {
           setSkillsOpen(true);
           setKbsOpen(false);
           setContextOpen(false);
-        }} className="flex h-7 items-center gap-1 rounded px-2 text-caption text-muted-foreground transition-colors hover:bg-muted/60">
-          <Sparkles className="h-3.5 w-3.5" /> Skills{refSkills.length ? ` · ${refSkills.length}` : ""}
+        }} className="flex h-7 items-center gap-1 rounded-md border border-border bg-muted/40 px-2 text-caption text-muted-foreground transition-colors hover:bg-muted hover:text-foreground">
+          <Sparkles className="h-3.5 w-3.5" /> 引用技能{refSkills.length ? ` · ${refSkills.length}` : ""}
         </button>
         <McpPicker
           servers={mcpServers}
           selected={selectedMcpServers}
           onChange={setSelectedMcpServers}
         />
-        {/* 结合历史：仅本次 / 自选 */}
+        <PromptPresetPicker value={presetPromptId} onChange={setPresetPromptId} />
+        <ExpertPicker value={expertId} onChange={setExpertId} />
+        <button data-ui-control="button"
+          type="button"
+          aria-pressed={taskMode}
+          onClick={() => onTaskModeChange(!taskMode)}
+          className={
+            "flex h-7 items-center gap-1 rounded-md border px-2 text-caption transition-colors " +
+            (taskMode
+              ? "border-primary/30 bg-primary/10 text-primary hover:bg-primary/15"
+              : "border-border bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground")
+          }
+          title="任务模式：发送后 AI 自主拆解计划并逐步执行，完成后给出可验收结果"
+        >
+          <ListTodo className="h-3.5 w-3.5" /> 任务
+        </button>
+        {/* 结合历史：自动 / 仅本次 / 自选 */}
         <div ref={contextPickerRef} className="relative">
-          <button
+          <button data-ui-control="button"
             type="button"
             aria-expanded={contextOpen}
             onClick={() => {
@@ -217,37 +253,53 @@ export function Composer({
               setKbsOpen(false);
             }}
             className={
-              "flex h-7 items-center gap-1 rounded px-2 text-caption transition-colors hover:bg-muted/60 " +
-              (contextMode === "none" ? "text-muted-foreground" : "text-accent")
+              "flex h-7 items-center gap-1 rounded-md border px-2 text-caption transition-colors " +
+              (contextMode === "none"
+                ? "border-border bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground"
+                : "border-primary/30 bg-primary/10 text-primary hover:bg-primary/15")
             }
             title="控制本轮对话结合哪些历史内容"
           >
             <History className="h-3.5 w-3.5" />
             {contextMode === "none"
               ? "仅本次"
-              : `已选 ${pickedIds.length} 条`}
+              : contextMode === "auto"
+                ? "自动"
+                : `已选 ${pickedIds.length} 条`}
           </button>
           {contextOpen && (
             <div data-surface="overlay" className="absolute bottom-full z-20 mb-1 w-56 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg">
-              <button
+              <button data-ui-control="button"
+                type="button"
+                onClick={() => {
+                  setContextMode("auto");
+                  setPickedIds([]);
+                  setContextOpen(false);
+                }}
+                className={"block w-full rounded px-2 py-1.5 text-left text-small " + (contextMode === "auto" ? "bg-primary/10 text-primary" : "text-foreground hover:bg-muted/60")}
+              >
+                自动
+                <span className="block text-caption text-faint-foreground">自动结合最近 20 条历史</span>
+              </button>
+              <button data-ui-control="button"
                 type="button"
                 onClick={() => {
                   setContextMode("none");
                   setPickedIds([]);
                   setContextOpen(false);
                 }}
-                className="block w-full rounded px-2 py-1.5 text-left text-small text-foreground hover:bg-muted/60"
+                className={"block w-full rounded px-2 py-1.5 text-left text-small " + (contextMode === "none" ? "bg-primary/10 text-primary" : "text-foreground hover:bg-muted/60")}
               >
                 仅本次
                 <span className="block text-caption text-faint-foreground">不结合任何历史，独立回答</span>
               </button>
-              <button
+              <button data-ui-control="button"
                 type="button"
                 onClick={() => {
                   onOpenPickModal();
                   setContextOpen(false);
                 }}
-                className="block w-full rounded px-2 py-1.5 text-left text-small text-foreground hover:bg-muted/60"
+                className={"block w-full rounded px-2 py-1.5 text-left text-small " + (contextMode === "pick" ? "bg-primary/10 text-primary" : "text-foreground hover:bg-muted/60")}
               >
                 自选历史回复…
                 <span className="block text-caption text-faint-foreground">
@@ -259,7 +311,7 @@ export function Composer({
         </div>
         {/* 引用知识库：下拉多选 */}
         <div ref={kbsPickerRef} className="relative">
-          <button
+          <button data-ui-control="button"
             type="button"
             aria-expanded={kbsOpen}
             onClick={() => {
@@ -267,7 +319,7 @@ export function Composer({
               setSkillsOpen(false);
               setContextOpen(false);
             }}
-            className="flex h-7 items-center gap-1 rounded px-2 text-caption text-muted-foreground transition-colors hover:bg-muted/60"
+            className="flex h-7 items-center gap-1 rounded-md border border-border bg-muted/40 px-2 text-caption text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
             <BookOpen className="h-3.5 w-3.5" /> 知识库{refKbs.length ? ` (${refKbs.length})` : ""}
           </button>
@@ -305,7 +357,7 @@ export function Composer({
             className="inline-flex items-center gap-1 rounded bg-muted px-2 py-0.5 text-caption text-muted-foreground"
           >
             <FileText className="h-3 w-3" /> {f.name}
-            <button
+            <button data-ui-control="button"
               onClick={() => onRemoveFile(i)}
               className="transition-colors hover:text-destructive"
               aria-label="移除附件"
@@ -357,7 +409,7 @@ export function Composer({
         )}
       </div>
       <SkillPickerDialog open={skillsOpen} onClose={() => setSkillsOpen(false)} skills={skills}
-        selected={refSkills} onChange={setRefSkills} />
+        selected={refSkills} onChange={setRefSkills} skillInputs={skillInputs} setSkillInputs={setSkillInputs} />
     </div>
   );
 }

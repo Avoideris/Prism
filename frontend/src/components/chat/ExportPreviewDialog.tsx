@@ -42,13 +42,13 @@ export function ExportPreviewDialog({
       >
         <div className="flex items-center justify-between border-b border-border px-5 py-3">
           <div className="flex items-center gap-2">
-            <FileDown className="h-5 w-5 text-accent" />
+            <FileDown className="h-5 w-5 text-foreground" />
             <span className="font-medium text-foreground">导出产物文件</span>
             <span className="text-caption text-muted-foreground">
               技能「{dialog.skillName}」· 确认后存入 Skills 产物库
             </span>
           </div>
-          <button onClick={onClose} className="text-muted-foreground transition-colors hover:text-foreground" aria-label="关闭">
+          <button data-ui-control="button" onClick={onClose} className="text-muted-foreground transition-colors hover:text-foreground" aria-label="关闭">
             <X className="h-5 w-5" />
           </button>
         </div>

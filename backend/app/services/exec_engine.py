@@ -24,7 +24,7 @@ from app.core.body import parse_body_payload
 from app.core.crypto import decrypt, decrypt_or_none
 from app.core.kv import parse_kv_map
 from app.models.execution import ExecutionRecord, NotifyConfig
-from app.models.ai_testing import AITestCaseCredential, AITestCredential
+from app.models.test_credentials import TestCaseCredential, TestCredential
 from app.models.notification import CATEGORY_EXECUTION, LEVEL_FAILURE, LEVEL_SUCCESS
 from app.models.project import DBConnection, Environment, ParamDataset, Variable
 from app.models.testdesign import (
@@ -630,9 +630,9 @@ async def build_plan(
     plan_notes.extend(item_notes)
 
     credential_rows = await db.execute(
-        select(AITestCaseCredential.case_id, AITestCredential)
-        .join(AITestCredential, AITestCaseCredential.credential_id == AITestCredential.id)
-        .where(AITestCaseCredential.case_id.in_(list(case_map)))
+        select(TestCaseCredential.case_id, TestCredential)
+        .join(TestCredential, TestCaseCredential.credential_id == TestCredential.id)
+        .where(TestCaseCredential.case_id.in_(list(case_map)))
     )
     private_by_case: dict[int, dict[str, str]] = {}
     for case_id, credential in credential_rows.all():

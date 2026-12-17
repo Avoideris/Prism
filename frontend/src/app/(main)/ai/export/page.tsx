@@ -44,6 +44,7 @@ export default function AiExportPage() {
 
   const [formats, setFormats] = useState<string[]>([]);
   const [formatsReady, setFormatsReady] = useState(false);
+  const [template, setTemplate] = useState<"standard" | "compact">("standard");
   const [exporting, setExporting] = useState(false);
   const [done, setDone] = useState<{ message: string; errors: string[] } | null>(null);
 
@@ -105,7 +106,7 @@ export default function AiExportPage() {
   async function handleConfirm() {
     setExporting(true);
     try {
-      const res = await exportSkillReply(confirmedSkillId, confirmedSessionId, formats, messageId);
+      const res = await exportSkillReply(confirmedSkillId, confirmedSessionId, formats, messageId, template);
       setDone({ message: res.message, errors: res.data.errors });
     } catch (e) {
       apiError(e, "导出失败");
@@ -129,7 +130,7 @@ export default function AiExportPage() {
       {done ? (
         <div className="rounded-lg border border-border bg-background p-6">
           <div className="flex items-center gap-2 text-foreground">
-            <CheckCircle2 className="h-5 w-5 text-accent" />
+            <CheckCircle2 className="h-5 w-5 text-foreground" />
             <span className="font-medium">{done.message}</span>
           </div>
           {done.errors.length > 0 && (
@@ -145,7 +146,7 @@ export default function AiExportPage() {
       ) : (
         <div className="flex min-h-0 flex-col overflow-hidden rounded-lg border border-border bg-background">
           <div className="flex items-center gap-2 border-b border-border px-5 py-3">
-            <FileDown className="h-5 w-5 text-accent" />
+            <FileDown className="h-5 w-5 text-foreground" />
             <span className="font-medium text-foreground">选择格式并预览</span>
             <span className="text-caption text-muted-foreground">
               预览为试转换结果，确认导出后按同样内容生成文件
@@ -158,6 +159,8 @@ export default function AiExportPage() {
               messageId={messageId}
               formats={formats}
               onFormatsChange={setFormats}
+              template={template}
+              onTemplateChange={setTemplate}
             />
           )}
           <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3">

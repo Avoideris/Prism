@@ -46,8 +46,8 @@ export const navigation: NavFallbackItem[] = [
       { title: "接口管理", path: "/design/apis", page_key: "design.apis", required_permission: "api:manage", sort_order: 0 },
       { title: "元素管理", path: "/design/elements", page_key: "design.elements", sort_order: 10 },
       { title: "用例管理", path: "/design/cases", page_key: "design.cases", required_permission: "case:manage", sort_order: 20 },
+      { title: "AI 用例生成", path: "/design/ai-case-generator", page_key: "design.ai-case-generator", required_permission: "case:manage", sort_order: 25 },
       { title: "用例套件", path: "/design/suites", page_key: "design.suites", required_permission: "suite:manage", sort_order: 30 },
-      { title: "AI 测试工坊", path: "/design/ai-testing", page_key: "design.ai-testing", required_permission: "case:manage", sort_order: 40 },
     ],
   },
   {
@@ -56,8 +56,8 @@ export const navigation: NavFallbackItem[] = [
     sort_order: 30,
     children: [
       { title: "AI 对话", path: "/ai/chat", page_key: "ai.chat", required_permission: "ai:chat", sort_order: 0 },
+      { title: "协同项目", path: "/ai/projects", page_key: "ai.projects", required_permission: "ai:manage", sort_order: 5 },
       { title: "Skills 市场", path: "/ai/skills-market", page_key: "ai.skills-market", required_permission: "skill:manage", sort_order: 10 },
-      { title: "Skills 产物库", path: "/ai/skills-artifacts", page_key: "ai.skills-artifacts", required_permission: "skill:manage", sort_order: 20 },
       { title: "知识库管理", path: "/ai/knowledge", page_key: "ai.knowledge", required_permission: "kb:manage", sort_order: 30 },
       // 用量计量不再单独占菜单：入口挪进 Skills 市场的「大模型配置」页签（用量统计按钮弹窗）。
       // 路由 /ai/usage 仍保留可直接访问，只是不在侧边栏列出。

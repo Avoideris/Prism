@@ -43,11 +43,14 @@ export interface ChatSendPayload {
   content: string;
   files: ChatFileRef[];
   skills: string[];
+  skillInputs: Record<number, Record<string, string>>;
   kbs: number[];
   mcpServers: number[];
-  contextMode: "none" | "pick";
+  contextMode: "none" | "pick" | "auto";
   pickedIds: number[];
   llmConfigId: number | null;
+  promptPresetId: number | null;
+  expertId: number | null;
 }
 
 /** 发送流程里对 composer 侧状态的两处清理。 */
@@ -228,11 +231,14 @@ export function useChatRuns({
     const messageContent = payload.content || "(见附件)";
     const pendingFiles = payload.files;
     const pendingSkills = payload.skills;
+    const pendingSkillInputs = payload.skillInputs;
     const pendingKbs = payload.kbs;
     const pendingMcpServers = payload.mcpServers;
     const pendingContextMode = payload.contextMode;
     const pendingPickedIds = payload.pickedIds;
     const pendingLLM = payload.llmConfigId;
+    const pendingPresetId = payload.promptPresetId;
+    const pendingExpertId = payload.expertId;
     const sessionAtSend = activeSession;
     let responseSessionId = sessionAtSend;
     let finished = false;
@@ -300,18 +306,22 @@ export function useChatRuns({
     };
 
     try {
-      const controller = sendChatStream(
-        {
+      const requestPayload: Parameters<typeof sendChatStream>[0] & { skill_inputs: Record<number, Record<string, string>> } = {
           session_id: sessionAtSend ?? undefined,
           content: messageContent,
           llm_config_id: pendingLLM ?? undefined,
           ref_skills: pendingSkills,
+          skill_inputs: pendingSkillInputs,
           ref_kbs: pendingKbs,
           mcp_server_ids: pendingMcpServers,
           files: pendingFiles,
           context_mode: pendingContextMode,
           context_message_ids: pendingContextMode === "pick" ? pendingPickedIds : [],
-        },
+          prompt_preset_id: pendingPresetId ?? undefined,
+          expert_id: pendingExpertId ?? undefined,
+      };
+      const controller = sendChatStream(
+        requestPayload,
         {
           onMeta: (m) => {
             responseSessionId = m.session_id;

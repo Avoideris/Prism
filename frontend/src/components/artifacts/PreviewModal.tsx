@@ -116,7 +116,7 @@ export function PreviewModal({
               {humanSize(detail.size_bytes)} · {ct || "未知类型"} · 生成耗时 {humanDuration(detail.generation_duration_ms)}
             </span>
           </div>
-          <button onClick={onClose} className="text-muted-foreground transition-colors hover:text-foreground">
+          <button data-ui-control="button" onClick={onClose} className="text-muted-foreground transition-colors hover:text-foreground">
             <X className="h-5 w-5" />
           </button>
         </div>
@@ -187,7 +187,7 @@ export function PreviewModal({
                   referrerPolicy="no-referrer"
                   className="h-full min-h-[24rem] w-full border-0"
                 />
-                <button
+                <button data-ui-control="button"
                   type="button"
                   // 不能直接 window.open(blob:…)：那样产物会以顶层文档跑在本站源上，
                   // localStorage 里的 token、同源 fetch 全都对它开放。改成打开我们自己的

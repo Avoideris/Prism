@@ -25,6 +25,8 @@ export interface MessageListProps {
   sessionArtifacts: SkillArtifactItem[] | undefined;
   previewLoadingId: number | null;
   onArtifactPreview: (artifact: SkillArtifactItem) => void;
+  artifactDownloadingId: number | null;
+  onArtifactDownload: (artifact: SkillArtifactItem) => void;
   activeArtifactErrors: string[];
   backgroundSessionIds: number[];
   sessions: ChatSessionItem[] | undefined;
@@ -42,6 +44,8 @@ export interface MessageListProps {
   /** 助手气泡 id → 可导出技能 id；没有入口就不渲染「导出」。 */
   exportSkillIdByMessageId?: Record<number, number>;
   onExportReply?: (messageId: number, skillId: number) => void;
+  /** 普通对话导出：任意助手回复都能导出（不依赖技能）。给了就每条助手消息都有「导出」入口。 */
+  onExportMessage?: (messageId: number) => void;
   /** 解析本轮用户消息 meta.skills / meta.kb 的目录。 */
   skills?: SkillItem[];
   kbs?: KnowledgeBaseItem[];
@@ -59,6 +63,8 @@ export function MessageList({
   sessionArtifacts,
   previewLoadingId,
   onArtifactPreview,
+  artifactDownloadingId,
+  onArtifactDownload,
   activeArtifactErrors,
   backgroundSessionIds,
   sessions,
@@ -75,6 +81,7 @@ export function MessageList({
   setOpenCitationId,
   exportSkillIdByMessageId,
   onExportReply,
+  onExportMessage,
   skills,
   kbs,
   onKbChipClick,
@@ -152,7 +159,7 @@ export function MessageList({
                           type="button"
                           onClick={() => onKbChipClick?.(kb)}
                           title={kb.description || kb.name}
-                          className="inline-flex items-center gap-1 rounded-full border border-border bg-background/60 px-2 py-0.5 text-caption text-muted-foreground transition-colors hover:border-accent hover:text-accent"
+                          className="inline-flex items-center gap-1 rounded-full border border-border bg-background/60 px-2 py-0.5 text-caption text-muted-foreground transition-colors hover:border-accent hover:text-primary"
                         >
                           <BookOpen className="h-3 w-3" /> {kb.name}
                         </button>
@@ -191,22 +198,39 @@ export function MessageList({
                       ) : null}
                     </div>
                   ) : null}
+                  {m.role === "assistant" && sessionArtifacts?.some((artifact) => artifact.message_id === m.id) ? (
+                    <section className="mt-3 space-y-2 rounded-lg border border-border bg-card/70 p-2.5" aria-label="此回复生成的产物">
+                      <p className="text-caption font-medium text-foreground">此回复生成的文件</p>
+                      {sessionArtifacts.filter((artifact) => artifact.message_id === m.id).map((artifact) => (
+                        <div key={artifact.id} className="flex min-w-0 items-center gap-2 rounded-md border border-border/70 bg-background/70 px-2.5 py-2">
+                          {artifactIcon(artifact.filename)}
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-small font-medium text-foreground">{artifact.filename}</p>
+                            <p className="text-caption text-muted-foreground">{humanSize(artifact.size_bytes)}</p>
+                          </div>
+                          <Button size="sm" variant="ghost" disabled={previewLoadingId === artifact.id} onClick={() => onArtifactPreview(artifact)}><Eye className="h-3.5 w-3.5" />预览</Button>
+                          <Button size="sm" variant="ghost" disabled={artifactDownloadingId === artifact.id} onClick={() => onArtifactDownload(artifact)}>{artifactDownloadingId === artifact.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileDown className="h-3.5 w-3.5" />}下载</Button>
+                        </div>
+                      ))}
+                    </section>
+                  ) : null}
                   {/* 模型/耗时在左，主题主色导出按钮贴气泡右下。 */}
                   {m.role === "assistant" &&
                   ((m.model || m.duration_ms != null) ||
-                    (m.id > 0 && exportSkillIdByMessageId?.[m.id] != null && onExportReply)) ? (
+                    (m.id > 0 && (exportSkillIdByMessageId?.[m.id] != null || onExportMessage))) ? (
                     <div className="mt-1.5 flex items-center justify-between gap-2">
                       <div className="text-caption text-faint-foreground">
                         {m.model || (m.duration_ms != null ? "无模型收口" : "")}
                         {m.duration_ms != null ? ` · ${(m.duration_ms / 1000).toFixed(1)}s` : ""}
                       </div>
-                      {m.id > 0 && exportSkillIdByMessageId?.[m.id] != null && onExportReply ? (
+                      {m.id > 0 && (exportSkillIdByMessageId?.[m.id] != null || onExportMessage) ? (
                         <Button
                           size="sm"
                           variant="primary"
                           onClick={() => {
                             const skillId = exportSkillIdByMessageId?.[m.id];
-                            if (skillId != null) onExportReply(m.id, skillId);
+                            if (skillId != null && onExportReply) onExportReply(m.id, skillId);
+                            else onExportMessage?.(m.id);
                           }}
                         >
                           <FileDown className="h-3.5 w-3.5" />
@@ -220,11 +244,17 @@ export function MessageList({
               );
             })
           )}
-          {sessionArtifacts && sessionArtifacts.length > 0 ? (
-            <div className="ml-11 max-w-[75%] space-y-2">
-              <p className="text-caption font-medium text-muted-foreground">本会话产物</p>
+          {sessionArtifacts && sessionArtifacts.some((artifact) => artifact.message_id == null) ? (
+            <section className="ml-11 max-w-[860px] space-y-3 rounded-xl border border-border bg-card/80 p-3 shadow-sm" aria-label="本会话生成的 AI 产物">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="text-small font-semibold text-foreground">生成的 AI 产物</p>
+                  <p className="mt-0.5 text-caption text-muted-foreground">本次对话已生成，可直接预览或下载</p>
+                </div>
+                <span className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-caption font-medium text-primary">{sessionArtifacts.filter((artifact) => artifact.message_id == null).length} 个文件</span>
+              </div>
               <div className="grid gap-2 sm:grid-cols-2">
-                {sessionArtifacts.map((artifact) => (
+                {sessionArtifacts.filter((artifact) => artifact.message_id == null).map((artifact) => (
                   <div
                     key={artifact.id}
                     className="flex min-w-0 items-center gap-2 rounded-lg border border-border bg-background/60 px-3 py-2"
@@ -234,23 +264,34 @@ export function MessageList({
                       <p className="truncate text-small font-medium text-foreground">{artifact.filename}</p>
                       <p className="text-caption text-muted-foreground">{humanSize(artifact.size_bytes)}</p>
                     </div>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={previewLoadingId === artifact.id}
-                      onClick={() => onArtifactPreview(artifact)}
-                    >
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={previewLoadingId === artifact.id}
+                        onClick={() => onArtifactPreview(artifact)}
+                      >
                       {previewLoadingId === artifact.id ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
                         <Eye className="h-3.5 w-3.5" />
                       )}
                       预览
-                    </Button>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={artifactDownloadingId === artifact.id}
+                        onClick={() => onArtifactDownload(artifact)}
+                      >
+                        {artifactDownloadingId === artifact.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileDown className="h-3.5 w-3.5" />}
+                        下载
+                      </Button>
+                    </div>
                   </div>
                 ))}
               </div>
-            </div>
+            </section>
           ) : null}
           {activeArtifactErrors.length > 0 ? (
             <div className="ml-11 max-w-[75%] space-y-1">
@@ -306,7 +347,7 @@ export function MessageList({
                 <button
                   key={id}
                   onClick={() => onOpenSession(id)}
-                  className="rounded border border-border px-1.5 py-0.5 text-foreground transition-colors hover:border-accent hover:text-accent"
+                  className="rounded border border-border px-1.5 py-0.5 text-foreground transition-colors hover:border-accent hover:text-primary"
                 >
                   {sessions?.find((s) => s.id === id)?.title ?? `会话 ${id}`}
                 </button>
@@ -319,7 +360,7 @@ export function MessageList({
                 <Loader2 className="h-4 w-4 animate-spin" />
                 <span>该会话正在后台生成（已 {processingSeconds}s），正在把输出接回本页。</span>
                 <button
-                  className="ml-auto inline-flex items-center gap-1 text-caption text-foreground hover:text-accent"
+                  className="ml-auto inline-flex items-center gap-1 text-caption text-foreground hover:text-primary"
                   onClick={onReattach}
                 ><RefreshCw className="h-3 w-3" />重新接入</button>
               </div>
@@ -330,7 +371,7 @@ export function MessageList({
                     只可能是生成期间后端进程重启过。别再说"页面会自动更新结果"——不会。 */}
                 <span>状态停在处理中（已 {processingSeconds}s），但后端已没有在跑的生成任务（生成期间后端重启过）。</span>
                 <button
-                  className="ml-auto inline-flex items-center gap-1 text-caption text-foreground hover:text-accent"
+                  className="ml-auto inline-flex items-center gap-1 text-caption text-foreground hover:text-primary"
                   onClick={onRefreshAfterRestart}
                 ><RefreshCw className="h-3 w-3" />刷新</button>
                 {/* 不必干等看门狗到点：一键解除状态位，已生成的消息不动 */}

@@ -32,14 +32,9 @@ from app.models.execution import (  # noqa: F401
 )
 from app.models.perf_agents import PerfAgent  # noqa: F401
 from app.models.perf_agent_hosts import PerfAgentHost  # noqa: F401
-from app.models.ai_testing import (  # noqa: F401
-    AITestJob,
-    AITestSource,
-    AITestRequirement,
-    AITestCaseDraft,
-    AITestCredential,
-    AITestCaseCredential,
-)
+from app.models.test_credentials import TestCredential, TestCaseCredential  # noqa: F401
+from app.models.ai_case_traceability import AiCaseRequirement  # noqa: F401
+from app.models.ai_case_feedback import AiCaseFeedback  # noqa: F401
 from app.models.ai import (  # noqa: F401
     LLMConfig,
     ChatSession,
@@ -62,8 +57,7 @@ __all__ = [
     "ExecutionRecord", "TestReport", "PerfPlan", "PerfThreadGroup",
     "PerfResult", "NotifyConfig", "CiTrigger", "ScheduleTask",
     "PerfAgent", "PerfAgentHost",
-    "AITestJob", "AITestSource", "AITestRequirement", "AITestCaseDraft",
-    "AITestCredential", "AITestCaseCredential",
+    "TestCredential", "TestCaseCredential", "AiCaseRequirement", "AiCaseFeedback",
     "LLMConfig", "ChatSession", "ChatMessage", "KnowledgeBase",
     "KBDocument", "KBChunk", "Skill", "SkillArtifact",
     "Notification",

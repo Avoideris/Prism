@@ -1,0 +1,24 @@
+export function groupByModule<T extends {module?:string}>(items:T[]):[string,T[]][] {const g=new Map<string,T[]>();for(const x of items){const k=x.module?.trim()||"通用";g.set(k,[...(g.get(k)||[]),x]);}return [...g.entries()].sort(([a],[b])=>a.localeCompare(b,"zh-CN"));}
+export function toggleGroupSelection<T extends {id:string}>(items:T[],selected:Set<string>):Set<string>{const next=new Set(selected);if(items.length&&items.every(x=>selected.has(x.id)))items.forEach(x=>next.delete(x.id));else items.forEach(x=>next.add(x.id));return next;}
+export function getPublishableCases<T extends {requirement_id:string;title:string}>(items:T[],reviewed:Set<string>,publishSet:Set<string>):T[]{return items.filter(x=>{const id=`${x.requirement_id}::${x.title}`;return reviewed.has(id)&&publishSet.has(id);});}
+import api from "@/lib/api";
+export interface AiCaseCredential {id:number;project_id:number;role:string}
+export interface AiRequirement { id:string; module:string; title:string; description:string; acceptance:string[]; evidence:string }
+export interface GeneratedCase { credential_id?:number|null; requirement_id:string; module:string; title:string; case_type:"api"|"ui"; api_steps?:{api_id:number;title?:string;assertions:{type:string;expected:string|number|boolean;expr?:string}[]}[]; ui_steps?:{title?:string;action:string;page_id:number|null;element_id:number|null;value:string}[] }
+export interface ModelUsage { model:string; usage?:{prompt_tokens?:number;completion_tokens?:number}|null }
+export type AiFeedbackVerdict = "accepted" | "needs_revision" | "duplicate";
+export interface AiCaseFeedback { verdict:AiFeedbackVerdict; covered_acceptance:string[]; note:string; duplicate_of_case_id:number|null }
+export interface AiTraceCase {id:number;name:string;case_type:string;source_ref:string|null;latest_run:{id:number;status:string;created_at:string;total:number;passed:number;failed:number}|null;feedback_summary:{total:number;accepted:number;needs_revision:number;duplicate:number};my_feedback:AiCaseFeedback|null}
+export interface AiAcceptanceCoverage {text:string;confirmed_case_count:number;confirmed:boolean}
+export interface AiDuplicateGroup {case_ids:number[];case_names:string[]}
+export interface AiTraceRequirement {id:number;key:string;module:string;title:string;description:string;acceptance:string[];acceptance_coverage:AiAcceptanceCoverage[];evidence:string;cases:AiTraceCase[]}
+export interface AiUnlinkedCase {id:number;name:string;case_type:string;source_ref:string|null}
+export interface AnalyzeResult { source_digest:string;source_name:string;parser:{used_parser?:string;notes?:string};requirements:AiRequirement[];model:ModelUsage }
+export async function analyzeAiCaseSource(projectId:number,sourceText:string,file?:File|null):Promise<AnalyzeResult>{const form=new FormData();form.set("project_id",String(projectId));form.set("source_text",sourceText);if(file)form.set("file",file);return await api.post("/design/ai-case-generator/analyze",form) as AnalyzeResult;}
+export async function generateAiCases(projectId:number,sourceDigest:string,requirements:AiRequirement[]){return await api.post("/design/ai-case-generator/generate",{project_id:projectId,source_digest:sourceDigest,requirements}) as {cases:GeneratedCase[];model:ModelUsage};}
+export async function getAiCaseCredentials(projectId:number):Promise<AiCaseCredential[]>{return await api.get(`/design/ai-case-generator/credentials?project_id=${projectId}`) as AiCaseCredential[];}
+export async function saveAiCaseCredential(data:{project_id:number;label:string;username?:string;password?:string},id?:number){return await (id?api.put(`/design/ai-case-generator/credentials/${id}`,data):api.post("/design/ai-case-generator/credentials",data));}
+export async function deleteAiCaseCredential(projectId:number,id:number){return await api.delete(`/design/ai-case-generator/credentials/${id}?project_id=${projectId}`);}
+export async function publishAiCases(projectId:number,sourceDigest:string,requirements:AiRequirement[],cases:GeneratedCase[]){return await api.post("/design/ai-case-generator/publish",{project_id:projectId,source_digest:sourceDigest,requirements,cases}) as {count:number;created:{id:number;name:string;case_type:string;requirement_id:string;source_ref:string}[]};}
+export async function getAiCaseTraceability(projectId:number){return await api.get(`/design/ai-case-generator/traceability?project_id=${projectId}`) as {project_id:number;requirements:AiTraceRequirement[];unlinked_cases:AiUnlinkedCase[];possible_duplicates:AiDuplicateGroup[]};}
+export async function saveAiCaseFeedback(caseId:number,data:{project_id:number;verdict:AiFeedbackVerdict;covered_acceptance:string[];note:string;duplicate_of_case_id:number|null}){return await api.put(`/design/ai-case-generator/traceability/cases/${caseId}/feedback`,data) as {case_id:number;verdict:AiFeedbackVerdict;covered_acceptance:string[];duplicate_of_case_id:number|null};}

@@ -42,7 +42,7 @@ export function ScriptDebugPanel({
   };
   const KIND_CLS: Record<string, string> = {
     new: "bg-success/10 text-success",
-    changed: "bg-accent/10 text-accent",
+    changed: "bg-accent/10 text-foreground",
     same: "bg-muted text-faint-foreground",
   };
 

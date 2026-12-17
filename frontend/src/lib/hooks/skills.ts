@@ -36,6 +36,7 @@ export interface SkillItem {
   export_formats?: string[];
   /** 技能级覆盖原文：null = 没覆盖（跟随全局默认）；[] = 明确禁用导出。 */
   export_override?: string[] | null;
+  input_parameters?: SkillInputParameter[];
 }
 
 export function useSkills() {
@@ -120,6 +121,54 @@ export async function saveSkillSourceNote(sourceKey: string, note: string) {
   return res;
 }
 
+export interface SkillInputParameter {
+  name: string;
+  type: "string" | "integer" | "number" | "boolean" | "select";
+  label: string;
+  required: boolean;
+  hint?: string;
+  pattern?: string;
+  options?: string[];
+  sensitive?: boolean;
+}
+
+export interface SkillRunItem {
+  id: number;
+  skill_id: number | null;
+  session_id: number | null;
+  status: "running" | "success" | "failed" | string;
+  inputs: string | null;
+  output: string | null;
+  error: string | null;
+  exit_code: number | null;
+  duration_ms: number | null;
+  created_at: string | null;
+  finished_at: string | null;
+}
+
+export async function getSkillRuns(limit = 50): Promise<SkillRunItem[]> {
+  const res = (await api.get(`/skills/runs?limit=${Math.min(Math.max(limit, 1), 100)}`)) as {
+    code: number; data: SkillRunItem[];
+  };
+  return res.data;
+}
+
+export interface SkillArtifactVersion {
+  id: number;
+  filename: string;
+  version_no: number;
+  size_bytes: number;
+  created_at: string | null;
+  file_exists: boolean;
+}
+
+export async function getSkillArtifactVersions(id: number): Promise<SkillArtifactVersion[]> {
+  const res = (await api.get(`/skills/artifacts/${id}/versions`)) as {
+    code: number; data: SkillArtifactVersion[];
+  };
+  return res.data;
+}
+
 export interface SkillArtifactRef {
   id: number;
   filename: string;
@@ -137,10 +186,12 @@ export async function exportSkillReply(
   sessionId: number,
   formats: string[],
   messageId?: number | null,
+  template: "standard" | "compact" = "standard",
 ) {
   const res = (await api.post(`/skills/${skillId}/export-reply`, {
     session_id: sessionId,
     formats,
+    template,
     ...(messageId != null ? { message_id: messageId } : {}),
   })) as {
     code: number;
@@ -175,10 +226,12 @@ export async function fetchExportPreview(
   sessionId: number,
   formats: string[],
   messageId?: number | null,
+  template: "standard" | "compact" = "standard",
 ): Promise<{ previews: Record<string, ExportPreviewItem>; errors: string[] }> {
   const res = (await api.post(`/skills/${skillId}/export-preview`, {
     session_id: sessionId,
     formats,
+    template,
     ...(messageId != null ? { message_id: messageId } : {}),
   })) as {
     code: number;
@@ -267,10 +320,13 @@ export interface SkillArtifactItem {
   skill_id: number | null;
   skill_name: string | null;
   session_id: number | null;
+  message_id: number | null;
   filename: string;
   size_bytes: number;
   content_type: string | null;
   generation_duration_ms: number | null;
+  version_no?: number;
+  version_of_id?: number | null;
   source: "auto" | "upload";
   /** 磁盘上还找得到源文件吗——删除确认框据此决定要不要问「源文件一起删」 */
   file_exists: boolean;
@@ -285,10 +341,13 @@ export interface SkillArtifactDetail {
   id: number;
   skill_id: number | null;
   session_id: number | null;
+  message_id: number | null;
   filename: string;
   size_bytes: number;
   content_type: string | null;
   generation_duration_ms: number | null;
+  version_no?: number;
+  version_of_id?: number | null;
   readable: boolean;
   /** 后端按内容判定的预览种类，前端据此选渲染器（比逐处嗅探文件名可靠） */
   kind?: "text" | "image" | "pdf" | "docx" | "xmind" | "binary";

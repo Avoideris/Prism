@@ -185,7 +185,7 @@ export default function SqlAnalysisPage() {
         </div>
         {isLoading ? <p className="text-small text-muted-foreground">加载中…</p> : !available.length ? <EmptyState title="当前项目没有可用的数据库连接" action={<Link href="/project/databases" className="text-small text-primary">前往数据库连接</Link>} /> :
           <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">{available.map((connection: DBConnection) => <label key={connection.id} className="flex min-w-0 cursor-pointer items-center gap-2 border-b border-border/60 py-2 text-small">
-            <input type="checkbox" className="h-4 w-4 accent-current" checked={selectedIds.includes(connection.id)} disabled={busy} onChange={() => setSelectedIds((ids) => ids.includes(connection.id) ? ids.filter((id) => id !== connection.id) : [...ids, connection.id])} />
+            <input data-ui-control="checkbox" type="checkbox" className="h-4 w-4 accent-current" checked={selectedIds.includes(connection.id)} disabled={busy} onChange={() => setSelectedIds((ids) => ids.includes(connection.id) ? ids.filter((id) => id !== connection.id) : [...ids, connection.id])} />
             <span className="min-w-0 flex-1 truncate" title={connection.name}>{connection.name}</span><span className="shrink-0 text-caption text-muted-foreground">{connection.dialect}</span>
           </label>)}</div>}
       </section>

@@ -92,6 +92,7 @@ services:
       start_period: 60s
 
   backend:
+    networks: [default, skill-executor]
     # 显式镜像名：本地默认 prism-backend:latest；推 GitHub Container Registry 时
     # 在根目录 .env 写 BACKEND_IMAGE=ghcr.io/avoideris/prism-backend:latest
     # （见 docs/Docker云服务器部署指南.md「用 GitHub 镜像库」）。
@@ -165,6 +166,7 @@ services:
       # 而无条件信任该头会让任何人换个假 IP 就绕过限流。详见 .env.docker.example。
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
       MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-100}
+      SKILL_RUNNER_URL: http://skill-runner:8090
       # ---- 可选 ----
       # 下面这些都用引号包成显式空串，不能写成裸的 ${VAR:-}：
       # YAML 里 `KEY:` 后面什么都没有会被解析成 null，而 compose 对 null 的处理是
@@ -258,6 +260,39 @@ services:
       - ./backend/reports_output:/data/reports_output:z
       - ./backend/.secrets:/data/.secrets:z
     restart: "no"
+
+  # 可信执行代理：唯一挂 Docker socket 的服务；仅 backend 可在 internal 网络访问，
+  # 没有宿主端口。它只接收固定字段，并创建 network=none、只读根文件系统的运行容器。
+  skill-runner:
+    image: prism-skill-runner:latest
+    build: ./skill-runner
+    restart: unless-stopped
+    init: true
+    user: "10001:10001"
+    group_add: ["989"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 256m
+    networks: [skill-executor]
+    depends_on:
+      backend:
+        condition: service_started
+    environment:
+      SKILLS_ROOT: /opt/Prism/backend/uploads/skills
+      RUNS_ROOT: /opt/Prism/ai/changes/2026-12-15-skill-phase3/tmp/runner
+      ARTIFACTS_ROOT: /opt/Prism/backend/uploads/artifacts
+      SKILL_EXEC_IMAGE: ${BACKEND_IMAGE:-prism-backend:latest}
+    volumes:
+      - ./backend/uploads/skills:/opt/Prism/backend/uploads/skills:ro
+      - ./backend/uploads/artifacts:/opt/Prism/backend/uploads/artifacts
+      - ./ai/changes/2026-12-15-skill-phase3/tmp/runner:/opt/Prism/ai/changes/2026-12-15-skill-phase3/tmp/runner
+      - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
 
   frontend:
     image: ${FRONTEND_IMAGE:-prism-frontend:latest}
@@ -390,3 +425,8 @@ services:
 
 volumes:
   mysql-data:
+
+networks:
+  default: {}
+  skill-executor:
+    internal: true

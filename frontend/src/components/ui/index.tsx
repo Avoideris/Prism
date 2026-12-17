@@ -228,8 +228,8 @@ export function StatusBadge({ status }: { status: string }) {
     processing: "bg-vermilion/8 text-vermilion",
     处理中: "bg-vermilion/8 text-vermilion",
     // queued=已入队待认领；pending=建了行但没进队列。用 accent 区分两种"没跑"。
-    queued: "bg-accent/8 text-accent",
-    排队中: "bg-accent/8 text-accent",
+    queued: "bg-accent/8 text-foreground",
+    排队中: "bg-accent/8 text-foreground",
     pending: "bg-muted text-muted-foreground",
     待执行: "bg-muted text-muted-foreground",
     待完成: "bg-muted text-muted-foreground",
@@ -293,7 +293,7 @@ export function StatusBadge({ status }: { status: string }) {
 export function MethodBadge({ method }: { method: string }) {
   const map: Record<string, string> = {
     GET: "text-success",
-    POST: "text-accent",
+    POST: "text-foreground",
     PUT: "text-warning",
     DELETE: "text-destructive",
     PATCH: "text-foreground",

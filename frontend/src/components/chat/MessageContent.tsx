@@ -8,6 +8,7 @@ import { memo, useState } from "react";
 import { FileArchive, FileText } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { parseBlocks, parseInline } from "@/lib/markdownBlocks";
+import { highlightCode, tokenStyles } from "@/lib/highlight";
 
 
 /** 把消息正文按 ``` 围栏代码块拆成段（text/code），就地轻量格式化查看。 */
@@ -38,6 +39,7 @@ function CodeBlock({ code, lang }: { code: string; lang?: string }) {
   const [copied, setCopied] = useState(false);
   return (
     <div className="my-1.5 overflow-hidden rounded-md border border-border bg-background/60">
+      <style>{tokenStyles}</style>
       <div className="flex items-center justify-between border-b border-border px-2.5 py-1">
         <span className="font-mono text-caption text-muted-foreground">{lang || "code"}</span>
         <button
@@ -52,7 +54,7 @@ function CodeBlock({ code, lang }: { code: string; lang?: string }) {
         </button>
       </div>
       <pre className="overflow-x-auto px-3 py-2 text-small leading-relaxed">
-        <code className="font-mono">{code.replace(/\n$/, "")}</code>
+        <code className="font-mono" dangerouslySetInnerHTML={{ __html: highlightCode(code.replace(/\n$/, ""), lang) }} />
       </pre>
     </div>
   );

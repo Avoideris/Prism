@@ -4,13 +4,15 @@
  * 用户消息 meta.skills / meta.kb 是落库真相；助手气泡没有这两项，
  * 展示时从**上一轮用户消息**解析名称。
  *
- * UI 上下文档位只剩 none / pick。「自动结合」已下线，读到历史 auto 一律当 none。
+ * UI 上下文档位：auto（自动结合最近历史）/ none（仅本次）/ pick（自选）。
  */
 
-export type UiContextMode = "none" | "pick";
+export type UiContextMode = "none" | "pick" | "auto";
 
 export function normalizeUiContextMode(mode: unknown): UiContextMode {
-  return mode === "pick" ? "pick" : "none";
+  if (mode === "auto") return "auto";
+  if (mode === "pick") return "pick";
+  return "none";
 }
 
 export type TurnRefSkill = { key: string; name: string; description: string | null };

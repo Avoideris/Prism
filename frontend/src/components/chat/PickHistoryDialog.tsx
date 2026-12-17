@@ -39,7 +39,7 @@ export function PickHistoryDialog({
       >
         <div className="flex items-center justify-between border-b border-border px-5 py-3">
           <span className="font-medium text-foreground">选择要结合的历史回复</span>
-          <button onClick={onClose} className="text-muted-foreground hover:text-foreground" aria-label="关闭">
+          <button data-ui-control="button" onClick={onClose} className="text-muted-foreground hover:text-foreground" aria-label="关闭">
             <X className="h-5 w-5" />
           </button>
         </div>

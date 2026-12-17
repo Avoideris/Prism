@@ -39,3 +39,11 @@ router.include_router(case_folders_router, tags=["测试设计"])
 router.include_router(apis_router, tags=["测试设计"])
 router.include_router(cases_router, tags=["测试设计"])
 router.include_router(fixtures_router, tags=["测试设计"])
+from .ai_generation import router as ai_generation_router
+
+router.include_router(ai_generation_router, tags=["AI 用例生成"])
+from .ai_case_traceability import router as ai_case_traceability_router
+router.include_router(ai_case_traceability_router, tags=["AI 用例需求追溯"])
+
+from .credentials import router as ai_case_credentials_router
+router.include_router(ai_case_credentials_router, tags=["AI 用例账号角色"])

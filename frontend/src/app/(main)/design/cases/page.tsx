@@ -132,18 +132,18 @@ export default function CasesPage() {
       <div key={folder.id}>
         <div className={`group flex min-h-9 items-center gap-1 rounded px-1 ${selected === folder.id && !keyword ? "bg-muted text-foreground" : "text-muted-foreground hover:bg-muted/50"}`} style={{ paddingLeft: `${depth * 14 + 4}px` }}>
           <BulkCheckbox checked={folderBulk.selected.has(folder.id)} onChange={() => folderBulk.toggle(folder.id)} label={"选择" + folder.name} disabled={folderBulk.busy} />
-          <button type="button" title={expanded ? "折叠目录" : "展开目录"} aria-label={expanded ? "折叠目录" : "展开目录"} className="flex h-7 w-6 shrink-0 items-center justify-center" onClick={() => setCollapsed((prev) => { const next = new Set(prev); if (next.has(folder.id)) next.delete(folder.id); else next.add(folder.id); return next; })}>
+          <button data-ui-control="button" type="button" title={expanded ? "折叠目录" : "展开目录"} aria-label={expanded ? "折叠目录" : "展开目录"} className="flex h-7 w-6 shrink-0 items-center justify-center" onClick={() => setCollapsed((prev) => { const next = new Set(prev); if (next.has(folder.id)) next.delete(folder.id); else next.add(folder.id); return next; })}>
             {children.length ? <ChevronRight className={`h-3.5 w-3.5 ${expanded ? "rotate-90" : ""}`} /> : null}
           </button>
-          <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left text-small" onClick={() => { setKeyword(""); setSelected(folder.id); }}>
+          <button data-ui-control="button" type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left text-small" onClick={() => { setKeyword(""); setSelected(folder.id); }}>
             {expanded ? <FolderOpen className="h-4 w-4 shrink-0" /> : <Folder className="h-4 w-4 shrink-0" />}
             <span className="truncate" title={folder.name}>{folder.name}</span>
             <span className="ml-auto text-caption tnum">{counts.get(folder.id) ?? 0}</span>
           </button>
           <div className="flex shrink-0 items-center lg:hidden lg:group-hover:flex lg:group-focus-within:flex">
-            <button type="button" title="新建子目录" aria-label={`在${folder.name}下新建子目录`} className="p-1" onClick={() => openFolderModal(null, folder.id)}><FolderPlus className="h-3.5 w-3.5" /></button>
-            <button type="button" title="编辑目录" aria-label={`编辑${folder.name}`} className="p-1" onClick={() => openFolderModal(folder, folder.parent_id)}><Pencil className="h-3.5 w-3.5" /></button>
-            <button type="button" title="删除目录" aria-label={`删除${folder.name}`} className="p-1 hover:text-destructive" onClick={() => void removeFolder(folder)}><Trash2 className="h-3.5 w-3.5" /></button>
+            <button data-ui-control="button" type="button" title="新建子目录" aria-label={`在${folder.name}下新建子目录`} className="p-1" onClick={() => openFolderModal(null, folder.id)}><FolderPlus className="h-3.5 w-3.5" /></button>
+            <button data-ui-control="button" type="button" title="编辑目录" aria-label={`编辑${folder.name}`} className="p-1" onClick={() => openFolderModal(folder, folder.parent_id)}><Pencil className="h-3.5 w-3.5" /></button>
+            <button data-ui-control="button" type="button" title="删除目录" aria-label={`删除${folder.name}`} className="p-1 hover:text-destructive" onClick={() => void removeFolder(folder)}><Trash2 className="h-3.5 w-3.5" /></button>
           </div>
         </div>
         {expanded ? children.map((child) => renderFolder(child, depth + 1)) : null}
@@ -257,12 +257,12 @@ export default function CasesPage() {
           <aside className="max-h-64 overflow-y-auto border-b border-border py-4 pr-3 lg:max-h-[70vh] lg:border-b-0 lg:border-r" aria-label="用例目录">
             <div className="mb-3 flex items-center justify-between px-2">
               <span className="text-small font-semibold text-foreground">页面目录</span>
-              <button type="button" title="新建根目录" aria-label="新建根目录" disabled={!activePid} className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50" onClick={() => openFolderModal(null, null)}><FolderPlus className="h-4 w-4" /></button>
+              <button data-ui-control="button" type="button" title="新建根目录" aria-label="新建根目录" disabled={!activePid} className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50" onClick={() => openFolderModal(null, null)}><FolderPlus className="h-4 w-4" /></button>
             </div>
-            <button type="button" onClick={() => { setSelected(null); setKeyword(""); }} className={`flex h-9 w-full items-center gap-2 rounded px-3 text-left text-small ${selected === null && !keyword ? "bg-muted font-medium text-foreground" : "text-muted-foreground hover:bg-muted/50"}`}>
+            <button data-ui-control="button" type="button" onClick={() => { setSelected(null); setKeyword(""); }} className={`flex h-9 w-full items-center gap-2 rounded px-3 text-left text-small ${selected === null && !keyword ? "bg-muted font-medium text-foreground" : "text-muted-foreground hover:bg-muted/50"}`}>
               <FlaskConical className="h-4 w-4" />全部用例<span className="ml-auto tnum text-caption">{allCases?.length ?? 0}</span>
             </button>
-            <button type="button" onClick={() => { setSelected(0); setKeyword(""); }} className={`flex h-9 w-full items-center gap-2 rounded px-3 text-left text-small ${selected === 0 && !keyword ? "bg-muted font-medium text-foreground" : "text-muted-foreground hover:bg-muted/50"}`}>
+            <button data-ui-control="button" type="button" onClick={() => { setSelected(0); setKeyword(""); }} className={`flex h-9 w-full items-center gap-2 rounded px-3 text-left text-small ${selected === 0 && !keyword ? "bg-muted font-medium text-foreground" : "text-muted-foreground hover:bg-muted/50"}`}>
               <Folder className="h-4 w-4" />未分类<span className="ml-auto tnum text-caption">{counts.get(0) ?? 0}</span>
             </button>
             <BulkToolbar selection={folderBulk} actions={[{ label: "删除目录", danger: true, confirm: "删除所选目录？目录须先清空，包含用例或子目录的目录将由服务端拒绝。", run: async (folder) => {
@@ -297,9 +297,9 @@ export default function CasesPage() {
               <div key={c.id} className="space-y-3 p-3">
                 <div className="flex items-start gap-2">
                   <BulkCheckbox checked={bulk.selected.has(c.id)} onChange={() => bulk.toggle(c.id)} label={"选择" + c.name} disabled={bulk.busy} />
-                  <Link href={`/design/cases/${c.id}`} className="min-w-0 flex-1 break-words font-medium text-foreground hover:text-accent">{c.name}</Link>
+                  <Link href={`/design/cases/${c.id}`} className="min-w-0 flex-1 break-words font-medium text-foreground hover:text-primary">{c.name}</Link>
                   {c.source === "ai" ? <span className="rounded bg-primary/10 px-1.5 py-0.5 text-caption text-primary">AI</span> : null}
-                  <button type="button" title="删除用例" aria-label={`删除${c.name}`} className="shrink-0 p-1 text-muted-foreground hover:text-destructive" onClick={() => void handleDelete(c)}><Trash2 className="h-4 w-4" /></button>
+                  <button data-ui-control="button" type="button" title="删除用例" aria-label={`删除${c.name}`} className="shrink-0 p-1 text-muted-foreground hover:text-destructive" onClick={() => void handleDelete(c)}><Trash2 className="h-4 w-4" /></button>
                 </div>
                 <div className="flex items-center gap-3 text-caption text-muted-foreground">
                   <span>{c.case_type === "ui" ? "UI" : "API"}</span>
@@ -335,7 +335,7 @@ export default function CasesPage() {
                     <td className="px-4 py-3">
                       <Link
                         href={`/design/cases/${c.id}`}
-                        className="flex items-center gap-2.5 font-medium text-foreground transition-colors hover:text-accent"
+                        className="flex items-center gap-2.5 font-medium text-foreground transition-colors hover:text-primary"
                       >
                         <FlaskConical className="h-4 w-4 text-muted-foreground" />
                         {c.name}
@@ -361,7 +361,7 @@ export default function CasesPage() {
                       {formatDateTime(c.created_at)}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <button
+                      <button data-ui-control="button"
                         onClick={() => handleDelete(c)}
                         title="删除用例"
                         aria-label={`删除${c.name}`}

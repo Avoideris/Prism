@@ -416,7 +416,7 @@ export function ParamDatasetPanel({ projectId }: { projectId: number | null }) {
                 >
                   <div className="flex items-center gap-1.5">
                     {d.source === "sql" ? (
-                      <Database className="h-3.5 w-3.5 shrink-0 text-accent" />
+                      <Database className="h-3.5 w-3.5 shrink-0 text-foreground" />
                     ) : (
                       <Table2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                     )}

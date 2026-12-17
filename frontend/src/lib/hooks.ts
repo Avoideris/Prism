@@ -20,6 +20,5 @@ export * from "./hooks/skills";
 export * from "./hooks/notifications";
 export * from "./hooks/audit";
 export * from "./hooks/aiUsage";
-export * from "./hooks/aiTesting";
 export * from "./hooks/urlFilters";
 export * from "./hooks/_shared";

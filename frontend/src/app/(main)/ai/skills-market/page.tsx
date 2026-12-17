@@ -2,7 +2,7 @@
 
 import { useBulkSelection, BulkToolbar, BulkCheckbox } from "@/components/ui/BulkActions";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Download, Github, Upload, Trash2, Pencil, Star, Cpu, Plus, Loader2, CheckCircle2, RefreshCw, ArrowUp, ArrowDown, AlertTriangle, Shuffle, ArrowUpCircle, ExternalLink, FileDown, ChevronDown, ChevronRight, FilePen } from "lucide-react";
+import { Download, Github, Upload, Trash2, Pencil, Star, Cpu, Plus, Loader2, CheckCircle2, RefreshCw, ArrowUp, ArrowDown, AlertTriangle, Shuffle, ArrowUpCircle, ExternalLink, FileDown, ChevronDown, ChevronRight, FilePen, ClipboardList } from "lucide-react";
 import { LlmConfigSection } from "@/components/skills/LlmConfigSection";
 import { McpConfigSection } from "@/components/skills/McpConfigSection";
 import { hasPerm, useAuth } from "@/lib/auth";
@@ -23,6 +23,8 @@ import {
   saveExportDefaultFormats,
   getSkillSourceNote,
   saveSkillSourceNote,
+  getSkillRuns,
+  type SkillRunItem,
   type SkillItem,
 } from "@/lib/hooks";
 import { success, error as toastError } from "@/lib/toast";
@@ -87,6 +89,9 @@ export default function SkillsMarketPage() {
   const canManageMcp = hasPerm(user, "mcp:manage");
   const [tab, setTab] = useState("installed");
   const [ghOpen, setGhOpen] = useState(false);
+  const [runsOpen, setRunsOpen] = useState(false);
+  const [runs, setRuns] = useState<SkillRunItem[]>([]);
+  const [runsLoading, setRunsLoading] = useState(false);
 
   const { data: skills, isLoading } = useSkills();
   // 全局默认导出格式（聊天完成后弹框的预勾选来源），本页勾选即存。
@@ -120,6 +125,13 @@ export default function SkillsMarketPage() {
     getSkillSourceNote(key)
       .then(setNoteDraft)
       .catch(() => setNoteDraft(""));
+  }
+
+  async function openRuns() {
+    setRunsOpen(true); setRunsLoading(true);
+    try { setRuns(await getSkillRuns()); }
+    catch (e) { toastError("运行记录读取失败：" + (e instanceof Error ? e.message : "未知错误")); }
+    finally { setRunsLoading(false); }
   }
 
   async function handleSaveNote() {
@@ -341,7 +353,7 @@ export default function SkillsMarketPage() {
         <span className="flex items-center gap-1.5 font-medium text-foreground">
           {s.name}
           {s.version ? <span className="text-caption text-faint-foreground">v{s.version}</span> : null}
-          <button
+          <button data-ui-control="button"
             onClick={() => setEditingSkill(s)}
             className="text-faint-foreground transition-colors hover:text-foreground"
             aria-label="重命名或修改描述"
@@ -436,7 +448,7 @@ export default function SkillsMarketPage() {
       render: (s) => (
         <span className="flex items-center gap-2">
           {s.update_available ? (
-            <button
+            <button data-ui-control="button"
               onClick={() => handleUpdateSkill(s)}
               disabled={updatingSkillId === s.id}
               className="text-warning transition-colors hover:text-foreground disabled:opacity-40"
@@ -451,7 +463,7 @@ export default function SkillsMarketPage() {
             </button>
           ) : null}
           {s.status === "pending" && s.source === "github" ? (
-            <button
+            <button data-ui-control="button"
               onClick={() => handleRetryImport(s)}
               disabled={retryingSkillId === s.id}
               className="text-faint-foreground transition-colors hover:text-foreground disabled:opacity-40"
@@ -465,7 +477,7 @@ export default function SkillsMarketPage() {
               )}
             </button>
           ) : null}
-          <button onClick={() => handleDeleteSkill(s)} className="text-faint-foreground transition-colors hover:text-destructive" aria-label="删除">
+          <button data-ui-control="button" onClick={() => handleDeleteSkill(s)} className="text-faint-foreground transition-colors hover:text-destructive" aria-label="删除">
             <Trash2 className="h-4 w-4" />
           </button>
         </span>
@@ -512,6 +524,7 @@ export default function SkillsMarketPage() {
         description="从 GitHub 或本地导入 Skills,管理技能与大模型配置"
         actions={
           <>
+            <Button variant="default" onClick={() => void openRuns()}><ClipboardList className="h-4 w-4" />运行记录</Button>
             <Button variant="default" onClick={handleCheckUpdates} disabled={checkingUpdates}>
               {checkingUpdates ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -627,7 +640,7 @@ export default function SkillsMarketPage() {
                   <div key={g.key} data-surface="panel" data-lift className="overflow-hidden rounded-lg border border-border bg-card">
                     <div className="flex items-center gap-2 border-b border-border bg-muted/40 px-3 py-2">
                       {multi ? (
-                        <button
+                        <button data-ui-control="button"
                           type="button"
                           onClick={() =>
                             setCollapsed((prev) => {
@@ -663,7 +676,7 @@ export default function SkillsMarketPage() {
                           <Github className="h-3.5 w-3.5" />
                         </a>
                       ) : null}
-                      <button
+                      <button data-ui-control="button"
                         type="button"
                         onClick={() => openNoteEdit(g.key, g.name)}
                         className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-caption text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
@@ -727,6 +740,16 @@ export default function SkillsMarketPage() {
           备注按「来源」保存（同一 GitHub 仓库的所有技能共享一条）；AI 对话的技能下拉里，鼠标悬停来源名可看到这条备注。
         </p>
       </Modal>
+      {runsOpen && <Modal open onClose={() => setRunsOpen(false)} title="Skill 运行记录" width="max-w-4xl">
+        {runsLoading ? <div className="py-8 text-center text-small text-muted-foreground">正在读取…</div> : runs.length === 0 ? <div className="py-8 text-center text-small text-muted-foreground">暂无运行记录</div> : <div className="max-h-[65vh] space-y-3 overflow-auto">
+          {runs.map((run) => <article key={run.id} className="rounded-lg border border-border p-3 text-small">
+            <div className="flex flex-wrap items-center justify-between gap-2"><strong>运行 #{run.id}</strong><span className={run.status === "success" ? "text-success" : run.status === "failed" ? "text-destructive" : "text-muted-foreground"}>{run.status === "success" ? "成功" : run.status === "failed" ? "失败" : run.status}</span><span className="text-caption text-muted-foreground">{run.duration_ms == null ? "运行中" : `${run.duration_ms} ms`}</span><time className="text-caption text-muted-foreground">{run.created_at ? new Date(run.created_at).toLocaleString() : ""}</time></div>
+            {run.inputs && <pre className="mt-2 whitespace-pre-wrap rounded bg-muted/40 p-2 text-caption">参数：{JSON.stringify(JSON.parse(run.inputs), null, 2)}</pre>}
+            {run.error && <pre className="mt-2 whitespace-pre-wrap break-words text-caption text-destructive">{run.error}</pre>}
+            {run.output && <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-muted/40 p-2 font-mono text-caption">{run.output}</pre>}
+          </article>)}
+        </div>}
+      </Modal>}
     </div>
   );
 }

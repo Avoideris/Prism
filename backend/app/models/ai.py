@@ -63,7 +63,7 @@ class ChatMessage(IDMixin, TimestampMixin, Base):
 
     session_id: Mapped[int] = mapped_column(ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True)
     role: Mapped[str] = mapped_column(String(16))  # user / assistant / system
-    content: Mapped[str] = mapped_column(Text)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
     # 附件/引用来源 JSON: {"files":[],"kb":[],"skills":[]}
     meta: Mapped[str | None] = mapped_column(Text, nullable=True)
     # 这一轮真正答话的模型与耗时（只对 assistant 消息有值），落库以便事后查。
@@ -190,6 +190,22 @@ class AppSetting(IDMixin, TimestampMixin, Base):
     value: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class SkillRun(IDMixin, TimestampMixin, Base):
+    """持久化的一次 Skill 脚本执行及有界输出。"""
+    __tablename__ = "skill_runs"
+
+    skill_id: Mapped[int | None] = mapped_column(ForeignKey("skills.id", ondelete="SET NULL"), nullable=True, index=True)
+    session_id: Mapped[int | None] = mapped_column(ForeignKey("chat_sessions.id", ondelete="SET NULL"), nullable=True, index=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(16), default="running")
+    input_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    output: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+
+
 class SkillArtifact(IDMixin, TimestampMixin, Base):
     """Skills 产物：生成物文件，可下载。
 
@@ -202,8 +218,105 @@ class SkillArtifact(IDMixin, TimestampMixin, Base):
     session_id: Mapped[int | None] = mapped_column(
         ForeignKey("chat_sessions.id", ondelete="SET NULL"), nullable=True, index=True
     )
+    message_id: Mapped[int | None] = mapped_column(
+        ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    version_of_id: Mapped[int | None] = mapped_column(ForeignKey("skill_artifacts.id", ondelete="SET NULL"), nullable=True, index=True)
+    version_no: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     filename: Mapped[str] = mapped_column(String(512))
     file_path: Mapped[str] = mapped_column(String(1024))
     size_bytes: Mapped[int] = mapped_column(Integer, default=0)
     content_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
     generation_duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class PromptPreset(IDMixin, TimestampMixin, Base):
+    """AI 对话预设提示词：选中后注入到本轮 system prompt。"""
+
+    __tablename__ = "prompt_presets"
+
+    name: Mapped[str] = mapped_column(String(128))
+    content: Mapped[str] = mapped_column(Text)
+    # 默认预设：发送时未指定则自动采用。整数存布尔，沿用项目惯例。
+    is_default: Mapped[int] = mapped_column(Integer, default=0)
+    # 归属：只返回创建者自己的预设（与 LLMConfig.created_by 同构）。
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+
+
+class AIExpert(IDMixin, TimestampMixin, Base):
+    """AI 领域专家：系统提示词 + 技能/知识库/模型偏好的组合体，一键选用。"""
+
+    __tablename__ = "ai_experts"
+
+    name: Mapped[str] = mapped_column(String(128))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    system_prompt: Mapped[str] = mapped_column(Text)
+    # JSON 数组字符串：技能名清单（ChatIn.ref_skills 同域）。
+    skill_names: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # JSON 数组字符串：知识库 id 清单。
+    kb_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 专家偏好的模型配置（请求与会话都没指定时兜底）。
+    llm_config_id: Mapped[int | None] = mapped_column(ForeignKey("llm_configs.id"), nullable=True)
+    is_default: Mapped[int] = mapped_column(Integer, default=0)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+
+
+class AIChatTask(IDMixin, TimestampMixin, Base):
+    """AI 任务式对话：目标 → 计划 → 逐步执行 → 可验收成果（后台跑，SSE 看进度）。"""
+
+    __tablename__ = "ai_chat_tasks"
+
+    session_id: Mapped[int | None] = mapped_column(ForeignKey("chat_sessions.id"), nullable=True, index=True)
+    expert_id: Mapped[int | None] = mapped_column(ForeignKey("ai_experts.id"), nullable=True)
+    goal: Mapped[str] = mapped_column(Text)
+    # JSON：{"steps":[{"index":1,"title":"…","status":"pending|done","output":…}]}
+    plan_json: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default="planning")
+    current_step: Mapped[int] = mapped_column(Integer, default=0)
+    result: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    # 协同项目空间：任务可挂进 AIProject 聚合看板；flow_id 标记它由哪个流程模板发起。
+    project_id: Mapped[str | None] = mapped_column(
+        ForeignKey("ai_projects.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    flow_id: Mapped[str | None] = mapped_column(
+        ForeignKey("ai_flows.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+
+
+class AIProject(IDMixin, TimestampMixin, Base):
+    """AI 协同项目：把多个多专家任务聚到一个目标下，看板式汇总进度。"""
+
+    __tablename__ = "ai_projects"
+
+    name: Mapped[str] = mapped_column(String(128))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # active / archived：归档后不在默认列表出现，任务记录保留。
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    created_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+
+
+class AIFlow(IDMixin, TimestampMixin, Base):
+    """AI 流程模板：把跑成功的任务计划（步骤 + 每步专家分工 + 并行组）沉淀成可复用模板。"""
+
+    __tablename__ = "ai_flows"
+
+    name: Mapped[str] = mapped_column(String(128))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # JSON：{"steps":[{"index":1,"title":"…","expert_id":null,"parallel_group":null}]}
+    steps_json: Mapped[str] = mapped_column(Text)
+    created_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+
+
+class UserMemory(IDMixin, TimestampMixin, Base):
+    """AI 跨会话记忆：从对话历史自动提取或用户手动添加的偏好/事实条目。"""
+
+    __tablename__ = "user_memories"
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    content: Mapped[str] = mapped_column(Text)
+    # 1 = 用户手动添加（每晚自动提取不覆盖），0 = 自动提取（每晚整体替换）。
+    is_manual: Mapped[int] = mapped_column(Integer, default=0)

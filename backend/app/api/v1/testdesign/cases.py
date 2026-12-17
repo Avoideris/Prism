@@ -13,7 +13,7 @@ from app.core.exceptions import NotFoundError
 from app.core.exceptions import BadRequestError
 from app.database import get_db
 from app.models.system import User
-from app.models.ai_testing import AITestCaseCredential
+from app.models.test_credentials import TestCaseCredential
 from app.models.testdesign import CaseFolder, TestCase, TestScript
 from app.runner.precondition import is_js, run_pre_js, run_pre_python, unknown_language_note
 from app.schemas.testdesign import CaseCreate, CaseOut, CaseUpdate
@@ -28,8 +28,8 @@ router = APIRouter()
 async def _reject_bound_screenshot(db: AsyncSession, case: TestCase, ui_steps: str | None) -> None:
     if not has_screenshot(ui_steps):
         return
-    bound = await db.scalar(select(AITestCaseCredential.case_id).where(
-        AITestCaseCredential.case_id == case.id
+    bound = await db.scalar(select(TestCaseCredential.case_id).where(
+        TestCaseCredential.case_id == case.id
     ))
     if bound is not None:
         raise BadRequestError("绑定了登录凭据的用例不能包含截图步骤")

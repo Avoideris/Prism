@@ -89,7 +89,7 @@ export function ParamDataTab({
         ) : (
           <div className="flex flex-wrap items-center gap-2 text-small">
             {isSql ? (
-              <Database className="h-4 w-4 text-accent" />
+              <Database className="h-4 w-4 text-foreground" />
             ) : (
               <Table2 className="h-4 w-4 text-muted-foreground" />
             )}

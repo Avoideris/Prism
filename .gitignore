@@ -147,4 +147,7 @@ docs/
 # ==== 与本项目无关的本机文件（如需共享请删掉对应行）====
 update-claude.bat
 新建文本文档*.js
-ai/
+
+# ==== Playwright 测试产物（2026-12-11 补）====
+test-results/
+playwright-report/

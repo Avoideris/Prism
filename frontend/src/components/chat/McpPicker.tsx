@@ -31,8 +31,10 @@ export function McpPicker({
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
         className={
-          "flex h-7 items-center gap-1 rounded px-2 text-caption transition-colors hover:bg-muted/60 " +
-          (selected.length ? "text-accent" : "text-muted-foreground")
+          "flex h-7 items-center gap-1 rounded-md border px-2 text-caption transition-colors " +
+          (selected.length
+            ? "border-primary/30 bg-primary/10 text-primary hover:bg-primary/15"
+            : "border-border bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground")
         }
         title="选择本轮可使用的 MCP 服务"
       >

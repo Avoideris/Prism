@@ -262,10 +262,12 @@ export default function ProjectListPage() {
               key={p.id}
               data-surface="panel" data-lift className="group rounded-lg border border-border bg-card p-5 transition-all hover:border-foreground/20"
             >
-              <div className="mb-4 flex items-start justify-between">
-                <BulkCheckbox checked={bulk.selected.has(p.id)} onChange={() => bulk.toggle(p.id)} label={"选择" + p.name} disabled={bulk.busy} />
-                <div className="flex h-10 w-10 items-center justify-center rounded-md bg-muted text-foreground">
-                  <FolderOpen className="h-5 w-5" />
+              <div className="mb-4 flex items-center justify-between">
+                <div className="flex min-w-0 items-center gap-3">
+                  <BulkCheckbox checked={bulk.selected.has(p.id)} onChange={() => bulk.toggle(p.id)} label={"选择" + p.name} disabled={bulk.busy} />
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-violet-500 via-blue-500 to-fuchsia-500 text-white shadow-e1">
+                    <FolderOpen className="h-5 w-5" />
+                  </div>
                 </div>
                 <div className="flex gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
                   <button
